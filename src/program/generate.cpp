@@ -9030,6 +9030,15 @@ int main(int argc, char** argv) {
         const char* v = std::getenv("STRATA_DIRECT_AHEAD");
         src.set_direct_ahead(v != nullptr ? std::atoi(v) : 0);
     }
+    // The eligible top-four live policy uses the same ten guesses per row as the shadow capture.
+    const char* top4_mode = std::getenv("STRATA_CRYSTAL_RERANK");
+    const bool top4 = top4_mode != nullptr && std::strcmp(top4_mode, "3") == 0;
+    const char* guesser_path = std::getenv("STRATA_LOOKAHEAD_GUESSER");
+    if (top4 && (srcp != &src || !src.direct_ahead_enabled() || at_shadow || fs_ahead ||
+                 guesser_path == nullptr || *guesser_path == '\0')) {
+        std::fprintf(stderr, "strata generate: eligible top-four read-ahead requires the live file source and a guesser\n");
+        return 1;
+    }
     if (srcp != nullptr && ((srcp == &src && src.warms()) || fs_ahead || la_stats || at_shadow) &&
         [] { const char* v = std::getenv("STRATA_LOOKAHEAD"); return v == nullptr || std::atoi(v) != 0; }()) {
         std::vector<std::vector<uint16_t>> routers((size_t) g.n_layers);
@@ -9043,7 +9052,12 @@ int main(int argc, char** argv) {
             ok = cudaMemcpy(routers[(size_t) l].data(), w->data, (size_t) w->bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
         }
         const char* kv = std::getenv("STRATA_LOOKAHEAD_K");
-        if (ok && lookahead.start(std::move(routers), g.n_embd, g.n_expert, kv ? std::atoi(kv) : 10, srcp, err, fs_ahead || la_stats || at_shadow)) {
+        if (ok && lookahead.start(std::move(routers), g.n_embd, g.n_expert, top4 ? 10 : (kv ? std::atoi(kv) : 10), srcp, err, fs_ahead || la_stats || at_shadow)) {
+            if (top4 && !lookahead.configure_top4(src, guesser_path, err)) {
+                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                return 1;
+            }
+            if (top4) std::fprintf(stderr, "strata generate: eligible top-four SSD read-ahead active\n");
             drive.d.lookahead = &lookahead;
             if (la_stats) lookahead.enable_stats(g.n_layers);
             if (const char* dv = std::getenv("STRATA_IO_PREFETCH_DEPTH"); dv != nullptr && std::atoi(dv) > 0)
@@ -9058,6 +9072,10 @@ int main(int argc, char** argv) {
                          ok ? err.c_str() : "the routers are not BF16 in the arena");
             err.clear();
         }
+    }
+    if (top4 && drive.d.lookahead != &lookahead) {
+        std::fprintf(stderr, "strata generate: eligible top-four read-ahead could not start\n");
+        return 1;
     }
     // ---- R4.2c: THE HIT PATH.  Every one of these is required for `hits_ready()`, which is all-or-nothing on
     // purpose: a half-configured hit path would compute some experts twice and others not at all, and a token

@@ -3583,6 +3583,21 @@ void FileExpertSource::direct_ahead_run() {
     }
 }
 
+void FileExpertSource::warm_eligible_top4(int64_t layer, const int64_t* experts, const uint8_t* ranks, size_t count) {
+    static thread_local std::vector<int64_t> chosen;
+    chosen.clear();
+    {
+        std::lock_guard<std::mutex> lk(stage_mu_);
+        for (size_t i = 0; i < count; ++i) {
+            const size_t index = (size_t) layer * n_expert_ + (size_t) experts[i];
+            if ((complement_ready_ && resident_blob(index) != nullptr) ||
+                (!override_.empty() && override_[index] != nullptr) || stage_of_.find((int64_t) index) != stage_of_.end()) continue;
+            if (ranks[i] < 4) chosen.push_back(experts[i]);
+        }
+    }
+    if (!chosen.empty()) warm(layer, chosen.data(), (int64_t) chosen.size());
+}
+
 void FileExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
     if (g_atr_shadow && !direct_ahead_ && n > 0 && layer >= 0 && layer < n_layers_) {
         // measurement only: which guesses a read-ahead would skip, by direct_ahead_run's own tests.  Nothing is claimed or read
@@ -3814,6 +3829,36 @@ void RouterLookahead::stats_score(int64_t layer, const int32_t* ids, int64_t n, 
     }
 }
 
+bool RouterLookahead::configure_top4(FileExpertSource& source, const std::string& path, std::string& err) {
+    std::ifstream in(path, std::ios::binary);
+    char magic[4] = {0, 0, 0, 0};
+    int32_t h[5] = {0, 0, 0, 0, 0};
+    if (!in.read(magic, 4) || std::memcmp(magic, "CBG1", 4) != 0 || !in.read(reinterpret_cast<char*>(h), sizeof h)) {
+        err = "guesser: not a CBG1 file: " + path; return false;
+    }
+    const int32_t first = h[0], last = h[1], offset = h[2];
+    if (offset != 2 || h[3] != n_embd_ || h[4] != n_expert_ || first < 2 || last >= (int32_t) routers_.size() || first > last) {
+        err = "guesser: shape or layer range does not match this model"; return false;
+    }
+    std::vector<std::vector<uint16_t>> g(routers_.size());
+    std::vector<std::vector<float>> b(routers_.size());
+    for (int32_t n = first; n <= last; ++n) {
+        g[(size_t) n].resize((size_t) (n_expert_ * n_embd_));
+        b[(size_t) n].resize((size_t) n_expert_);
+        if (!in.read(reinterpret_cast<char*>(g[(size_t) n].data()), (std::streamsize) (g[(size_t) n].size() * 2)) ||
+            !in.read(reinterpret_cast<char*>(b[(size_t) n].data()), (std::streamsize) (b[(size_t) n].size() * 4))) {
+            err = "guesser: file ends early"; return false;
+        }
+    }
+    for (size_t n = 2; n < routers_.size(); ++n)
+        if (g[n].empty()) { err = "guesser: no weights for target layer " + std::to_string(n); return false; }
+    std::lock_guard<std::mutex> lk(mu_);
+    guess_ = std::move(g);
+    guess_bias_ = std::move(b);
+    top4_source_ = &source;
+    return true;
+}
+
 void RouterLookahead::run() {
     std::vector<float> logits((size_t) (8 * n_expert_));
     std::vector<int32_t> order((size_t) n_expert_);
@@ -3824,6 +3869,7 @@ void RouterLookahead::run() {
         int64_t layer, nt;
         const int32_t* host_res;
         ForesightSwap* fs;
+        FileExpertSource* top4;
         uint64_t sgen;
         {
             std::unique_lock<std::mutex> lk(mu_);
@@ -3835,35 +3881,39 @@ void RouterLookahead::run() {
             nt = n_tok_;
             host_res = host_res_;
             fs = fs_;
+            top4 = top4_source_;
             sgen = sub_gen_;
         }
         const auto t0 = std::chrono::steady_clock::now();
         const int64_t layer0 = layer;
         const int depth = src_ != nullptr && !src_->read_ahead_open() ? 1 : depth_;   // 149: the gate closed
-        for (int dj = 0; dj < depth && layer0 + dj < (int64_t) routers_.size(); ++dj) {
+        const int first = top4 != nullptr ? 1 : 0;
+        const int last = top4 != nullptr ? 2 : depth;
+        for (int dj = first; dj < last && layer0 + dj < (int64_t) routers_.size(); ++dj) {
         layer = layer0 + dj;
         want.clear();
         wconf.clear();
         atr_rank.clear();
         const bool scored = src_->wants_scores();
+        const uint16_t* weights = top4 != nullptr ? guess_[(size_t) layer].data() : routers_[(size_t) layer].data();
         // The router dot is AVX2 (kq_avx2.cpp); a CPU without AVX2 (the experimental older-CPU builds) takes the AVX1
         // one (kq_avx1.cpp) or, without AVX, the same sums in plain C++.  From the Strata_Dirigo fork (rwkeyes): an
         // AVX-only Xeon E5-2687W died here (vpmovzxwd) on its first request.  An estimate only (which experts to
         // prefetch); the order of the additions differs between the three, the output does not depend on it.
 #if defined(__aarch64__) && !defined(STRATA_GPU_METAL)   // Metal (Apple silicon) keeps the plain loop below: its bf16_rows_dot_multi is a stub
-        strata::kernels::cpu::bf16_rows_dot_multi(routers_[(size_t) layer].data(), (int) n_expert_, (int) n_embd_,
+        strata::kernels::cpu::bf16_rows_dot_multi(weights, (int) n_expert_, (int) n_embd_,
                                                   x_.data(), (int) nt, logits.data());
 #else
         if (strata::kernels::cpu::cpu_avx2_ok()) {
-            strata::kernels::cpu::bf16_rows_dot_multi(routers_[(size_t) layer].data(), (int) n_expert_, (int) n_embd_,
+            strata::kernels::cpu::bf16_rows_dot_multi(weights, (int) n_expert_, (int) n_embd_,
                                                       x_.data(), (int) nt, logits.data());
         } else if (strata::kernels::cpu::cpu_avx1_ok()) {
-            strata::kernels::cpu::bf16_rows_dot_multi_avx1(routers_[(size_t) layer].data(), (int) n_expert_,
+            strata::kernels::cpu::bf16_rows_dot_multi_avx1(weights, (int) n_expert_,
                                                            (int) n_embd_, x_.data(), (int) nt, logits.data());
         } else {
             // a mul and an add, not std::fma: without an FMA instruction that is a libm call per element (74x
             // slower on a Xeon E5-2665, measured by the fork)
-            const uint16_t* rw = routers_[(size_t) layer].data();
+            const uint16_t* rw = weights;
             for (int64_t r = 0; r < n_expert_; ++r) {
                 const uint16_t* wr = rw + (size_t) r * (size_t) n_embd_;
                 for (int64_t t = 0; t < nt; ++t) {
@@ -3880,6 +3930,11 @@ void RouterLookahead::run() {
             }
         }
 #endif
+        if (top4 != nullptr) {
+            const float* bias = guess_bias_[(size_t) layer].data();
+            for (int64_t t = 0; t < nt; ++t)
+                for (int64_t e = 0; e < n_expert_; ++e) logits[(size_t) (t * n_expert_ + e)] += bias[e];
+        }
         const int kmax = stats_on_ ? (int) std::min<int64_t>(k_ + 10, n_expert_) : k_;
         const int ks[3] = {k_, (int) std::min<int64_t>(k_ + 4, n_expert_), kmax};
         std::vector<uint64_t> sm;
@@ -3899,7 +3954,7 @@ void RouterLookahead::run() {
                     const float c = (float) (k_ - j) / (float) k_ * (dj == 0 ? 1.0f : std::pow(0.5f, (float) dj));
                     if (it == want.end()) { want.push_back(e); wconf.push_back(c); }
                     else if (scored && c > wconf[(size_t) (it - want.begin())]) wconf[(size_t) (it - want.begin())] = c;
-                    if (g_atr != nullptr) {
+                    if (g_atr != nullptr || top4 != nullptr) {
                         const size_t w = (size_t) (std::find(want.begin(), want.end(), e) - want.begin());
                         if (w == atr_rank.size()) atr_rank.push_back((uint8_t) j);
                         else if ((uint8_t) j < atr_rank[w]) atr_rank[w] = (uint8_t) j;
@@ -3938,7 +3993,8 @@ void RouterLookahead::run() {
             const uint64_t atr_t = g_atr->now_ns(), atr_w = g_atr->window();
             for (size_t q = 0; q < want.size(); ++q) g_atr->emit_at(atr_t, atrace::kPredict, layer, want[q], atr_w, (uint32_t) dj, atr_rank[q]);
         }
-        if (scored) src_->warm_scored(layer, want.data(), wconf.data(), (int64_t) want.size(), dj + 1);
+        if (top4 != nullptr) top4->warm_eligible_top4(layer, want.data(), atr_rank.data(), want.size());
+        else if (scored) src_->warm_scored(layer, want.data(), wconf.data(), (int64_t) want.size(), dj + 1);
         else src_->warm(layer, want.data(), (int64_t) want.size());
         if (fs != nullptr && dj == 0)   // the next layer only: a deeper guess is too often wrong to spend a copy on
             for (const int64_t e : want) fs->predict(src_, layer, (int32_t) e);

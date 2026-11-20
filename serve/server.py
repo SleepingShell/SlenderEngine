@@ -10084,6 +10084,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", choices=["mock", "strata"], default="mock")
+    ap.add_argument("--engine-exe", type=Path, help="override the Strata executable for this launch")
     ap.add_argument("--config", help="strata engine config (JSON: exe, args, cwd, tokenizer, model_name), "
                                      "written by setup.py")
     ap.add_argument("--host", default=None,
@@ -10197,6 +10198,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     split_joined_args(cfg)
     if a.config and a.engine == "strata":
         cfg = apply_saved_tuning(cfg)
+    if a.engine_exe is not None:
+        if a.engine != "strata" or not a.config:
+            ap.error("--engine-exe requires --engine strata and --config")
+        exe_override = a.engine_exe.resolve()
+        if not exe_override.is_file():
+            ap.error(f"--engine-exe does not name a file: {exe_override}")
+        cfg["exe"] = str(exe_override)
     attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)
     launch_attestation = None
     if a.owner_fd is not None:

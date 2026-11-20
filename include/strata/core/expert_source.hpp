@@ -320,6 +320,7 @@ protected:
 /// source to `warm` the rest, so their pages are on the way while layer l computes.  A prediction only warms pages:
 /// it never changes which experts are computed or how.
 struct ForesightSwap;
+class FileExpertSource;
 class RouterLookahead {
 public:
     RouterLookahead() = default;
@@ -333,6 +334,8 @@ public:
     /// (ForesightSwap::predict), which copies them to VRAM ahead of the layer.  nullptr detaches it (waits for a
     /// prediction in progress), so the swap space can be destroyed first.
     void set_foresight(ForesightSwap* fs);
+    // Load the local CBG1 two-layer-ahead predictor for eligible top-four SSD read-ahead.
+    bool configure_top4(FileExpertSource& source, const std::string& path, std::string& err);
     /// Layer `layer`'s MoE input for `n_tok` tokens (host floats): predict and warm layer + 1.  Never waits: a
     /// prediction still running for an earlier layer makes this one skip.
     void submit(int64_t layer, const float* x, int64_t n_tok, const int32_t* host_res);
@@ -353,6 +356,9 @@ public:
 private:
     void run();
     std::vector<std::vector<uint16_t>> routers_;
+    std::vector<std::vector<uint16_t>> guess_;
+    std::vector<std::vector<float>> guess_bias_;
+    FileExpertSource* top4_source_ = nullptr;
     int64_t n_embd_ = 0, n_expert_ = 0;
     int k_ = 10;
     int depth_ = 1;
@@ -998,6 +1004,8 @@ public:
     /// the stage buffers on `threads` threads, so the layer that routes to them finds them there or on the way.  Only reads
     /// ahead: what `blob` returns is unchanged.
     void set_direct_ahead(int threads);
+    bool direct_ahead_enabled() const { return direct_ahead_; }
+    void warm_eligible_top4(int64_t layer, const int64_t* experts, const uint8_t* ranks, size_t count);
     int64_t direct_ahead_read() const { return da_read_.load(std::memory_order_relaxed); }
     int64_t direct_ahead_late() const { return da_late_.load(std::memory_order_relaxed); }
     int64_t direct_ahead_used() const { return io_pf_used_.load(std::memory_order_relaxed); }
