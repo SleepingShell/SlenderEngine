@@ -42,6 +42,9 @@ struct NativeFmt {
     int layer = -1;                     ///< the layer this format belongs to (set by expert_layout_load; STRATA_ACT_DUMP only)
     const float* gu_signs = nullptr;    ///< n_embd signs for x (nullptr: identity)
     const float* d_signs = nullptr;     ///< n_ff signs for h (nullptr: identity)
+    /// MM2b: the hidden activation, 0 = SwiGLU silu(g) * u, 1 = GeGLU gelu(g) * u (ggml's tanh GELU; Gemma 4).
+    /// act 1 takes ggml-cpu's per-token dot in native_gu_rows (the multi-token kernels apply SwiGLU themselves).
+    int act = 0;
 };
 constexpr int kNvfp4Type = 40;
 constexpr size_t kNvfp4Tail = 16;

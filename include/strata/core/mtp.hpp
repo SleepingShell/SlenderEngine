@@ -18,6 +18,7 @@
 //     are simply overwritten when their positions are processed again;
 //   * all 512 routed experts live in VRAM (708 MB) and run through the grouped hit kernels.
 #pragma once
+#include "strata/kernels/iq_kernels.hpp"
 
 #include "strata/core/layer.hpp"
 #include "strata/core/pinned_ring.hpp"
@@ -314,6 +315,13 @@ private:
     std::vector<Tensor> tensors_;
     uint8_t* dense_ = nullptr;
     uint8_t* experts_ = nullptr;
+    // DRAFT-QUANT (opt-in, 2026-11-14): `<rt>/experts.fmt` = "q8_0": the 512 draft experts are native Q8_0 blobs
+    // ([gate | up | down], GGUF blocks, e.g. Unsloth's MTP head) run by native_expert_grouped; else the Q2_0 blobs (cpu::BLOB)
+    int exp_fmt_ = 0;                  // 0: Q2_0 (expert.hpp), 8: native GGUF blobs (nat_l_)
+    strata::kernels::NativeExpertLayout nat_l_{};
+    uint64_t blob_bytes_ = 0;          // one expert's blob
+    void* nat_scratch_ = nullptr;      // native_expert_grouped scratch (exp_fmt_ 8)
+    void* nat_xq_ = nullptr;           // q8_1 activations (exp_fmt_ 8)
     // the prompt room: the experts' pinned host snapshot, its size, and whether a prompt has taken their contents
     // (the block itself stays where it is - see experts_lend)
     void* experts_host_ = nullptr;

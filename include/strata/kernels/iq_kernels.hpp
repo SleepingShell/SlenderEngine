@@ -54,6 +54,10 @@ struct NativeExpertLayout {
     bool gu_nib = false;                // STRATA_EXPERT_NIBBLE: gate/up as 4-bit codes (strata/core/expert_nibble.hpp's
                                         // slot); set only by native_expert_layout_nib
     const float* d_signs = nullptr;
+    // MM2b: the hidden activation between gate/up and down: 0 = SwiGLU silu(gate) * up (every Qwen model), 1 = GeGLU
+    // gelu(gate) * up with ggml's tanh GELU (Gemma 4).  The fused SwiGLU-only paths (S26 v2, V2K, GU_SWIGLU) are
+    // skipped for act 1.
+    int act = 0;
 };
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
 /// STRATA_EXPERT_NIBBLE: a converted VRAM slot - gate/up as 4-bit codes, scales and d (expert_nibble.hpp's layout:

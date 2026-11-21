@@ -339,6 +339,12 @@ public:
     /// STRATA_IO_PREFETCH_DEPTH: how many layers ahead of `layer` are predicted and warmed (default 1, the next layer).
     /// A deeper one predicts layer + j from layer's input, which is less exact the further it looks.
     void set_depth(int d) { depth_ = d < 1 ? 1 : d > 4 ? 4 : d; }
+    /// CRYSTAL (test build only, uncommitted; STRATA_LOOKAHEAD_GUESSER=<file>, shadow trace only): a trained two-ahead predictor
+    /// (crystal-ball c1-guesser, converted by memtools/crystal/make_guess_bin.py: "CBG1", first, last, offset 2, n_embd, n_expert,
+    /// then per layer bf16 weights [n_expert][n_embd] + float bias [n_expert]).  With it the thread scores ONLY layer + 2 of the
+    /// submitted layer's input (z = W . x + b) and nothing one ahead.  An estimate of which experts to fetch; outputs unchanged.
+    bool set_guesser(const std::string& path, std::string& err);
+    bool guesser_on() const { return guess_only_; }
     int depth() const { return depth_; }
     /// STRATA_LOOKAHEAD_STATS=1 (measurement only): remember each prediction (top k, k+4 and k+10 per token) and let the
     /// dispatch score it against the experts the next layer really routes outside the GPU cache.
@@ -354,6 +360,9 @@ private:
     void run();
     std::vector<std::vector<uint16_t>> routers_;
     int64_t n_embd_ = 0, n_expert_ = 0;
+    std::vector<std::vector<uint16_t>> guess_;      ///< CRYSTAL: per target layer, bf16 [n_expert][n_embd] (empty if none)
+    std::vector<std::vector<float>> guess_b_;       ///< CRYSTAL: per target layer, bias [n_expert]
+    bool guess_only_ = false;
     int k_ = 10;
     int depth_ = 1;
     ExpertSource* src_ = nullptr;

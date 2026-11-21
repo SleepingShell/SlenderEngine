@@ -3239,8 +3239,14 @@ struct Mat {
     int n_in = 0, n_out = 0;
 };
 
+/// MM1: the layer's token mixer (its attention kind); the per-model definition picks one per layer
+/// MM2b-2: GemmaSWA / GemmaGlobal, Gemma 4's sliding-window (head 256, a ring of the window) and global (head 512,
+/// V = K) attention layers
+enum class Mix : uint8_t { GDN, QwenAttn, GemmaSWA, GemmaGlobal };
+
 struct Layer {
     bool attn = false;
+    Mix mix = Mix::GDN;
     const float *attn_norm = nullptr, *post_norm = nullptr;
     // GDN
     Mat qkv, zg, ssm_out;
@@ -3262,9 +3268,23 @@ struct Layer {
     size_t src_gsz = 0, src_dsz = 0;
     uint8_t* hblobs = nullptr;  // hybrid mode: every expert's blob in host memory, `stride` apart
     int n_slots = 0;            // hybrid mode: the experts resident in VRAM
+    size_t src_gstride = 0;     // bytes between experts in src_g / src_u (0: src_gsz; Gemma's fused gate_up: 2 src_gsz)
+    // MM2b-2 Gemma 4: the layer's own attention geometry and the weights Qwen has not.  The dense FFN beside the
+    // experts is in sh_gate / sh_up / sh_down (GeGLU; no sigmoid gate: sh_gate_inp stays null)
+    int hd = 0, n_kv = 0, n_rot = 0;
+    float rope_base = 0.f;
+    const float *ffn_norm = nullptr, *post_ffw_norm = nullptr, *post_ffw_norm_1 = nullptr, *post_ffw_norm_2 = nullptr,
+                *pre_ffw_norm_2 = nullptr, *gate_inp_scale = nullptr, *down_scale = nullptr, *out_scale = nullptr;
 };
 
 struct Model {
+    /// MM2b-2: which model the definition below holds (the forward's per-layer kinds are in Layer::mix)
+    enum class Arch : uint8_t { Qwen36, Gemma4 };
+    Arch arch = Arch::Qwen36;
+    // Gemma 4: the global layers' RoPE frequency divisors, the sliding window, the final logit softcap
+    const float* rope_freqs = nullptr;
+    int window = 0;
+    float softcap = 0.f;
     strata::core::ModelGeometry g;
     std::shared_ptr<strata::GgufModel> file;   // kept mapped: the experts are placed after the engine's buffers
     std::string path;                          // the GGUF (the expert blob cache is named after it)
@@ -3364,10 +3384,198 @@ float* upload_f32(const strata::TensorInfo& t, const uint8_t* src) {
     return d;
 }
 
+/// MM2b-2: Gemma 4 26B-A4B (gemma4) into the same Model (src/gemma4/g4ref.cu is the reference forward).  Per layer:
+/// GemmaSWA (head 256, 8 KV heads, RoPE base 1e4 over 256) or GemmaGlobal (head 512, 2 KV heads, no attn_v, RoPE base
+/// 1e6 over 512 with rope_freqs); the dense FFN in sh_*; the experts' fused gate_up as the blob's [gate | up]
+/// (src_gstride), GeGLU (L.act 1).  The tied head (token_embd, Q8_0) is the embedding table too, one copy on the GPU.
+bool load_gemma4(Model& m, std::string& err) {
+    const auto t0 = Clock::now();
+    const strata::GgufModel& gm = *m.file;
+    const strata::GgufFile& meta = gm.meta();
+    const std::string p = "gemma4.";
+    auto num = [&](const char* k, double dflt) {
+        const strata::MetaValue* v = meta.get(p + k);
+        return v && v->is_num() ? v->num() : dflt;
+    };
+    auto arr = [&](const char* k, int n, std::vector<int>& out) {
+        const strata::MetaValue* v = meta.get(p + k);
+        if (!v) return false;
+        out.assign((size_t) n, 0);
+        if (v->type == strata::MetaType::ARRAY) {
+            if ((int) v->items.size() < n) return false;
+            for (int i = 0; i < n; ++i) out[(size_t) i] = (int) v->items[(size_t) i].u;
+        } else
+            for (int i = 0; i < n; ++i) out[(size_t) i] = (int) v->u;
+        return true;
+    };
+    if (num("embedding_length_per_layer_input", 0) != 0 || num("attention.shared_kv_layers", 0) != 0) {
+        err = "Gemma 4 with per-layer embeddings / shared-KV layers (E2B / E4B) is not in this engine";
+        return false;
+    }
+    auto& g = m.g;
+    g = strata::core::ModelGeometry{};
+    g.family = strata::ModelFamily::Unknown;
+    g.n_layers = (int64_t) num("block_count", 0);
+    g.n_embd = (int64_t) num("embedding_length", 0);
+    g.n_head = (int64_t) num("attention.head_count", 0);
+    g.n_expert = (int64_t) num("expert_count", 0);
+    m.top_k = (int64_t) num("expert_used_count", 0);
+    g.n_expert_used = m.top_k;
+    g.n_ff = (int64_t) num("expert_feed_forward_length", 0);
+    g.n_ff_shexp = (int64_t) num("feed_forward_length", 0);
+    const int hd_full = (int) num("attention.key_length", 0), hd_swa = (int) num("attention.key_length_swa", 0);
+    const int rot_full = (int) num("rope.dimension_count", hd_full), rot_swa = (int) num("rope.dimension_count_swa", hd_swa);
+    const float base_full = (float) num("rope.freq_base", 1e6), base_swa = (float) num("rope.freq_base_swa", 1e4);
+    m.eps = (float) num("attention.layer_norm_rms_epsilon", 1e-6);
+    m.rope_base = base_full;
+    m.n_rot = rot_full;
+    m.window = (int) num("attention.sliding_window", 0);
+    m.softcap = (float) num("final_logit_softcapping", 0);
+    if (const strata::MetaValue* v = meta.get("tokenizer.ggml.tokens")) g.n_vocab = (int64_t) v->count;
+    // no delta-net, no indexer, no hyper-connections, no MTP block
+    g.ssm_state_size = g.ssm_k_heads = g.ssm_v_heads = g.ssm_d_conv = g.ssm_conv_channels = g.ssm_value_dim = 0;
+    g.idx_q_heads = g.idx_key_dim = g.hc = g.hc_lr = 0;
+    g.n_mtp_layers = 0;
+    g.qsa_interval = 1;
+    std::vector<int> nkv, pat;
+    if (!arr("attention.head_count_kv", (int) g.n_layers, nkv) || !arr("attention.sliding_window_pattern", (int) g.n_layers, pat)) {
+        err = "gemma4: attention.head_count_kv / sliding_window_pattern missing";
+        return false;
+    }
+    g.n_head_kv = *std::max_element(nkv.begin(), nkv.end());
+    g.head_dim = std::max(hd_full, hd_swa);   // the per-row buffers' width (the cache is per layer: Layer::hd, n_kv)
+    g.n_rot = rot_full;
+    if (g.n_layers <= 0 || g.n_embd % 256 || g.n_expert <= 0 || g.n_expert > 512 || m.top_k <= 0 || m.top_k > 15 ||
+        g.n_vocab <= 0 || m.window <= 0 || hd_full > 512 || hd_swa > 512) {
+        err = "gemma4: a geometry this engine does not take";
+        return false;
+    }
+    m.arch = Model::Arch::Gemma4;
+    m.has_mtp = false;
+    uint64_t bytes = 0;
+    auto find = [&](const std::string& name, size_t& sh) -> const strata::TensorInfo* {
+        const strata::TensorInfo* t = gm.find(name, &sh);
+        if (!t) {
+            std::fprintf(stderr, "strata-q36: missing %s\n", name.c_str());
+            std::exit(1);
+        }
+        return t;
+    };
+    auto f32 = [&](const std::string& name) -> const float* {
+        size_t sh = 0;
+        const strata::TensorInfo* t = find(name, sh);
+        bytes += t->elements() * 4;
+        return upload_f32(*t, gm.shard(sh).tensor_data(*t));
+    };
+    // the dense weights as they are in the file (no packed Q8_0 copies: on a 12 GB card the VRAM goes to the experts)
+    auto mat = [&](const std::string& name) -> Mat {
+        size_t sh = 0;
+        const strata::TensorInfo* t = find(name, sh);
+        Mat w;
+        w.type = (int) t->type;
+        w.n_in = (int) t->shape[0];
+        w.n_out = (int) t->shape[1];
+        if (!K::native_mmvq_supported(w.type)) {
+            std::fprintf(stderr, "strata-q36: %s is %s, which the native MMVQ does not take\n", name.c_str(), t->type_name());
+            std::exit(1);
+        }
+        const uint64_t nb = strata::tensor_payload_bytes(*t);
+        uint8_t* d = nullptr;
+        CK(cudaMalloc(&d, nb));
+        const uint8_t* src = gm.shard(sh).tensor_data(*t);
+        CK(cudaMemcpy(d, src, nb, cudaMemcpyHostToDevice));
+        q36_trim_range(src, nb);   // the file's pages out of the working set once copied (read-only: nothing written)
+        bytes += nb;
+        w.d = d;
+        return w;
+    };
+    auto L = [](int64_t l, const char* s) { return "blk." + std::to_string(l) + "." + s; };
+    m.layers.resize((size_t) g.n_layers);
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        Layer& y = m.layers[(size_t) l];
+        const bool swa = pat[(size_t) l] != 0;
+        y.attn = true;   // a K / V cache, no recurrent state
+        y.mix = swa ? Mix::GemmaSWA : Mix::GemmaGlobal;
+        y.hd = swa ? hd_swa : hd_full;
+        y.n_kv = nkv[(size_t) l];
+        y.n_rot = swa ? rot_swa : rot_full;
+        y.rope_base = swa ? base_swa : base_full;
+        y.attn_norm = f32(L(l, "attn_norm.weight"));
+        y.post_norm = f32(L(l, "post_attention_norm.weight"));
+        y.wq = mat(L(l, "attn_q.weight"));
+        y.wk = mat(L(l, "attn_k.weight"));
+        {
+            size_t sh = 0;
+            if (gm.find(L(l, "attn_v.weight"), &sh)) y.wv = mat(L(l, "attn_v.weight"));   // global layers: none (V = K)
+        }
+        y.wo = mat(L(l, "attn_output.weight"));
+        y.q_norm = f32(L(l, "attn_q_norm.weight"));
+        y.k_norm = f32(L(l, "attn_k_norm.weight"));
+        y.ffn_norm = f32(L(l, "ffn_norm.weight"));
+        y.post_ffw_norm = f32(L(l, "post_ffw_norm.weight"));
+        y.post_ffw_norm_1 = f32(L(l, "post_ffw_norm_1.weight"));
+        y.post_ffw_norm_2 = f32(L(l, "post_ffw_norm_2.weight"));
+        y.pre_ffw_norm_2 = f32(L(l, "pre_ffw_norm_2.weight"));
+        y.gate_inp_scale = f32(L(l, "ffn_gate_inp.scale"));
+        y.down_scale = f32(L(l, "ffn_down_exps.scale"));
+        y.out_scale = f32(L(l, "layer_output_scale.weight"));
+        y.sh_gate = mat(L(l, "ffn_gate.weight"));
+        y.sh_up = mat(L(l, "ffn_up.weight"));
+        y.sh_down = mat(L(l, "ffn_down.weight"));
+        y.router = f32(L(l, "ffn_gate_inp.weight"));
+        // router_ext: the router and a zero row (Qwen's shared-expert gate row; Gemma has none)
+        CK(cudaMalloc(&y.router_ext, (size_t) (g.n_expert + 1) * g.n_embd * 4));
+        CK(cudaMemset(y.router_ext, 0, (size_t) (g.n_expert + 1) * g.n_embd * 4));
+        CK(cudaMemcpy(y.router_ext, y.router, (size_t) g.n_expert * g.n_embd * 4, cudaMemcpyDeviceToDevice));
+        bytes += (size_t) (g.n_expert + 1) * g.n_embd * 4;
+        size_t sgu = 0, sd = 0;
+        const strata::TensorInfo* tgu = find(L(l, "ffn_gate_up_exps.weight"), sgu);
+        const strata::TensorInfo* td = find(L(l, "ffn_down_exps.weight"), sd);
+        if (!K::native_expert_supported((int) tgu->type, (int) td->type, g.n_embd, g.n_ff)) {
+            err = L(l, "experts are ") + tgu->type_name() + "/" + td->type_name() + ", which the native expert kernels do not take";
+            return false;
+        }
+        y.L = K::native_expert_layout((int) tgu->type, (int) td->type, g.n_embd, g.n_ff);
+        y.L.act = 1;   // GeGLU
+        const size_t gsz = (size_t) g.n_ff * y.L.gu_row, dsz = (size_t) g.n_embd * y.L.d_row;
+        const size_t al = lcm_sz(lcm_sz(block_bytes(y.L.gu_type), block_bytes(y.L.d_type)), 16);
+        y.stride = (y.L.bytes + al - 1) / al * al;
+        y.src_g = gm.shard(sgu).tensor_data(*tgu);
+        y.src_u = y.src_g + gsz;   // expert e: gate rows, then its up rows
+        y.src_gstride = 2 * gsz;
+        y.src_d = gm.shard(sd).tensor_data(*td);
+        y.src_gsz = gsz;
+        y.src_dsz = dsz;
+    }
+    m.rope_freqs = f32("rope_freqs.weight");
+    m.out_norm = f32("output_norm.weight");
+    {
+        size_t sh = 0;
+        if (gm.find("output.weight", &sh)) m.head = mat("output.weight");
+        else m.head = mat("token_embd.weight");   // tied
+        const strata::TensorInfo* t = find("token_embd.weight", sh);
+        m.embd_type = (int) t->type;
+        m.embd_row = row_bytes(m.embd_type, (int64_t) t->shape[0]);
+        m.embd = gm.find("output.weight", &sh) ? mat("token_embd.weight").d : m.head.d;
+    }
+    int n_swa = 0;
+    for (const Layer& y : m.layers) n_swa += y.mix == Mix::GemmaSWA ? 1 : 0;
+    std::fprintf(stderr, "strata-q36: %s: Gemma 4, %lld layers (%d sliding, window %d; %lld global), %lld experts (top %lld), "
+                 "%.2f GiB on the GPU in %.1f s (the routed experts are placed after the engine's buffers)\n", m.path.c_str(),
+                 (long long) g.n_layers, n_swa, m.window, (long long) g.n_layers - n_swa, (long long) g.n_expert,
+                 (long long) m.top_k, (double) bytes / (1 << 30), ms_since(t0) / 1000.0);
+    return true;
+}
+
 bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
     const auto t0 = Clock::now();
     m.file = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
     m.path = path;
+    if (const strata::MetaValue* a = m.file->meta().get("general.architecture"); a && a->s == "gemma4") {
+        (void) t0;
+        (void) want_mtp;
+        return load_gemma4(m, err);
+    }
     const strata::GgufModel& gm = *m.file;
     if (!strata::core::geometry_from_gguf(gm.meta(), m.g, m.top_k, err)) return false;
     if (m.g.family != strata::ModelFamily::Qwen35Moe) {
@@ -3441,6 +3649,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         const bool is_mtp = l == g.n_layers;
         Layer& y = is_mtp ? m.mtp : m.layers[(size_t) l];
         y.attn = is_mtp || strata::core::is_qsa_layer(g, l);
+        y.mix = y.attn ? Mix::QwenAttn : Mix::GDN;
         y.attn_norm = f32(L(l, "attn_norm.weight"));
         y.post_norm = f32(L(l, "post_attention_norm.weight"));
         if (!y.attn) {
@@ -3551,8 +3760,9 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
 
 /// Expert e of layer L as its native blob [gate | up | down] (L.L.bytes) at dst (host memory).
 void expert_blob(const Layer& L, int64_t e, uint8_t* dst) {
-    std::memcpy(dst, L.src_g + (size_t) e * L.src_gsz, L.src_gsz);
-    std::memcpy(dst + L.L.up_off, L.src_u + (size_t) e * L.src_gsz, L.src_gsz);
+    const size_t gs = L.src_gstride ? L.src_gstride : L.src_gsz;
+    std::memcpy(dst, L.src_g + (size_t) e * gs, L.src_gsz);
+    std::memcpy(dst + L.L.up_off, L.src_u + (size_t) e * gs, L.src_gsz);
     std::memcpy(dst + L.L.down_off, L.src_d + (size_t) e * L.src_dsz, L.src_dsz);
 }
 
@@ -4953,6 +5163,14 @@ struct Engine {
         if (sp_on) CK(cudaMemcpy(d_sp_stab, sp_stats_h.data(), sp_stats_h.size() * sizeof(__half*), cudaMemcpyHostToDevice));
     }
 
+    /// A layer's K (or V) cache in values: Qwen's every attention layer n_head_kv x cells x head_dim; Gemma's its own
+    /// heads and width, a sliding layer a ring of the window's cells (MM2b-2)
+    size_t kv_layer_vals(const Layer& L) const {
+        const auto& g = m->g;
+        if (L.mix == Mix::GemmaSWA) return (size_t) L.n_kv * std::min(kv_cells(), (size_t) m->window) * (size_t) L.hd;
+        if (L.mix == Mix::GemmaGlobal) return (size_t) L.n_kv * kv_cells() * (size_t) L.hd;
+        return (size_t) g.n_head_kv * kv_cells() * g.head_dim;
+    }
     void alloc_session(Sess& ss) const {
         const auto& g = m->g;
         const size_t C = (size_t) g.ssm_conv_channels;
@@ -4960,8 +5178,8 @@ struct Engine {
             if (L.attn) {
                 ss.conv.push_back(nullptr);
                 ss.S.push_back(nullptr);
-                ss.kc.push_back(kv_alloc((size_t) g.n_head_kv * kv_cells() * g.head_dim));
-                ss.vc.push_back(kv_alloc((size_t) g.n_head_kv * kv_cells() * g.head_dim));
+                ss.kc.push_back(kv_alloc(kv_layer_vals(L)));
+                ss.vc.push_back(kv_alloc(kv_layer_vals(L)));
             } else {
                 ss.conv.push_back(dalloc(C * (g.ssm_d_conv - 1)));
                 ss.S.push_back(dalloc((size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size));
@@ -5129,6 +5347,8 @@ struct Engine {
             std::fprintf(stderr, "strata-q36: cuBLAS handle failed\n");
             std::exit(1);
         }
+        if (model.arch == Model::Arch::Gemma4 && std::getenv("STRATA_Q36_ATT_MFLOATS") == nullptr)
+            kAttScoreFloats = (size_t) 16 << 20;   // MM2b-2: 64 MB (+ 32 MB FP16) on the 12 GB card
         att_s = dalloc(kAttScoreFloats);
         sk_part = dalloc((size_t) kSplitK * T * (g.n_expert + 1));
         att_p16 = dalloc_t<__half>(kAttScoreFloats);
@@ -5144,8 +5364,13 @@ struct Engine {
                              fa2seg(), 4.0 * (double) g.n_head_kv * (double) cells * (double) g.head_dim / (1 << 30),
                              4.0 * (double) g.n_head_kv * (double) ctx * (double) g.head_dim / (1 << 30));
             }
-            k16 = dalloc_t<__half>((size_t) g.n_head_kv * cells * g.head_dim);
-            v16 = dalloc_t<__half>((size_t) g.n_head_kv * cells * g.head_dim);
+            size_t vals16 = (size_t) g.n_head_kv * cells * g.head_dim;
+            if (model.arch == Model::Arch::Gemma4) {   // MM2b-2: the biggest layer's cache (MM2b-5 sizes the prompt path)
+                vals16 = 0;
+                for (const Layer& L : m->layers) vals16 = std::max(vals16, kv_layer_vals(L));
+            }
+            k16 = dalloc_t<__half>(vals16);
+            v16 = dalloc_t<__half>(vals16);
         }
         q16 = dalloc_t<__half>(T * g.n_head * g.head_dim);
         if (att16_on()) ensure_o16(T * g.n_head * g.head_dim);   // (allocated before the slots)
@@ -5161,7 +5386,8 @@ struct Engine {
             std::fprintf(stderr, "strata-q36: STRATA_Q36_LM=1: prompts layer-major in super-chunks of %d x %zu tokens "
                          "(%.2f GiB of VRAM)\n", lm_chunks, T, (double) lm_chunks * T * N * 8 / (1 << 30));
         }
-        use_mmq = MMQ::built() && std::getenv("STRATA_Q36_NO_MMQ") == nullptr;
+        // (Gemma 4: the prompt experts on the native grouped kernels until MM2b-5 gives MMQ the GeGLU)
+        use_mmq = MMQ::built() && std::getenv("STRATA_Q36_NO_MMQ") == nullptr && model.arch != Model::Arch::Gemma4;
         auto mmq_ok = [&](const Layer& L) {
             return MMQ::supported(L.L.gu_type) && MMQ::supported(L.L.d_type) && MMQ::fits(L.L.gu_type, 2 * g.n_ff) &&
                    MMQ::fits(L.L.d_type, g.n_embd);
@@ -5219,6 +5445,8 @@ struct Engine {
         // KV_RAM: the split-K path runs only batches of <= kGemmT rows (decode, verify) - their partials at a long
         // context would be ~1 GiB with 64 query tokens
         if (kvr_on) att_rows = (int) (g.n_head * std::min<int64_t>((int64_t) T, kGemmT));
+        // MM2b-2 Gemma 4: decode / verify batches only (its prompt attention is MM2b-5's)
+        if (model.arch == Model::Arch::Gemma4) att_rows = (int) (g.n_head * kVerify);
         pacc = dalloc((size_t) att_rows * n_chunk * g.head_dim);
         pm = dalloc((size_t) att_rows * n_chunk);
         pl = dalloc((size_t) att_rows * n_chunk);
@@ -5267,7 +5495,12 @@ struct Engine {
         }
         for (Sess& ss : sess) alloc_session(ss);
         if (kvr_on) kvr_init();
-        {
+        if (model.arch == Model::Arch::Gemma4) {
+            size_t b = 0;
+            for (const Layer& L : m->layers) b += kv_bytes(kv_layer_vals(L)) * 2;
+            std::fprintf(stderr, "strata-q36: KV cache %s, %.2f GiB per session at a context of %d (sliding layers: a ring "
+                         "of %d cells)\n", kv_name(), (double) b / (1 << 30), ctx, m->window);
+        } else {
             size_t n_attn = m->has_mtp ? 1 : 0;
             for (const Layer& L : m->layers) n_attn += L.attn ? 1 : 0;
             std::fprintf(stderr, "strata-q36: KV cache %s%s, %.2f GiB per session at a context of %d\n", kv_name(),
@@ -6203,6 +6436,407 @@ struct Engine {
     /// One layer for T rows: x (the residual) += mixer(h); then MoE; x += moe; `hout` = rms(x) * wn (the next norm).
     /// `li` indexes the layer's state; positions *dpos .. + T - 1 (device), p0 the same on the host (eager grids);
     /// `verify`: a verify window - the GDN state is read, not written (commit() writes it for the kept rows).
+    /// MM1: a delta-net (GDN) layer's mixer, to y (moved out of layer() unchanged)
+    void mix_gdn(const Layer& L, size_t li, int T, int64_t p0, const int32_t* dpos, bool graph_mode, bool verify) {
+        const auto& g = m->g;
+        [[maybe_unused]] const int N = (int) g.n_embd, Kp = (int) m->top_k, FF = (int) g.n_ff, FS = (int) g.n_ff_shexp;
+        [[maybe_unused]] const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, D = (int) g.ssm_state_size;
+        [[maybe_unused]] const int C = (int) g.ssm_conv_channels;
+        [[maybe_unused]] const int H = (int) g.n_head, HKV = (int) g.n_head_kv, HD = (int) g.head_dim;
+        float* qkv_b = verify ? v_qkv[li] : qkv;
+        float* hc_b = verify ? v_hc[li] : hc;
+        float* al_b = verify ? v_alpha[li] : alpha;
+        float* be_b = verify ? v_beta[li] : beta;
+        prep_in(T);
+        apply(L.qkv, xq, qkv_b, T);
+        apply(L.zg, xq, z, T);
+        if (T <= kGemmT) {
+            k_gdn_ab<<<dim3(rows8(2 * HV), T), kThreads, 0, st>>>(L.alpha, L.beta, h, L.dt, L.ssm_a, al_b, be_b, N,
+                                                                  HV);
+        } else {
+            static const bool sg8 = [] { const char* v = std::getenv("STRATA_Q36_SGEMM8"); return v && v[0] == '1'; }();
+            // P-1: alpha and beta in one pass when k_sgemm_nt would not split K (T >= 2048 here: 128+ blocks)
+            if (sg8 && HV == 32 && N % 16 == 0 && (T + 15) / 16 >= 128) {
+                k_sgemm_ab<<<dim3(1, (T + 15) / 16), 256, 0, st>>>(L.alpha, L.beta, h, al_b, be_b, N, T);
+            } else {
+                f32mm(L.alpha, h, al_b, N, HV, T);
+                f32mm(L.beta, h, be_b, N, HV, T);
+            }
+            k_gdn_gb<<<grid1((int64_t) HV * T), kThreads, 0, st>>>(al_b, L.dt, L.ssm_a, be_b, HV, T);
+        }
+        pmark("delta-net: qkv / z / a / b projections");
+        if (rows_mode) {   // batch rows: a slot's rows (one, or a verify window's two) in sequence on its own state
+            k_conv_seq<<<dim3(C / 128, rows_G), 128, 0, st>>>(nullptr, qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, 1,
+                                                              !verify, d_conv_tab + li * n_sess, d_gslot, d_grow0, d_gcnt);
+            k_gdn_seq<<<dim3(HV, rows_G), dim3(128, 4), 0, st>>>(nullptr, hc_b, C, al_b, be_b, z, L.ssm_norm, m->eps,
+                                                                 gdn_y, HK, HV, 1, !verify, d_S_tab + li * n_sess,
+                                                                 d_gslot, d_grow0, d_gcnt);
+        } else {
+            // one token, a window or a chunk: the same kernels (every token in one launch each), so a decode step and a
+            // verify window compute bitwise the same rows and the MTP's greedy text is the plain greedy text.  (Strata's
+            // fused single-token kernels are not used here: fused_gdn_conv_l2's 4-tap sum contracts into FMAs
+            // differently from k_conv_seq's, a 1-ulp difference in h that the Q8_1 activation rounding can turn into a
+            // flipped near-tie later; with them the KL is the same, 1.05x / 0.81x the floor, but MTP would not be exact.)
+            // a prompt chunk: tiles of kConvTile tokens side by side (tile mode); else one block per head walks the tokens
+            const int tiles = (fast_k && T > kGemmT && !verify) ? (T + kConvTile - 1) / kConvTile : 1;
+            k_conv_seq<<<dim3(C / 128, tiles), 128, 0, st>>>(conv[li], qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, T, !verify);
+            pmark("delta-net: conv + q/k norm");
+            if (T > kGemmT && !verify) {   // a prompt chunk: the column-split delta rule, then the norm
+                const int nblk = (T + kGcC - 1) / kGcC;
+#if !defined(STRATA_USE_HIP)
+                if (gdn_tc_on() && D == 128 && att_s != nullptr &&
+                    q36tc::run(S[li], hc_b, C, al_b, be_b, gdn_y, HK, HV, T, gdn_vmap(HK, HV), att_s, kAttScoreFloats * 4, st)) {
+                    // R2: the tensor-core scan (att_s is free in a delta-net layer: its scratch)
+                } else
+#endif
+                if (gdn_chunk_on() && D == 128 && att_s != nullptr && (size_t) nblk * HV * kGcPer <= kAttScoreFloats) {
+                    // STRATA_Q36_GDN_CHUNK: blocks of kGcC tokens (att_s is free in a delta-net layer: scratch)
+#if defined(STRATA_USE_HIP)
+                    k_gdn_chunk_prep<<<dim3(nblk, HV), 256, 0, st>>>(hc_b, C, al_b, be_b, att_s, HK, HV, T);
+#else
+                    k_gdn_chunk_prep<<<dim3(nblk, HV), 256, kGcPrepSmem, st>>>(hc_b, C, al_b, be_b, att_s, HK, HV, T);
+#endif
+                    pmark("delta-net: chunk prep (W, P)");
+                    k_gdn_chunk_scan<<<dim3(HV, 4), 256, 0, st>>>(S[li], hc_b, C, att_s, gdn_y, HK, HV, T);
+                } else
+                {
+                    static const int cg = [] { const char* v = std::getenv("STRATA_Q36_GDN_COLS"); return v ? std::atoi(v) : 4; }();
+                    if (cg == 16)
+                        k_gdn_seq_cols<16><<<dim3(HV, 16), dim3(8, 16), 0, st>>>(S[li], hc_b, C, al_b, be_b, gdn_y, HK, HV, T);
+                    else if (cg == 8)
+                        k_gdn_seq_cols<8><<<dim3(HV, 8), dim3(16, 16), 0, st>>>(S[li], hc_b, C, al_b, be_b, gdn_y, HK, HV, T);
+                    else
+                        k_gdn_seq_cols<<<dim3(HV, kGdnColGroups), dim3(128 / kGdnColGroups, 16), 0, st>>>(S[li], hc_b, C,
+                                                                                al_b, be_b, gdn_y, HK, HV, T);
+                }
+                pmark("delta-net: recurrence (k_gdn_seq_cols)");
+                k_gdn_norm<<<dim3(HV, T), 128, 0, st>>>(gdn_y, z, L.ssm_norm, m->eps, gdn_y, HV);
+            } else {   // decode, verify windows and commits: one kernel, so a window's rows are a decode step's rows
+                k_gdn_seq<<<HV, dim3(128, 4), 0, st>>>(S[li], hc_b, C, al_b, be_b, z, L.ssm_norm, m->eps, gdn_y, HK, HV,
+                                                       T, !verify);
+            }
+        }
+        pmark("delta-net: gated norm (decode: + recurrence)");
+        mm(L.ssm_out, gdn_y, y, T);
+    }
+
+    /// MM1: a Qwen3.6 gated full-attention layer's mixer, to y (moved out of layer() unchanged); false: the K / V
+    /// only pass (kv_only_pass) stopped after k_attn_prep, and layer() returns at once
+    bool mix_qattn(const Layer& L, size_t li, int T, int64_t p0, const int32_t* dpos, bool graph_mode, bool verify) {
+        const auto& g = m->g;
+        [[maybe_unused]] const int N = (int) g.n_embd, Kp = (int) m->top_k, FF = (int) g.n_ff, FS = (int) g.n_ff_shexp;
+        [[maybe_unused]] const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, D = (int) g.ssm_state_size;
+        [[maybe_unused]] const int C = (int) g.ssm_conv_channels;
+        [[maybe_unused]] const int H = (int) g.n_head, HKV = (int) g.n_head_kv, HD = (int) g.head_dim;
+        prep_in(T);
+        apply(L.wq, xq, qg, T);
+        apply(L.wk, xq, kx, T);
+        apply(L.wv, xq, vx, T);
+        RowSel rs;
+        if (rows_mode) {
+            rs.cell = d_rcell;
+            rs.slot = d_rslot;
+            rs.delta = d_rdelta;
+            rs.kc = d_kc_tab + li * n_sess;
+            rs.vc = d_vc_tab + li * n_sess;
+        }
+        if (kvq8())
+            k_attn_prep<int8_t><<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate,
+                rows_mode ? nullptr : (int8_t*) kc[li], rows_mode ? nullptr : (int8_t*) vc[li], H, HKV, HD, m->n_rot,
+                dpos, ctx, m->rope_base, m->eps, d_delta, mtab_now, rs, kv_qb(), rows_mode ? KvTab() : kvtab(li));
+        else if (kv16())
+            k_attn_prep<__half><<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate,
+                rows_mode ? nullptr : (__half*) kc[li], rows_mode ? nullptr : (__half*) vc[li], H, HKV, HD, m->n_rot,
+                dpos, ctx, m->rope_base, m->eps, d_delta, mtab_now, rs);
+        else
+            k_attn_prep<float><<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate,
+                rows_mode ? nullptr : kc[li], rows_mode ? nullptr : vc[li], H, HKV, HD, m->n_rot, dpos, ctx,
+                m->rope_base, m->eps, d_delta, mtab_now, rs);
+        // WK1 (STRATA_Q36_MTP_KVONLY=1): the MTP block's prompt pass needs only the K / V cells k_attn_prep just
+        // wrote (the same projections and kernel as the full pass): no attention, output projection, residual or MoE
+        if (kv_only_pass) return false;
+        if (T > kGemmT) {
+            // a prompt chunk: scores = Q K^T and out = P V as FP16 GEMMs (FP32 accumulation, FP32 scores) per KV
+            // head (its query heads one strided batch over the shared K / V), the causal softmax in between writing
+            // FP16 probabilities; the queries in slices whose scores fit
+            const int P = (int) p0 + T;
+            if (kvr_on && P > (fa2seg() > 0 ? kvr_nwin * KvRam::kSeg : (int) kv_cells())) {   // KV_RAM past the FP16 operands' room: blocks of it
+                attn_prompt_blocked(li, T, p0);
+            } else {
+            const int ldp = (P + 7) / 8 * 8;
+            const int tq = (int) std::max<int64_t>(1, std::min<int64_t>(T, (int64_t) (kAttScoreFloats / ((size_t) H * ldp))));
+            const int G = H / HKV;
+            const float one = 1.0f, zero = 0.0f;
+            // f16 cache: the GEMMs read its cells in place (a KV head's cells are contiguous, ctx rows apart per head)
+            const bool in_place = kv16();
+            if (kvq8() && fa2seg() > 0) {
+                // (R5: copied a segment at a time below; R7: through the KV_RAM table)
+            } else if (kvq8() && kvr_on && att_fast_on() && HD % 8 == 0 && kv_qb() % 8 == 0)
+                k_kv_q8_f16_tab8<<<grid1((int64_t) HKV * P * HD / 8), kThreads, 0, st>>>(kvtab(li), k16, v16, 0, P, HD,
+                                                                                          HKV, kv_qb());
+            else if (kvq8() && kvr_on)
+                k_kv_q8_f16_tab<<<grid1((int64_t) HKV * P * HD), kThreads, 0, st>>>(kvtab(li), k16, v16, 0, P, HD, HKV,
+                                                                                     kv_qb());
+            else if (kvq8() && fa2q8_on()) {
+                // (FA2 reads the 8-bit cells itself)
+            } else if (kvq8() && fa2seg() > 0) {
+                // (R5: copied a segment at a time below)
+            } else if (kvq8())
+                k_kv_q8_f16<<<grid1((int64_t) HKV * P * HD), kThreads, 0, st>>>((const int8_t*) kc[li],
+                    (const int8_t*) vc[li], k16, v16, ctx, P, HD, HKV, kv_qb());
+            else if (!in_place)
+                k_kv_f16<<<grid1((int64_t) HKV * P * HD), kThreads, 0, st>>>(kc[li], vc[li], k16, v16, ctx, P, HD, HKV);
+            const __half* kbase = in_place ? (const __half*) kc[li] : k16;
+            const __half* vbase = in_place ? (const __half*) vc[li] : v16;
+            const size_t kv_head = in_place ? (size_t) ctx * HD : (size_t) P * HD;
+            k_to_f16<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(q, q16, (int64_t) T * H * HD);
+            pmark("prompt attention: q / k / v projections, prep, FP16 copies");
+            static const bool fa2_check = std::getenv("STRATA_Q36_FA2_CHECK") != nullptr;
+            std::vector<float> fa2_out;
+            if (oracle() == 1) {   // TO2 (a): no attention kernels (att left as it is)
+            } else if (fa2_ok()) {   // STRATA_Q36_FA2: tensor cores, online softmax (then gated by k_gate_mul)
+#if !defined(STRATA_USE_HIP)
+                if (fa2q8_on())
+                    k_fa2_prompt<true><<<dim3((T + fa2::Q - 1) / fa2::Q, HKV), 256, fa2::kSmem, st>>>(q16, nullptr, nullptr, T,
+                        H, ctx, (int) p0, 1.0f / sqrtf((float) HD), att, (const int8_t*) kc[li], (const int8_t*) vc[li], kv_qb());
+                else if (fa2seg() > 0) {   // R5: segments, each copied to FP16 then attended, the state carried
+                    const int seg = fa2seg();
+                    for (int lo = 0; lo < P; lo += seg) {
+                        const int hi = std::min(P, lo + seg), n = hi - lo;
+                        int ld = seg;
+                        if (kvr_on) {   // R7: the segment's cells through the table (the same values), ld = n
+                            k_kv_q8_f16_tab<<<grid1((int64_t) HKV * n * HD), kThreads, 0, st>>>(kvtab(li), k16, v16, lo, n, HD,
+                                                                                                HKV, kv_qb());
+                            ld = n;
+                        } else {
+                            k_kv_q8_f16_seg<<<grid1((int64_t) HKV * n * HD), kThreads, 0, st>>>((const int8_t*) kc[li],
+                                (const int8_t*) vc[li], k16, v16, ctx, lo, n, seg, HD, HKV, kv_qb());
+                        }
+                        if (fa2q_on())   // P-1: two blocks a SM, the same bits
+                            k_fa2q_prompt<<<dim3((T + fa2q::Q - 1) / fa2q::Q, HKV), 256, fa2q::kSmem, st>>>(q16, k16, v16, T, H, ld,
+                                (int) p0, 1.0f / sqrtf((float) HD), att, lo, hi, (lo == 0 ? 1 : 0) | (hi >= P ? 2 : 0), fa2_sml);
+                        else
+                        k_fa2p_prompt<<<dim3((T + fa2p::Q - 1) / fa2p::Q, HKV), 256, fa2p::kSmem, st>>>(q16, k16, v16, T, H, ld,
+                            (int) p0, 1.0f / sqrtf((float) HD), att, lo, hi, (lo == 0 ? 1 : 0) | (hi >= P ? 2 : 0), fa2_sml);
+                    }
+                } else if (fa2p_on() && fa2q_on())   // P-1
+                    k_fa2q_prompt<<<dim3((T + fa2q::Q - 1) / fa2q::Q, HKV), 256, fa2q::kSmem, st>>>(q16, kbase, vbase, T, H,
+                        (int) (kv_head / HD), (int) p0, 1.0f / sqrtf((float) HD), att);
+                else if (fa2p_on())   // R3
+                    k_fa2p_prompt<<<dim3((T + fa2p::Q - 1) / fa2p::Q, HKV), 256, fa2p::kSmem, st>>>(q16, kbase, vbase, T, H,
+                        (int) (kv_head / HD), (int) p0, 1.0f / sqrtf((float) HD), att);
+                else
+                    k_fa2_prompt<<<dim3((T + fa2::Q - 1) / fa2::Q, HKV), 256, fa2::kSmem, st>>>(q16, kbase, vbase, T, H,
+                        (int) (kv_head / HD), (int) p0, 1.0f / sqrtf((float) HD), att);
+                CK(cudaGetLastError());
+                if (fa2_check) {   // STRATA_Q36_FA2_CHECK: the GEMM path below too, compared
+                    fa2_out.resize((size_t) T * H * HD);
+                    CK(cudaMemcpyAsync(fa2_out.data(), att, fa2_out.size() * 4, cudaMemcpyDeviceToHost, st));
+                    CK(cudaStreamSynchronize(st));
+                }
+#endif
+            }
+            if (fa2_ok() && !fa2_check) {   // (k_gate_mul is inside the GEMM path's block below)
+                k_gate_mul<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(att, gate, (int64_t) T * H * HD);
+            } else if (fa_ok()) {   // STRATA_Q36_FA: the fused kernel (the gate in its epilogue)
+                k_fa_prompt<true><<<dim3((T + kFaQ - 1) / kFaQ, HKV), 256, 0, st>>>(q16, kbase, vbase, T, H, P,
+                    (int) (kv_head / HD), 0, (int) p0, 1.0f / sqrtf((float) HD), gate, att, nullptr, nullptr);
+            } else if (att16_on()) {   // STRATA_Q36_ATT_F16: both GEMMs FP16 out (FP32 compute), the scale in alpha
+                const float sc = 1.0f / sqrtf((float) HD);
+                __half* o16b = ensure_o16((size_t) T * H * HD);
+                for (int t0 = 0; t0 < T; t0 += tq) {
+                    const int nt = std::min(tq, T - t0);
+                    // STRATA_Q36_ATT_FAST: the cells this slice's last row sees (the rest were masked to 0 anyway)
+                    const int Ps = att_fast_on() ? (int) std::min<int64_t>(P, p0 + t0 + nt) : P;
+                    for (int kvh = 0; kvh < HKV; ++kvh) {
+                        if (att_tuned(0, Ps, nt, ldp, H, HD, G, sc, kbase + (size_t) kvh * kv_head,
+                                      q16 + ((size_t) t0 * H + kvh * G) * HD, att_p16 + (size_t) kvh * G * nt * ldp))
+                            continue;
+                        if (cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, Ps, nt, HD, &sc, kbase + (size_t) kvh * kv_head,
+                                CUDA_R_16F, HD, 0, q16 + ((size_t) t0 * H + kvh * G) * HD, CUDA_R_16F, H * HD, HD, &zero,
+                                att_p16 + (size_t) kvh * G * nt * ldp, CUDA_R_16F, ldp, (long long) nt * ldp, G,
+                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                            std::fprintf(stderr, "strata-q36: attention scores GEMM failed\n");
+                            std::exit(1);
+                        }
+                    }
+                    pmark("prompt attention: scores GEMM");
+                    if (att_fast_on())
+                        k_attn_softmax16_h8<<<dim3(nt, H), 256, 0, st>>>(att_p16, ldp, nt, Ps, (int) p0 + t0);
+                    else
+                        k_attn_softmax16_h<<<dim3(nt, H), kThreads, 0, st>>>(att_p16, ldp, nt, P, (int) p0 + t0);
+                    pmark("prompt attention: softmax");
+                    for (int kvh = 0; kvh < HKV; ++kvh)
+                        attn_values16(vbase + (size_t) kvh * kv_head, att_p16 + (size_t) kvh * G * nt * ldp,
+                                      o16b + ((size_t) t0 * H + kvh * G) * HD, Ps, nt, ldp, H, HD, G);
+                    pmark("prompt attention: values GEMM");
+                }
+                k_h2f_gate<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(o16b, gate, att, (int64_t) T * H * HD);
+            } else {
+            for (int t0 = 0; t0 < T; t0 += tq) {
+                const int nt = std::min(tq, T - t0);
+                for (int kvh = 0; kvh < HKV; ++kvh) {
+                    const __half* Kh = kbase + (size_t) kvh * kv_head;
+                    const __half* Qh = q16 + ((size_t) t0 * H + kvh * G) * HD;
+                    float* Sh = att_s + (size_t) kvh * G * nt * ldp;
+                    if (cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, P, nt, HD, &one, Kh, CUDA_R_16F, HD,
+                                                   0, Qh, CUDA_R_16F, H * HD, HD, &zero, Sh, CUDA_R_32F, ldp,
+                                                   (long long) nt * ldp, G, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) !=
+                        CUBLAS_STATUS_SUCCESS) {
+                        std::fprintf(stderr, "strata-q36: attention scores GEMM failed\n");
+                        std::exit(1);
+                    }
+                }
+                k_attn_softmax16<<<dim3(nt, H), kThreads, 0, st>>>(att_s, att_p16, ldp, nt, P, (int) p0 + t0,
+                                                                   1.0f / sqrtf((float) HD));
+                for (int kvh = 0; kvh < HKV; ++kvh) {
+                    const __half* Vh = vbase + (size_t) kvh * kv_head;
+                    const __half* Sh = att_p16 + (size_t) kvh * G * nt * ldp;
+                    float* Oh = att + ((size_t) t0 * H + kvh * G) * HD;
+                    if (cublasGemmStridedBatchedEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, HD, nt, P, &one, Vh, CUDA_R_16F, HD,
+                                                   0, Sh, CUDA_R_16F, ldp, (long long) nt * ldp, &zero, Oh, CUDA_R_32F,
+                                                   H * HD, HD, G, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) !=
+                        CUBLAS_STATUS_SUCCESS) {
+                        std::fprintf(stderr, "strata-q36: attention values GEMM failed\n");
+                        std::exit(1);
+                    }
+                }
+            }
+            if (!fa2_out.empty()) {
+                std::vector<float> ref(fa2_out.size());
+                CK(cudaMemcpyAsync(ref.data(), att, ref.size() * 4, cudaMemcpyDeviceToHost, st));
+                CK(cudaStreamSynchronize(st));
+                double md = 0, mr = 0;
+                size_t at = 0;
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    const double d = std::fabs((double) ref[i] - fa2_out[i]);
+                    if (d > md || d != d) { md = d; at = i; }
+                    mr = std::max(mr, (double) std::fabs(ref[i]));
+                }
+                std::fprintf(stderr, "strata-q36 fa2 check: layer %zu T %d at %lld: max |diff| %.5f at row %zu head %zu (max |ref| %.3f; %f vs %f)\n",
+                             li, T, (long long) p0, md, at / ((size_t) H * HD), at / HD % H, mr, ref[at], fa2_out[at]);
+            }
+            k_gate_mul<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(att, gate, (int64_t) T * H * HD);
+            }   // (the GEMM path)
+            }   // (the unblocked prompt attention)
+        } else {
+            // split-K over 256-cell chunks; the chunk grid covers every cell a row can see (graph mode: the whole
+            // context, past-the-end chunks return at once)
+            const int rows_per = att_rows / H;
+            for (int t0 = 0; t0 < T; t0 += rows_per) {
+                const int nt = std::min(rows_per, T - t0);
+                const int nc = graph_mode ? (graph_nc > 0 ? std::min(n_chunk, graph_nc) : n_chunk)
+                                          : (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
+                int m_win = -1, m_bias = 0;   // the merge's sparse layout (STRATA_Q36_SPARSE)
+                if (kvq8()) {
+                    const int8_t* kq = rows_mode ? nullptr : (const int8_t*) kc[li];
+                    const int8_t* vq = rows_mode ? nullptr : (const int8_t*) vc[li];
+                    const KvTab kt = rows_mode ? KvTab() : kvtab(li);
+                    // the KV-head-shared kernel: eager steps with enough chunks (graph mode: the grid is fixed)
+                    const bool gqa_use = gqa_on() && kv_dot8() && !rows_mode && !graph_mode && nc >= gqa_min();
+                    auto part = [&](const KvTab& tb, int c0, int c1) {   // chunks [c0, c1)
+                        if (c1 <= c0) return;
+                        if (gqa_use) {
+                            k_attn_part_q8g<<<dim3(c1 - c0, HKV), 256, 0, st>>>(q, kq, vq, dpos, t0, nt, H, HKV, ctx,
+                                1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, kv_qb(), tb, c0, 0, 0);
+                            return;
+                        }
+                        static const bool q8g = [] { const char* v = std::getenv("STRATA_Q36_ATT_Q8G"); return v && v[0] == '1'; }();
+                        // D-1: from STRATA_Q36_ATT_Q8G_MIN (64) chunks only (at short contexts its grid is too small)
+                        static const int q8g_min = [] { const char* v = std::getenv("STRATA_Q36_ATT_Q8G_MIN"); return v ? std::atoi(v) : 64; }();
+                        if (q8g && kv_dot8() && H == 8 * HKV && c1 - c0 >= q8g_min) {   // R6: a block per (chunk, KV head), the same bits
+                            static const bool tr = [] { const char* v = std::getenv("STRATA_Q36_ATT_TR"); return v && v[0] == '1'; }();
+                            if (tr)   // D-2 SD6: the transposing butterfly for the 8 heads' scores (the same bits)
+                                k_attn_part_q8g<true, true><<<dim3(c1 - c0, nt * HKV), kChunkCells, 0, st>>>(q, kq, vq, dpos, t0, H,
+                                    HKV, ctx, 1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs, kv_qb(), tb, c0);
+                            else
+                            k_attn_part_q8g<true><<<dim3(c1 - c0, nt * HKV), kChunkCells, 0, st>>>(q, kq, vq, dpos, t0, H, HKV,
+                                ctx, 1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs, kv_qb(), tb, c0);
+                            return;
+                        }
+                        if (kv_dot8())
+                            k_attn_part_q8<true><<<dim3(c1 - c0, nt * H), kChunkCells, 0, st>>>(q, kq, vq, dpos, t0, H, HKV,
+                                ctx, 1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs, kv_qb(), tb, c0);
+                        else
+                            k_attn_part_q8<false><<<dim3(c1 - c0, nt * H), kChunkCells, 0, st>>>(q, kq, vq, dpos, t0, H, HKV,
+                                ctx, 1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs, kv_qb(), tb, c0);
+                    };
+                    const int win_c = kvr_on ? kvr_nwin * (KvRam::kSeg / kChunkCells) : nc;
+                    // sparse: the window's cells, the best-scored far pages and the recent cells (see sp_plan)
+                    SpPlan sp;
+                    if (!rows_mode && nc > win_c && sp_plan(p0 + t0 + nt, sp)) {
+                        part(kt, 0, win_c);
+                        k_sp_score<<<dim3(sp.n_cand, HKV), 256, 0, st>>>(q + (size_t) t0 * H * HD, nt, H, HKV,
+                            d_sp_stab + li * (size_t) kvr_nseg, sp.pb, sp.n_cand, sp_score, sp_lm);
+                        k_sp_select<<<HKV, 1024, 0, st>>>(sp_score, sp.n_cand, sp.S, sp.pb, sp_sel);
+                        if (sp_lm) {   // the unselected pages as one estimated partial, in the last slot
+                            k_sp_mark<<<HKV, 256, 0, st>>>(sp_sel, sp.S, sp.pb, sp.n_cand, sp_mark);
+                            k_sp_tail<<<nt * H, 256, 0, st>>>(sp_lm, sp_mark, d_sp_stab + li * (size_t) kvr_nseg, sp.pb,
+                                sp.n_cand, nt, H, HKV, n_chunk - 1, n_chunk, pacc, pm, pl);
+                        }
+                        k_sp_gather<<<dim3(sp.S + sp.nr, HKV), 256, 0, st>>>(kt, sp_sel, sp.S, sp.rp, HKV, kv_qb(), sp_cap,
+                                                                                sp_ck, sp_cv, r6_on ? r6_sealed : 0);
+                        const int cc = (p0 + t0 + nt + sp.bias + kChunkCells - 1) / kChunkCells;
+                        if (gqa_use)
+                            k_attn_part_q8g<<<dim3(cc, HKV), 256, 0, st>>>(q, sp_ck, sp_cv, dpos, t0, nt, H, HKV, sp_cap,
+                                1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, kv_qb(), KvTab(), 0, sp.bias, win_c);
+                        else if (kv_dot8())
+                            k_attn_part_q8<true><<<dim3(cc, nt * H), kChunkCells, 0, st>>>(q, sp_ck, sp_cv, dpos, t0, H, HKV,
+                                sp_cap, 1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs, kv_qb(), KvTab(), 0, sp.bias, win_c);
+                        else
+                            k_attn_part_q8<false><<<dim3(cc, nt * H), kChunkCells, 0, st>>>(q, sp_ck, sp_cv, dpos, t0, H, HKV,
+                                sp_cap, 1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs, kv_qb(), KvTab(), 0, sp.bias, win_c);
+                        m_win = win_c;
+                        m_bias = sp.bias;
+                    } else if (!kvr_on || rows_mode || nc <= win_c) {
+                        part(kt, 0, nc);
+                    } else {   // KV_RAM past the window: the window's chunks, then the host cells in staged rounds
+                        part(kt, 0, win_c);
+                        const int cps = KvRam::kSeg / kChunkCells;   // chunks a segment
+                        const int s_end = (nc + cps - 1) / cps;
+                        for (int s0 = kvr_nwin; s0 < s_end; s0 += kvr_nwin) {
+                            const int s1 = std::min(s_end, s0 + kvr_nwin);
+                            stage_copy(li, s0, s1);
+                            part(stage_tab(s0), s0 * cps, std::min(nc, s1 * cps));
+                        }
+                    }
+                } else {
+                    // f32 / f16: k_attn_part_g (a KV head's G query heads a block) from gf_min() chunks; in graph mode
+                    // both run, each returning at once for the other's rows (the same bits either way)
+                    const bool gf = gf_on() && H == kGfG * HKV;
+                    const bool g_all = gf && graph_mode, g_eager = gf && !graph_mode && nc >= gf_min();
+                    const int gmin = g_all ? gf_min() : 0;
+                    const float sc_ = 1.0f / sqrtf((float) HD);
+                    if (kv16()) {
+                        const __half* k16 = rows_mode ? nullptr : (const __half*) kc[li];
+                        const __half* v16 = rows_mode ? nullptr : (const __half*) vc[li];
+                        if (!g_eager)
+                            k_attn_part<__half><<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, k16, v16, dpos, t0, H, HKV, ctx,
+                                sc_, n_chunk, pacc, pm, pl, rs, gmin);
+                        if (g_all || g_eager)
+                            k_attn_part_g<__half><<<dim3(nc, nt * HKV), kThreads, 0, st>>>(q, k16, v16, dpos, t0, H, HKV,
+                                ctx, sc_, n_chunk, pacc, pm, pl, rs, gmin);
+                    } else {
+                        const float* k32 = rows_mode ? nullptr : kc[li];
+                        const float* v32 = rows_mode ? nullptr : vc[li];
+                        if (!g_eager)
+                            k_attn_part<float><<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, k32, v32, dpos, t0, H, HKV, ctx,
+                                sc_, n_chunk, pacc, pm, pl, rs, gmin);
+                        if (g_all || g_eager)
+                            k_attn_part_g<float><<<dim3(nc, nt * HKV), kThreads, 0, st>>>(q, k32, v32, dpos, t0, H, HKV,
+                                ctx, sc_, n_chunk, pacc, pm, pl, rs, gmin);
+                    }
+                }
+                pmark("attention: decode partials");
+                k_attn_merge<<<nt * H, HD, 0, st>>>(pacc, pm, pl, gate, dpos, t0, H, n_chunk, att, rs, m_win, m_bias,
+                                                    m_win >= 0 && sp_lm ? n_chunk - 1 : -1);
+            }
+        }
+        pmark("attention: merge (decode) / prompt attention");
+        mm(L.wo, att, y, T);
+        return true;
+    }
+
     void layer(const Layer& L, size_t li, int T, int64_t p0, const int32_t* dpos, bool graph_mode, bool verify,
                const float* wn, float* hout) {
         const auto& g = m->g;
@@ -6212,389 +6846,9 @@ struct Engine {
         const int H = (int) g.n_head, HKV = (int) g.n_head_kv, HD = (int) g.head_dim;
         cur_graph_mode = graph_mode;
         pmark("(between layers: the host reaching the next layer)");
-        if (!L.attn) {
-            float* qkv_b = verify ? v_qkv[li] : qkv;
-            float* hc_b = verify ? v_hc[li] : hc;
-            float* al_b = verify ? v_alpha[li] : alpha;
-            float* be_b = verify ? v_beta[li] : beta;
-            prep_in(T);
-            apply(L.qkv, xq, qkv_b, T);
-            apply(L.zg, xq, z, T);
-            if (T <= kGemmT) {
-                k_gdn_ab<<<dim3(rows8(2 * HV), T), kThreads, 0, st>>>(L.alpha, L.beta, h, L.dt, L.ssm_a, al_b, be_b, N,
-                                                                      HV);
-            } else {
-                static const bool sg8 = [] { const char* v = std::getenv("STRATA_Q36_SGEMM8"); return v && v[0] == '1'; }();
-                // P-1: alpha and beta in one pass when k_sgemm_nt would not split K (T >= 2048 here: 128+ blocks)
-                if (sg8 && HV == 32 && N % 16 == 0 && (T + 15) / 16 >= 128) {
-                    k_sgemm_ab<<<dim3(1, (T + 15) / 16), 256, 0, st>>>(L.alpha, L.beta, h, al_b, be_b, N, T);
-                } else {
-                    f32mm(L.alpha, h, al_b, N, HV, T);
-                    f32mm(L.beta, h, be_b, N, HV, T);
-                }
-                k_gdn_gb<<<grid1((int64_t) HV * T), kThreads, 0, st>>>(al_b, L.dt, L.ssm_a, be_b, HV, T);
-            }
-            pmark("delta-net: qkv / z / a / b projections");
-            if (rows_mode) {   // batch rows: a slot's rows (one, or a verify window's two) in sequence on its own state
-                k_conv_seq<<<dim3(C / 128, rows_G), 128, 0, st>>>(nullptr, qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, 1,
-                                                                  !verify, d_conv_tab + li * n_sess, d_gslot, d_grow0, d_gcnt);
-                k_gdn_seq<<<dim3(HV, rows_G), dim3(128, 4), 0, st>>>(nullptr, hc_b, C, al_b, be_b, z, L.ssm_norm, m->eps,
-                                                                     gdn_y, HK, HV, 1, !verify, d_S_tab + li * n_sess,
-                                                                     d_gslot, d_grow0, d_gcnt);
-            } else {
-                // one token, a window or a chunk: the same kernels (every token in one launch each), so a decode step and a
-                // verify window compute bitwise the same rows and the MTP's greedy text is the plain greedy text.  (Strata's
-                // fused single-token kernels are not used here: fused_gdn_conv_l2's 4-tap sum contracts into FMAs
-                // differently from k_conv_seq's, a 1-ulp difference in h that the Q8_1 activation rounding can turn into a
-                // flipped near-tie later; with them the KL is the same, 1.05x / 0.81x the floor, but MTP would not be exact.)
-                // a prompt chunk: tiles of kConvTile tokens side by side (tile mode); else one block per head walks the tokens
-                const int tiles = (fast_k && T > kGemmT && !verify) ? (T + kConvTile - 1) / kConvTile : 1;
-                k_conv_seq<<<dim3(C / 128, tiles), 128, 0, st>>>(conv[li], qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, T, !verify);
-                pmark("delta-net: conv + q/k norm");
-                if (T > kGemmT && !verify) {   // a prompt chunk: the column-split delta rule, then the norm
-                    const int nblk = (T + kGcC - 1) / kGcC;
-#if !defined(STRATA_USE_HIP)
-                    if (gdn_tc_on() && D == 128 && att_s != nullptr &&
-                        q36tc::run(S[li], hc_b, C, al_b, be_b, gdn_y, HK, HV, T, gdn_vmap(HK, HV), att_s, kAttScoreFloats * 4, st)) {
-                        // R2: the tensor-core scan (att_s is free in a delta-net layer: its scratch)
-                    } else
-#endif
-                    if (gdn_chunk_on() && D == 128 && att_s != nullptr && (size_t) nblk * HV * kGcPer <= kAttScoreFloats) {
-                        // STRATA_Q36_GDN_CHUNK: blocks of kGcC tokens (att_s is free in a delta-net layer: scratch)
-#if defined(STRATA_USE_HIP)
-                        k_gdn_chunk_prep<<<dim3(nblk, HV), 256, 0, st>>>(hc_b, C, al_b, be_b, att_s, HK, HV, T);
-#else
-                        k_gdn_chunk_prep<<<dim3(nblk, HV), 256, kGcPrepSmem, st>>>(hc_b, C, al_b, be_b, att_s, HK, HV, T);
-#endif
-                        pmark("delta-net: chunk prep (W, P)");
-                        k_gdn_chunk_scan<<<dim3(HV, 4), 256, 0, st>>>(S[li], hc_b, C, att_s, gdn_y, HK, HV, T);
-                    } else
-                    {
-                        static const int cg = [] { const char* v = std::getenv("STRATA_Q36_GDN_COLS"); return v ? std::atoi(v) : 4; }();
-                        if (cg == 16)
-                            k_gdn_seq_cols<16><<<dim3(HV, 16), dim3(8, 16), 0, st>>>(S[li], hc_b, C, al_b, be_b, gdn_y, HK, HV, T);
-                        else if (cg == 8)
-                            k_gdn_seq_cols<8><<<dim3(HV, 8), dim3(16, 16), 0, st>>>(S[li], hc_b, C, al_b, be_b, gdn_y, HK, HV, T);
-                        else
-                            k_gdn_seq_cols<<<dim3(HV, kGdnColGroups), dim3(128 / kGdnColGroups, 16), 0, st>>>(S[li], hc_b, C,
-                                                                                    al_b, be_b, gdn_y, HK, HV, T);
-                    }
-                    pmark("delta-net: recurrence (k_gdn_seq_cols)");
-                    k_gdn_norm<<<dim3(HV, T), 128, 0, st>>>(gdn_y, z, L.ssm_norm, m->eps, gdn_y, HV);
-                } else {   // decode, verify windows and commits: one kernel, so a window's rows are a decode step's rows
-                    k_gdn_seq<<<HV, dim3(128, 4), 0, st>>>(S[li], hc_b, C, al_b, be_b, z, L.ssm_norm, m->eps, gdn_y, HK, HV,
-                                                           T, !verify);
-                }
-            }
-            pmark("delta-net: gated norm (decode: + recurrence)");
-            mm(L.ssm_out, gdn_y, y, T);
-        } else {
-            prep_in(T);
-            apply(L.wq, xq, qg, T);
-            apply(L.wk, xq, kx, T);
-            apply(L.wv, xq, vx, T);
-            RowSel rs;
-            if (rows_mode) {
-                rs.cell = d_rcell;
-                rs.slot = d_rslot;
-                rs.delta = d_rdelta;
-                rs.kc = d_kc_tab + li * n_sess;
-                rs.vc = d_vc_tab + li * n_sess;
-            }
-            if (kvq8())
-                k_attn_prep<int8_t><<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate,
-                    rows_mode ? nullptr : (int8_t*) kc[li], rows_mode ? nullptr : (int8_t*) vc[li], H, HKV, HD, m->n_rot,
-                    dpos, ctx, m->rope_base, m->eps, d_delta, mtab_now, rs, kv_qb(), rows_mode ? KvTab() : kvtab(li));
-            else if (kv16())
-                k_attn_prep<__half><<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate,
-                    rows_mode ? nullptr : (__half*) kc[li], rows_mode ? nullptr : (__half*) vc[li], H, HKV, HD, m->n_rot,
-                    dpos, ctx, m->rope_base, m->eps, d_delta, mtab_now, rs);
-            else
-                k_attn_prep<float><<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate,
-                    rows_mode ? nullptr : kc[li], rows_mode ? nullptr : vc[li], H, HKV, HD, m->n_rot, dpos, ctx,
-                    m->rope_base, m->eps, d_delta, mtab_now, rs);
-            // WK1 (STRATA_Q36_MTP_KVONLY=1): the MTP block's prompt pass needs only the K / V cells k_attn_prep just
-            // wrote (the same projections and kernel as the full pass): no attention, output projection, residual or MoE
-            if (kv_only_pass) return;
-            if (T > kGemmT) {
-                // a prompt chunk: scores = Q K^T and out = P V as FP16 GEMMs (FP32 accumulation, FP32 scores) per KV
-                // head (its query heads one strided batch over the shared K / V), the causal softmax in between writing
-                // FP16 probabilities; the queries in slices whose scores fit
-                const int P = (int) p0 + T;
-                if (kvr_on && P > (fa2seg() > 0 ? kvr_nwin * KvRam::kSeg : (int) kv_cells())) {   // KV_RAM past the FP16 operands' room: blocks of it
-                    attn_prompt_blocked(li, T, p0);
-                } else {
-                const int ldp = (P + 7) / 8 * 8;
-                const int tq = (int) std::max<int64_t>(1, std::min<int64_t>(T, (int64_t) (kAttScoreFloats / ((size_t) H * ldp))));
-                const int G = H / HKV;
-                const float one = 1.0f, zero = 0.0f;
-                // f16 cache: the GEMMs read its cells in place (a KV head's cells are contiguous, ctx rows apart per head)
-                const bool in_place = kv16();
-                if (kvq8() && fa2seg() > 0) {
-                    // (R5: copied a segment at a time below; R7: through the KV_RAM table)
-                } else if (kvq8() && kvr_on && att_fast_on() && HD % 8 == 0 && kv_qb() % 8 == 0)
-                    k_kv_q8_f16_tab8<<<grid1((int64_t) HKV * P * HD / 8), kThreads, 0, st>>>(kvtab(li), k16, v16, 0, P, HD,
-                                                                                              HKV, kv_qb());
-                else if (kvq8() && kvr_on)
-                    k_kv_q8_f16_tab<<<grid1((int64_t) HKV * P * HD), kThreads, 0, st>>>(kvtab(li), k16, v16, 0, P, HD, HKV,
-                                                                                         kv_qb());
-                else if (kvq8() && fa2q8_on()) {
-                    // (FA2 reads the 8-bit cells itself)
-                } else if (kvq8() && fa2seg() > 0) {
-                    // (R5: copied a segment at a time below)
-                } else if (kvq8())
-                    k_kv_q8_f16<<<grid1((int64_t) HKV * P * HD), kThreads, 0, st>>>((const int8_t*) kc[li],
-                        (const int8_t*) vc[li], k16, v16, ctx, P, HD, HKV, kv_qb());
-                else if (!in_place)
-                    k_kv_f16<<<grid1((int64_t) HKV * P * HD), kThreads, 0, st>>>(kc[li], vc[li], k16, v16, ctx, P, HD, HKV);
-                const __half* kbase = in_place ? (const __half*) kc[li] : k16;
-                const __half* vbase = in_place ? (const __half*) vc[li] : v16;
-                const size_t kv_head = in_place ? (size_t) ctx * HD : (size_t) P * HD;
-                k_to_f16<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(q, q16, (int64_t) T * H * HD);
-                pmark("prompt attention: q / k / v projections, prep, FP16 copies");
-                static const bool fa2_check = std::getenv("STRATA_Q36_FA2_CHECK") != nullptr;
-                std::vector<float> fa2_out;
-                if (oracle() == 1) {   // TO2 (a): no attention kernels (att left as it is)
-                } else if (fa2_ok()) {   // STRATA_Q36_FA2: tensor cores, online softmax (then gated by k_gate_mul)
-#if !defined(STRATA_USE_HIP)
-                    if (fa2q8_on())
-                        k_fa2_prompt<true><<<dim3((T + fa2::Q - 1) / fa2::Q, HKV), 256, fa2::kSmem, st>>>(q16, nullptr, nullptr, T,
-                            H, ctx, (int) p0, 1.0f / sqrtf((float) HD), att, (const int8_t*) kc[li], (const int8_t*) vc[li], kv_qb());
-                    else if (fa2seg() > 0) {   // R5: segments, each copied to FP16 then attended, the state carried
-                        const int seg = fa2seg();
-                        for (int lo = 0; lo < P; lo += seg) {
-                            const int hi = std::min(P, lo + seg), n = hi - lo;
-                            int ld = seg;
-                            if (kvr_on) {   // R7: the segment's cells through the table (the same values), ld = n
-                                k_kv_q8_f16_tab<<<grid1((int64_t) HKV * n * HD), kThreads, 0, st>>>(kvtab(li), k16, v16, lo, n, HD,
-                                                                                                    HKV, kv_qb());
-                                ld = n;
-                            } else {
-                                k_kv_q8_f16_seg<<<grid1((int64_t) HKV * n * HD), kThreads, 0, st>>>((const int8_t*) kc[li],
-                                    (const int8_t*) vc[li], k16, v16, ctx, lo, n, seg, HD, HKV, kv_qb());
-                            }
-                            if (fa2q_on())   // P-1: two blocks a SM, the same bits
-                                k_fa2q_prompt<<<dim3((T + fa2q::Q - 1) / fa2q::Q, HKV), 256, fa2q::kSmem, st>>>(q16, k16, v16, T, H, ld,
-                                    (int) p0, 1.0f / sqrtf((float) HD), att, lo, hi, (lo == 0 ? 1 : 0) | (hi >= P ? 2 : 0), fa2_sml);
-                            else
-                            k_fa2p_prompt<<<dim3((T + fa2p::Q - 1) / fa2p::Q, HKV), 256, fa2p::kSmem, st>>>(q16, k16, v16, T, H, ld,
-                                (int) p0, 1.0f / sqrtf((float) HD), att, lo, hi, (lo == 0 ? 1 : 0) | (hi >= P ? 2 : 0), fa2_sml);
-                        }
-                    } else if (fa2p_on() && fa2q_on())   // P-1
-                        k_fa2q_prompt<<<dim3((T + fa2q::Q - 1) / fa2q::Q, HKV), 256, fa2q::kSmem, st>>>(q16, kbase, vbase, T, H,
-                            (int) (kv_head / HD), (int) p0, 1.0f / sqrtf((float) HD), att);
-                    else if (fa2p_on())   // R3
-                        k_fa2p_prompt<<<dim3((T + fa2p::Q - 1) / fa2p::Q, HKV), 256, fa2p::kSmem, st>>>(q16, kbase, vbase, T, H,
-                            (int) (kv_head / HD), (int) p0, 1.0f / sqrtf((float) HD), att);
-                    else
-                        k_fa2_prompt<<<dim3((T + fa2::Q - 1) / fa2::Q, HKV), 256, fa2::kSmem, st>>>(q16, kbase, vbase, T, H,
-                            (int) (kv_head / HD), (int) p0, 1.0f / sqrtf((float) HD), att);
-                    CK(cudaGetLastError());
-                    if (fa2_check) {   // STRATA_Q36_FA2_CHECK: the GEMM path below too, compared
-                        fa2_out.resize((size_t) T * H * HD);
-                        CK(cudaMemcpyAsync(fa2_out.data(), att, fa2_out.size() * 4, cudaMemcpyDeviceToHost, st));
-                        CK(cudaStreamSynchronize(st));
-                    }
-#endif
-                }
-                if (fa2_ok() && !fa2_check) {   // (k_gate_mul is inside the GEMM path's block below)
-                    k_gate_mul<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(att, gate, (int64_t) T * H * HD);
-                } else if (fa_ok()) {   // STRATA_Q36_FA: the fused kernel (the gate in its epilogue)
-                    k_fa_prompt<true><<<dim3((T + kFaQ - 1) / kFaQ, HKV), 256, 0, st>>>(q16, kbase, vbase, T, H, P,
-                        (int) (kv_head / HD), 0, (int) p0, 1.0f / sqrtf((float) HD), gate, att, nullptr, nullptr);
-                } else if (att16_on()) {   // STRATA_Q36_ATT_F16: both GEMMs FP16 out (FP32 compute), the scale in alpha
-                    const float sc = 1.0f / sqrtf((float) HD);
-                    __half* o16b = ensure_o16((size_t) T * H * HD);
-                    for (int t0 = 0; t0 < T; t0 += tq) {
-                        const int nt = std::min(tq, T - t0);
-                        // STRATA_Q36_ATT_FAST: the cells this slice's last row sees (the rest were masked to 0 anyway)
-                        const int Ps = att_fast_on() ? (int) std::min<int64_t>(P, p0 + t0 + nt) : P;
-                        for (int kvh = 0; kvh < HKV; ++kvh) {
-                            if (att_tuned(0, Ps, nt, ldp, H, HD, G, sc, kbase + (size_t) kvh * kv_head,
-                                          q16 + ((size_t) t0 * H + kvh * G) * HD, att_p16 + (size_t) kvh * G * nt * ldp))
-                                continue;
-                            if (cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, Ps, nt, HD, &sc, kbase + (size_t) kvh * kv_head,
-                                    CUDA_R_16F, HD, 0, q16 + ((size_t) t0 * H + kvh * G) * HD, CUDA_R_16F, H * HD, HD, &zero,
-                                    att_p16 + (size_t) kvh * G * nt * ldp, CUDA_R_16F, ldp, (long long) nt * ldp, G,
-                                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
-                                std::fprintf(stderr, "strata-q36: attention scores GEMM failed\n");
-                                std::exit(1);
-                            }
-                        }
-                        pmark("prompt attention: scores GEMM");
-                        if (att_fast_on())
-                            k_attn_softmax16_h8<<<dim3(nt, H), 256, 0, st>>>(att_p16, ldp, nt, Ps, (int) p0 + t0);
-                        else
-                            k_attn_softmax16_h<<<dim3(nt, H), kThreads, 0, st>>>(att_p16, ldp, nt, P, (int) p0 + t0);
-                        pmark("prompt attention: softmax");
-                        for (int kvh = 0; kvh < HKV; ++kvh)
-                            attn_values16(vbase + (size_t) kvh * kv_head, att_p16 + (size_t) kvh * G * nt * ldp,
-                                          o16b + ((size_t) t0 * H + kvh * G) * HD, Ps, nt, ldp, H, HD, G);
-                        pmark("prompt attention: values GEMM");
-                    }
-                    k_h2f_gate<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(o16b, gate, att, (int64_t) T * H * HD);
-                } else {
-                for (int t0 = 0; t0 < T; t0 += tq) {
-                    const int nt = std::min(tq, T - t0);
-                    for (int kvh = 0; kvh < HKV; ++kvh) {
-                        const __half* Kh = kbase + (size_t) kvh * kv_head;
-                        const __half* Qh = q16 + ((size_t) t0 * H + kvh * G) * HD;
-                        float* Sh = att_s + (size_t) kvh * G * nt * ldp;
-                        if (cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, P, nt, HD, &one, Kh, CUDA_R_16F, HD,
-                                                       0, Qh, CUDA_R_16F, H * HD, HD, &zero, Sh, CUDA_R_32F, ldp,
-                                                       (long long) nt * ldp, G, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) !=
-                            CUBLAS_STATUS_SUCCESS) {
-                            std::fprintf(stderr, "strata-q36: attention scores GEMM failed\n");
-                            std::exit(1);
-                        }
-                    }
-                    k_attn_softmax16<<<dim3(nt, H), kThreads, 0, st>>>(att_s, att_p16, ldp, nt, P, (int) p0 + t0,
-                                                                       1.0f / sqrtf((float) HD));
-                    for (int kvh = 0; kvh < HKV; ++kvh) {
-                        const __half* Vh = vbase + (size_t) kvh * kv_head;
-                        const __half* Sh = att_p16 + (size_t) kvh * G * nt * ldp;
-                        float* Oh = att + ((size_t) t0 * H + kvh * G) * HD;
-                        if (cublasGemmStridedBatchedEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, HD, nt, P, &one, Vh, CUDA_R_16F, HD,
-                                                       0, Sh, CUDA_R_16F, ldp, (long long) nt * ldp, &zero, Oh, CUDA_R_32F,
-                                                       H * HD, HD, G, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) !=
-                            CUBLAS_STATUS_SUCCESS) {
-                            std::fprintf(stderr, "strata-q36: attention values GEMM failed\n");
-                            std::exit(1);
-                        }
-                    }
-                }
-                if (!fa2_out.empty()) {
-                    std::vector<float> ref(fa2_out.size());
-                    CK(cudaMemcpyAsync(ref.data(), att, ref.size() * 4, cudaMemcpyDeviceToHost, st));
-                    CK(cudaStreamSynchronize(st));
-                    double md = 0, mr = 0;
-                    size_t at = 0;
-                    for (size_t i = 0; i < ref.size(); ++i) {
-                        const double d = std::fabs((double) ref[i] - fa2_out[i]);
-                        if (d > md || d != d) { md = d; at = i; }
-                        mr = std::max(mr, (double) std::fabs(ref[i]));
-                    }
-                    std::fprintf(stderr, "strata-q36 fa2 check: layer %zu T %d at %lld: max |diff| %.5f at row %zu head %zu (max |ref| %.3f; %f vs %f)\n",
-                                 li, T, (long long) p0, md, at / ((size_t) H * HD), at / HD % H, mr, ref[at], fa2_out[at]);
-                }
-                k_gate_mul<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(att, gate, (int64_t) T * H * HD);
-                }   // (the GEMM path)
-                }   // (the unblocked prompt attention)
-            } else {
-                // split-K over 256-cell chunks; the chunk grid covers every cell a row can see (graph mode: the whole
-                // context, past-the-end chunks return at once)
-                const int rows_per = att_rows / H;
-                for (int t0 = 0; t0 < T; t0 += rows_per) {
-                    const int nt = std::min(rows_per, T - t0);
-                    const int nc = graph_mode ? (graph_nc > 0 ? std::min(n_chunk, graph_nc) : n_chunk)
-                                              : (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
-                    int m_win = -1, m_bias = 0;   // the merge's sparse layout (STRATA_Q36_SPARSE)
-                    if (kvq8()) {
-                        const int8_t* kq = rows_mode ? nullptr : (const int8_t*) kc[li];
-                        const int8_t* vq = rows_mode ? nullptr : (const int8_t*) vc[li];
-                        const KvTab kt = rows_mode ? KvTab() : kvtab(li);
-                        // the KV-head-shared kernel: eager steps with enough chunks (graph mode: the grid is fixed)
-                        const bool gqa_use = gqa_on() && kv_dot8() && !rows_mode && !graph_mode && nc >= gqa_min();
-                        auto part = [&](const KvTab& tb, int c0, int c1) {   // chunks [c0, c1)
-                            if (c1 <= c0) return;
-                            if (gqa_use) {
-                                k_attn_part_q8g<<<dim3(c1 - c0, HKV), 256, 0, st>>>(q, kq, vq, dpos, t0, nt, H, HKV, ctx,
-                                    1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, kv_qb(), tb, c0, 0, 0);
-                                return;
-                            }
-                            static const bool q8g = [] { const char* v = std::getenv("STRATA_Q36_ATT_Q8G"); return v && v[0] == '1'; }();
-                            // D-1: from STRATA_Q36_ATT_Q8G_MIN (64) chunks only (at short contexts its grid is too small)
-                            static const int q8g_min = [] { const char* v = std::getenv("STRATA_Q36_ATT_Q8G_MIN"); return v ? std::atoi(v) : 64; }();
-                            if (q8g && kv_dot8() && H == 8 * HKV && c1 - c0 >= q8g_min) {   // R6: a block per (chunk, KV head), the same bits
-                                static const bool tr = [] { const char* v = std::getenv("STRATA_Q36_ATT_TR"); return v && v[0] == '1'; }();
-                                if (tr)   // D-2 SD6: the transposing butterfly for the 8 heads' scores (the same bits)
-                                    k_attn_part_q8g<true, true><<<dim3(c1 - c0, nt * HKV), kChunkCells, 0, st>>>(q, kq, vq, dpos, t0, H,
-                                        HKV, ctx, 1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs, kv_qb(), tb, c0);
-                                else
-                                k_attn_part_q8g<true><<<dim3(c1 - c0, nt * HKV), kChunkCells, 0, st>>>(q, kq, vq, dpos, t0, H, HKV,
-                                    ctx, 1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs, kv_qb(), tb, c0);
-                                return;
-                            }
-                            if (kv_dot8())
-                                k_attn_part_q8<true><<<dim3(c1 - c0, nt * H), kChunkCells, 0, st>>>(q, kq, vq, dpos, t0, H, HKV,
-                                    ctx, 1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs, kv_qb(), tb, c0);
-                            else
-                                k_attn_part_q8<false><<<dim3(c1 - c0, nt * H), kChunkCells, 0, st>>>(q, kq, vq, dpos, t0, H, HKV,
-                                    ctx, 1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs, kv_qb(), tb, c0);
-                        };
-                        const int win_c = kvr_on ? kvr_nwin * (KvRam::kSeg / kChunkCells) : nc;
-                        // sparse: the window's cells, the best-scored far pages and the recent cells (see sp_plan)
-                        SpPlan sp;
-                        if (!rows_mode && nc > win_c && sp_plan(p0 + t0 + nt, sp)) {
-                            part(kt, 0, win_c);
-                            k_sp_score<<<dim3(sp.n_cand, HKV), 256, 0, st>>>(q + (size_t) t0 * H * HD, nt, H, HKV,
-                                d_sp_stab + li * (size_t) kvr_nseg, sp.pb, sp.n_cand, sp_score, sp_lm);
-                            k_sp_select<<<HKV, 1024, 0, st>>>(sp_score, sp.n_cand, sp.S, sp.pb, sp_sel);
-                            if (sp_lm) {   // the unselected pages as one estimated partial, in the last slot
-                                k_sp_mark<<<HKV, 256, 0, st>>>(sp_sel, sp.S, sp.pb, sp.n_cand, sp_mark);
-                                k_sp_tail<<<nt * H, 256, 0, st>>>(sp_lm, sp_mark, d_sp_stab + li * (size_t) kvr_nseg, sp.pb,
-                                    sp.n_cand, nt, H, HKV, n_chunk - 1, n_chunk, pacc, pm, pl);
-                            }
-                            k_sp_gather<<<dim3(sp.S + sp.nr, HKV), 256, 0, st>>>(kt, sp_sel, sp.S, sp.rp, HKV, kv_qb(), sp_cap,
-                                                                                    sp_ck, sp_cv, r6_on ? r6_sealed : 0);
-                            const int cc = (p0 + t0 + nt + sp.bias + kChunkCells - 1) / kChunkCells;
-                            if (gqa_use)
-                                k_attn_part_q8g<<<dim3(cc, HKV), 256, 0, st>>>(q, sp_ck, sp_cv, dpos, t0, nt, H, HKV, sp_cap,
-                                    1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, kv_qb(), KvTab(), 0, sp.bias, win_c);
-                            else if (kv_dot8())
-                                k_attn_part_q8<true><<<dim3(cc, nt * H), kChunkCells, 0, st>>>(q, sp_ck, sp_cv, dpos, t0, H, HKV,
-                                    sp_cap, 1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs, kv_qb(), KvTab(), 0, sp.bias, win_c);
-                            else
-                                k_attn_part_q8<false><<<dim3(cc, nt * H), kChunkCells, 0, st>>>(q, sp_ck, sp_cv, dpos, t0, H, HKV,
-                                    sp_cap, 1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs, kv_qb(), KvTab(), 0, sp.bias, win_c);
-                            m_win = win_c;
-                            m_bias = sp.bias;
-                        } else if (!kvr_on || rows_mode || nc <= win_c) {
-                            part(kt, 0, nc);
-                        } else {   // KV_RAM past the window: the window's chunks, then the host cells in staged rounds
-                            part(kt, 0, win_c);
-                            const int cps = KvRam::kSeg / kChunkCells;   // chunks a segment
-                            const int s_end = (nc + cps - 1) / cps;
-                            for (int s0 = kvr_nwin; s0 < s_end; s0 += kvr_nwin) {
-                                const int s1 = std::min(s_end, s0 + kvr_nwin);
-                                stage_copy(li, s0, s1);
-                                part(stage_tab(s0), s0 * cps, std::min(nc, s1 * cps));
-                            }
-                        }
-                    } else {
-                        // f32 / f16: k_attn_part_g (a KV head's G query heads a block) from gf_min() chunks; in graph mode
-                        // both run, each returning at once for the other's rows (the same bits either way)
-                        const bool gf = gf_on() && H == kGfG * HKV;
-                        const bool g_all = gf && graph_mode, g_eager = gf && !graph_mode && nc >= gf_min();
-                        const int gmin = g_all ? gf_min() : 0;
-                        const float sc_ = 1.0f / sqrtf((float) HD);
-                        if (kv16()) {
-                            const __half* k16 = rows_mode ? nullptr : (const __half*) kc[li];
-                            const __half* v16 = rows_mode ? nullptr : (const __half*) vc[li];
-                            if (!g_eager)
-                                k_attn_part<__half><<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, k16, v16, dpos, t0, H, HKV, ctx,
-                                    sc_, n_chunk, pacc, pm, pl, rs, gmin);
-                            if (g_all || g_eager)
-                                k_attn_part_g<__half><<<dim3(nc, nt * HKV), kThreads, 0, st>>>(q, k16, v16, dpos, t0, H, HKV,
-                                    ctx, sc_, n_chunk, pacc, pm, pl, rs, gmin);
-                        } else {
-                            const float* k32 = rows_mode ? nullptr : kc[li];
-                            const float* v32 = rows_mode ? nullptr : vc[li];
-                            if (!g_eager)
-                                k_attn_part<float><<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, k32, v32, dpos, t0, H, HKV, ctx,
-                                    sc_, n_chunk, pacc, pm, pl, rs, gmin);
-                            if (g_all || g_eager)
-                                k_attn_part_g<float><<<dim3(nc, nt * HKV), kThreads, 0, st>>>(q, k32, v32, dpos, t0, H, HKV,
-                                    ctx, sc_, n_chunk, pacc, pm, pl, rs, gmin);
-                        }
-                    }
-                    pmark("attention: decode partials");
-                    k_attn_merge<<<nt * H, HD, 0, st>>>(pacc, pm, pl, gate, dpos, t0, H, n_chunk, att, rs, m_win, m_bias,
-                                                        m_win >= 0 && sp_lm ? n_chunk - 1 : -1);
-                }
-            }
-            pmark("attention: merge (decode) / prompt attention");
-            mm(L.wo, att, y, T);
+        switch (L.mix) {
+        case Mix::GDN: mix_gdn(L, li, T, p0, dpos, graph_mode, verify); break;
+        case Mix::QwenAttn: if (!mix_qattn(L, li, T, p0, dpos, graph_mode, verify)) return; break;
         }
         pmark(L.attn ? "attention layer: projections + attention" : "delta-net: out projection");
         add_rms_post(L, T);
@@ -9045,6 +9299,29 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
                          "budget instead\n");
         }
     }
+    // full[li]: layer li keeps every expert in VRAM (the MTP-only case: every main layer).  MM2b-2 Gemma 4 on a card
+    // the experts do not fit: whole layers in VRAM while they fit beside a 1 GiB reserve (at 512 MiB the driver moved
+    // GPU memory to system RAM: decode 11 -> 0.3 tok/s, MM2a p5), the other layers' experts in pinned host memory on
+    // the CPU pool, no slots.  Host memory holds only those layers (the q36 hybrid mode pins every expert).
+    std::vector<char> full(all.size(), 0);
+    if (mtp_only)
+        for (size_t li = 0; li < all.size(); ++li) full[li] = all[li] != &m.mtp;
+    bool split = false;
+    if (m.arch == Model::Arch::Gemma4 && slots <= 0 && vram_gib < 0) {
+        const size_t g_res = std::max(reserve, (size_t) 1 << 30);
+        budget2 = fr > g_res ? fr - g_res : 0;
+        if (total > budget2) {
+            const size_t Tn = (size_t) E.tmax, Nn = (size_t) g.n_embd, Kn = (size_t) m.top_k;
+            size_t used = Tn * Kn * Nn * 4 + Tn * Kn * 4;   // the CPU part's outputs on the GPU (ecpu, d_miss)
+            for (size_t li = 0; li < all.size(); ++li) {
+                const size_t lb = all[li]->stride * (size_t) ne + kMmqTail;
+                if (used + lb > budget2) break;
+                full[li] = 1;
+                used += lb;
+            }
+            split = true;
+        }
+    }
     if (slots <= 0 && total <= budget2 && total + ((size_t) 256 << 20) <= fr) {
         std::vector<uint8_t> blob;
         for (Layer* L : all) {
@@ -9089,20 +9366,23 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     // --expert-slots: that many per layer (tests: the same split with and without the MTP block)
     int S = slots > 0 ? (int) std::min<int64_t>(ne, slots) : (int) std::min<size_t>((size_t) ne, slot_bytes / per_slot);
     // the extra slots (staging) are addressed from a layer's own slots: at least one each when there is staging
-    if (S == 0 && staging && slots <= 0 && !mtp_only && fr > per_slot + staging + ((size_t) 256 << 20)) {
+    if (S == 0 && staging && slots <= 0 && !mtp_only && !split && fr > per_slot + staging + ((size_t) 256 << 20)) {
         const char* xv = std::getenv("STRATA_Q36_XSLOTS");
         if (!(xv && xv[0] == '0')) S = 1;
     }
     if (mtp_only) {   // the main layers all, the MTP block what is left
         const size_t left = budget2 > total_main ? budget2 - total_main : 0;
         S = (int) std::min<size_t>((size_t) ne, left / m.mtp.stride);
+    } else if (split) {
+        S = 0;   // (MM2b-4: slots for the host layers' hot experts)
     }
     {   // what the hybrid mode allocates next (the staging pair, the CPU part's outputs, the slots) against the VRAM the
         // sessions and the context left: said with the numbers instead of a cudaMalloc failure (8 slots on a 12 GB card)
         const size_t Tn = (size_t) E.tmax, Nn = (size_t) g.n_embd, Kn = (size_t) m.top_k;
         size_t need = prompt_only + Tn * Kn * Nn * 4 + Tn * Kn * 4;
-        for (Layer* L : all) {
-            if (mtp_only && L != &m.mtp) need += L->stride * (size_t) ne + kMmqTail;
+        for (size_t li = 0; li < all.size(); ++li) {
+            const Layer* L = all[li];
+            if (full[li]) need += L->stride * (size_t) ne + kMmqTail;
             else need += (S > 0 ? (size_t) S * L->stride + kMmqTail : 0);
         }
         if (need > fr) {
@@ -9115,16 +9395,31 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     }
     // host memory: every expert, pinned where the driver allows it (the prompt's stream and the slot copies)
     size_t host = 0;
-    for (Layer* L : all)
-        if (!mtp_only || L == &m.mtp) host += L->stride * (size_t) ne + kMmqTail;
+    for (size_t li = 0; li < all.size(); ++li)
+        if (!full[li]) host += all[li]->stride * (size_t) ne + kMmqTail;
+    if (m.arch == Model::Arch::Gemma4) {
+        // STRATA_Q36_HOST_CAP_GIB (Gemma, default 7.5): the pinned host experts' ceiling, checked before anything is
+        // pinned (the first MM2b-2 load pinned 9.82 GiB and, with the file's pages, left 5 MB of RAM available)
+        const char* hv = std::getenv("STRATA_Q36_HOST_CAP_GIB");
+        const double cap = hv ? std::atof(hv) : 7.5;
+        if ((double) host > cap * (double) (1ull << 30)) {
+            char b[320];
+            std::snprintf(b, sizeof b, "Gemma 4: the CPU layers' experts need %.2f GiB of pinned host memory, over "
+                          "STRATA_Q36_HOST_CAP_GIB %.1f (VRAM free after the engine's buffers: %.2f GiB); a smaller prompt "
+                          "chunk (STRATA_Q36_CHUNK) or --max-context leaves more VRAM to the experts", (double) host / (1 << 30), cap,
+                          (double) fr / (1 << 30));
+            err = b;
+            return false;
+        }
+    }
     uint8_t* arena = nullptr;
     bool pinned = cudaHostAlloc((void**) &arena, host, cudaHostAllocDefault) == cudaSuccess;
     bool mapped = false;   // the arena is the read-only blob cache file (filled already)
     if (!pinned) {
         (void) cudaGetLastError();
         std::vector<Layer*> hl;
-        for (Layer* L : all)
-            if (!mtp_only || L == &m.mtp) hl.push_back(L);
+        for (size_t li = 0; li < all.size(); ++li)
+            if (!full[li]) hl.push_back(all[li]);
         blobcache::Map bm;
         std::string why;
         if (blobcache::arena(m.path, hl, ne, host, bm, why)) {
@@ -9161,13 +9456,17 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     }
     for (size_t li = 0; li < all.size(); ++li) {
         Layer& L = *all[li];
-        if (mtp_only && &L != &m.mtp) {   // a main layer: every expert in VRAM, as in the all-in-VRAM placement
+        if (full[li]) {   // every expert in VRAM, as in the all-in-VRAM placement (an MTP-only main layer, a Gemma split layer)
             CK(cudaMalloc(&L.blobs, L.stride * (size_t) ne + kMmqTail));
             CK(cudaMemset(L.blobs, 0, L.stride * (size_t) ne + kMmqTail));
             std::vector<uint8_t> blob(L.L.bytes, 0);
             for (int64_t e = 0; e < ne; ++e) {
                 expert_blob(L, e, blob.data());
                 CK(cudaMemcpy(L.blobs + (size_t) e * L.stride, blob.data(), L.L.bytes, cudaMemcpyHostToDevice));
+            }
+            if (m.arch == Model::Arch::Gemma4) {
+                q36_trim_range(L.src_g, (L.src_gstride ? L.src_gstride : L.src_gsz) * (size_t) ne);
+                q36_trim_range(L.src_d, L.src_dsz * (size_t) ne);
             }
             L.n_slots = (int) ne;
             continue;
@@ -9177,6 +9476,10 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         if (!mapped) {
             std::memset(L.hblobs, 0, L.stride * (size_t) ne + kMmqTail);
             for (int64_t e = 0; e < ne; ++e) expert_blob(L, e, L.hblobs + (size_t) e * L.stride);
+            if (m.arch == Model::Arch::Gemma4) {
+                q36_trim_range(L.src_g, (L.src_gstride ? L.src_gstride : L.src_gsz) * (size_t) ne);
+                q36_trim_range(L.src_d, L.src_dsz * (size_t) ne);
+            }
         }
         L.n_slots = S;
         // the first slots: experts 0..S-1, or the S with the highest saved counts (STRATA_Q36_SLOT_LOAD)
@@ -9209,6 +9512,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         CK(cudaMalloc(&H.slot_of_d, (size_t) ne * 4));
         CK(cudaMemcpy(H.slot_of_d, H.slot_of.data(), (size_t) ne * 4, cudaMemcpyHostToDevice));
         if (!C::native_fmt(L.L.gu_type, L.L.d_type, g.n_embd, g.n_ff, H.fmt, err)) return false;
+        H.fmt.act = L.L.act;   // GeGLU for Gemma 4 (MM2b-1)
         if (H.fmt.up_off != L.L.up_off || H.fmt.down_off != L.L.down_off || H.fmt.bytes != L.L.bytes) {
             err = "the CPU and GPU expert layouts differ";
             return false;
@@ -9463,7 +9767,19 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     E.pool = std::make_unique<C::ExpertPool>(threads);
     if (std::getenv("STRATA_Q36_POOL_INFO")) std::fprintf(stderr, "strata-q36: %s\n", E.pool->placement_line().c_str());
     CK(cudaDeviceSynchronize());
-    if (mtp_only)
+    if (split) {
+        size_t vram = 0;
+        int nf = 0;
+        for (size_t li = 0; li < all.size(); ++li)
+            if (full[li]) {
+                vram += all[li]->stride * (size_t) ne + kMmqTail;
+                ++nf;
+            }
+        std::fprintf(stderr, "strata-q36: Gemma 4 layer split: the experts of %d layers in VRAM (%.2f GiB), of %d layers in %s "
+                     "host memory (%.2f GiB) on %d CPU threads; %.1f s\n", nf, (double) vram / (1 << 30), (int) all.size() - nf,
+                     pinned ? "pinned" : mapped ? "file-mapped" : "pageable", (double) host / (1 << 30),
+                     E.pool->workers() + (E.pool->host_works() ? 1 : 0), ms_since(t0) / 1000.0);
+    } else if (mtp_only)
         std::fprintf(stderr, "strata-q36: every main layer's routed experts in VRAM (%.2f GiB); the MTP block's: %d of "
                      "%lld in VRAM, the rest on the CPU pool (its drafts only)\n", (double) total_main / (1 << 30), S,
                      (long long) ne);
@@ -10636,10 +10952,36 @@ int strata::qwen35::run(int argc, char** argv) {
             std::fprintf(stderr, "strata-q36: chunk rule: free %.2f GiB (raw %.2f, with %.2f packed), main experts %.2f GiB, chunk %d\n",
                          fr / 1073741824.0, fr_raw / 1073741824.0, packed / 1073741824.0, experts / 1073741824.0, chunk);
     }
+    size_t fr_init0 = 0;
+    {
+        size_t tot = 0;
+        CK(cudaMemGetInfo(&fr_init0, &tot));
+    }
     E.init(m, ctx, chunk, batch, vision);
+    if (m.arch == Model::Arch::Gemma4) {
+        size_t fr = 0, tot = 0;
+        CK(cudaMemGetInfo(&fr, &tot));
+        std::fprintf(stderr, "strata-q36: the engine's buffers took %.2f GiB of VRAM (chunk %d, context %d)\n",
+                     (double) (fr_init0 - fr) / (1 << 30), chunk, ctx);
+    }
     if (!place_experts(m, E, expert_vram, cpu_threads, hybrid_rows, expert_slots, err)) {
         std::fprintf(stderr, "strata-q36: %s\n", err.c_str());
         return 1;
+    }
+    if (m.arch == Model::Arch::Gemma4) {   // MM2b-2: load and placement only (the Gemma forward is MM2b-3)
+        size_t fr = 0, tot = 0;
+        CK(cudaMemGetInfo(&fr, &tot));
+        std::fprintf(stderr, "strata-q36: Gemma 4 loaded: %.2f GiB of VRAM free (of %.2f)\n", (double) fr / (1 << 30),
+                     (double) tot / (1 << 30));
+#if defined(_WIN32)
+        PROCESS_MEMORY_COUNTERS pmc{};
+        pmc.cb = sizeof(pmc);
+        if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
+            std::fprintf(stderr, "strata-q36: process: working set %.2f GiB (peak %.2f), committed %.2f GiB\n",
+                         pmc.WorkingSetSize / 1073741824.0, pmc.PeakWorkingSetSize / 1073741824.0, pmc.PagefileUsage / 1073741824.0);
+#endif
+        std::fprintf(stderr, "strata-q36: the Gemma 4 forward is not in this build yet (MM2b-3)\n");
+        return 0;
     }
     struct Report {
         Engine& E;
