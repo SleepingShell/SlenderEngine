@@ -3279,8 +3279,11 @@ struct Layer {
 
 struct Model {
     /// MM2b-2: which model the definition below holds (the forward's per-layer kinds are in Layer::mix)
-    enum class Arch : uint8_t { Qwen36, Gemma4 };
+    enum class Arch : uint8_t { Qwen36, Gemma4, Inkling2 };
     Arch arch = Arch::Qwen36;
+    // Inkling 2: the core blocks [loop_start, loop_end) run loop_passes times, so a token walks
+    // n_layers + (loop_passes - 1) * (loop_end - loop_start) blocks from n_layers weight sets
+    int loop_start = 0, loop_end = 0, loop_passes = 1, loop_rank = 0;
     // Gemma 4: the global layers' RoPE frequency divisors, the sliding window, the final logit softcap
     const float* rope_freqs = nullptr;
     int window = 0;
@@ -3567,6 +3570,135 @@ bool load_gemma4(Model& m, std::string& err) {
     return true;
 }
 
+/// Inkling 2 Mini (inkling2): 24 physical blocks; the loop core [loop.core_start, loop.core_end) runs num_loops
+/// times, so one token walks 24 + (passes - 1) * core blocks from 24 weight sets. 128 experts, top 8; relative
+/// position bias with L2 clips and no RoPE; sliding window on the local blocks, full attention on four.
+bool load_inkling2(Model& m, std::string& err) {
+    const strata::GgufModel& gm = *m.file;
+    const strata::GgufFile& meta = gm.meta();
+    const std::string p = "inkling2.";
+    auto num = [&](const char* k, double dflt) {
+        const strata::MetaValue* v = meta.get(p + k);
+        return v && v->is_num() ? v->num() : dflt;
+    };
+    auto arr = [&](const char* k, int n, std::vector<int>& out) {
+        const strata::MetaValue* v = meta.get(p + k);
+        if (!v) return false;
+        out.assign((size_t) n, 0);
+        if (v->type == strata::MetaType::ARRAY) {
+            if ((int) v->items.size() < n) return false;
+            for (int i = 0; i < n; ++i) out[(size_t) i] = (int) v->items[(size_t) i].u;
+        } else
+            for (int i = 0; i < n; ++i) out[(size_t) i] = (int) v->u;
+        return true;
+    };
+    auto& g = m.g;
+    g = strata::core::ModelGeometry{};
+    g.family = strata::ModelFamily::Unknown;
+
+    const int n_blocks = (int) num("block_count", 0);
+    m.loop_start  = (int) num("loop.core_start", 0);
+    m.loop_end    = (int) num("loop.core_end", 0);
+    m.loop_passes = (int) num("num_loops", 1);
+    m.loop_rank   = (int) num("loop.gate_rank", 0);
+    // the file counts every application of a looped block; the weights exist once
+    const int n_phys = n_blocks - (m.loop_passes - 1) * (m.loop_end - m.loop_start);
+    if (m.loop_passes < 1 || m.loop_end <= m.loop_start || m.loop_rank <= 0 || n_phys <= 0 || n_phys % 6) {
+        err = "inkling2: invalid loop state";
+        return false;
+    }
+    g.n_layers = n_phys;
+    g.n_embd   = (int64_t) num("embedding_length", 0);
+    g.n_expert = (int64_t) num("expert_count", 0);
+    m.top_k    = (int64_t) num("expert_used_count", 0);
+    g.n_expert_used = m.top_k;
+    g.n_ff     = (int64_t) num("expert_feed_forward_length", 0);
+    g.n_ff_shexp = 0;   // no shared expert, no dense FFN beside the experts
+    g.head_dim = (int) num("attention.key_length", 0);
+    m.eps      = (float) num("attention.layer_norm_rms_epsilon", 1e-6);
+    m.window   = (int) num("attention.sliding_window", 0);
+    m.softcap  = (float) num("final_logit_softcapping", 0);
+    m.rope_base = 0.f;   // no RoPE: a relative position bias carries the positions
+    m.n_rot = 0;
+    if (const strata::MetaValue* v = meta.get("tokenizer.ggml.tokens")) g.n_vocab = (int64_t) v->count;
+    g.ssm_state_size = g.ssm_k_heads = g.ssm_v_heads = g.ssm_d_conv = g.ssm_conv_channels = g.ssm_value_dim = 0;
+    g.idx_q_heads = g.idx_key_dim = g.hc = g.hc_lr = 0;
+    g.n_mtp_layers = 0;
+    g.qsa_interval = 1;
+    std::vector<int> nh, nkv, pat;
+    if (!arr("attention.head_count", n_phys, nh) || !arr("attention.head_count_kv", n_phys, nkv) ||
+        !arr("attention.sliding_window_pattern", n_phys, pat)) {
+        err = "inkling2: per-layer attention arrays missing";
+        return false;
+    }
+    g.n_head = *std::max_element(nh.begin(), nh.end());
+    g.n_head_kv = *std::max_element(nkv.begin(), nkv.end());
+    g.n_rot = 0;
+    if (g.n_layers != 24 || g.n_embd != 2304 || g.n_expert != 128 || m.top_k != 8 || g.n_ff != 1152 ||
+        g.head_dim != 128 || g.n_head != 24 || g.n_head_kv != 8 || m.window != 1024 || g.n_vocab <= 0) {
+        err = "inkling2: a geometry this engine does not take";
+        return false;
+    }
+    m.arch = Model::Arch::Inkling2;
+    m.has_mtp = false;
+
+    // the tensors the definition needs, checked by name and count before INK-2 wires them into the layers
+    size_t found = 0, missing = 0, checked = 0;
+    auto want = [&](const std::string& name) {
+        ++checked;
+        size_t sh = 0;
+        if (gm.find(name, &sh) != nullptr) { ++found; return; }
+        if (missing < 8) std::fprintf(stderr, "strata-q36: inkling2: missing %s\n", name.c_str());
+        ++missing;
+    };
+    want("token_embd.weight");
+    want("token_embd_norm.weight");
+    want("output.weight");
+    want("output_norm.weight");
+    want("output_res_query.weight");
+    want("loop_res_query.weight");
+    want("loop_kv_res_query.weight");
+    for (int i = 0; i < n_phys; ++i) {
+        const bool swa = pat[(size_t) i] != 0;
+        const bool core = i >= m.loop_start && i < m.loop_end;
+        const std::string b = "blk." + std::to_string(i) + ".";
+        for (const char* k : { "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+                               "attn_gate.weight", "attn_q_clip.weight", "attn_sink_proj.weight", "attn_rel.weight",
+                               "attn_rel_bias.weight", "attn_rel_clip.weight", "attn_k_conv.weight",
+                               "attn_v_conv.weight", "attn_post_conv.weight", "ffn_post_conv.weight", "ffn_norm.weight",
+                               "ffn_gate_up_exps.weight", "ffn_down_exps.weight", "ffn_gate_inp.weight",
+                               "exp_probs_b.bias", "ffn_res_query.weight" })
+            want(b + k);
+        if (i > 0) want(b + "attn_res_query.weight");
+        if (swa) {
+            want(b + "attn_norm.weight");
+        } else {
+            for (const char* k : { "attn_q_inp_norm.weight", "attn_k_inp_norm.weight", "attn_v_inp_norm.weight",
+                                   "attn_k_conv_proj.weight", "attn_v_conv_proj.weight" })
+                want(b + k);
+        }
+        if (core)
+            for (const char* k : { "loop_attn_down.weight", "loop_attn_gain.weight", "loop_attn_forget.weight",
+                                   "loop_k_down.weight", "loop_k_gain.weight", "loop_k_forget.weight",
+                                   "loop_v_down.weight", "loop_v_gain.weight", "loop_v_forget.weight",
+                                   "loop_mlp_down.weight", "loop_mlp_gain.weight", "loop_mlp_forget.weight" })
+                want(b + k);
+    }
+    if (missing) {
+        err = "inkling2: " + std::to_string(missing) + " of " + std::to_string(checked) + " tensors not found";
+        return false;
+    }
+    std::fprintf(stderr,
+                 "strata-q36: inkling2 load check: %d physical blocks, loop core [%d, %d) x%d = %d applications, "
+                 "%lld experts top %lld, n_embd %lld, %lld heads / %lld kv x %d, window %d, %zu tensors checked\n",
+                 n_phys, m.loop_start, m.loop_end, m.loop_passes,
+                 n_phys + (m.loop_passes - 1) * (m.loop_end - m.loop_start), (long long) g.n_expert,
+                 (long long) m.top_k, (long long) g.n_embd, (long long) g.n_head, (long long) g.n_head_kv, g.head_dim,
+                 m.window, checked);
+    std::fprintf(stderr, "strata-q36: the Inkling 2 forward is not in this build yet (INK-2)\n");
+    std::exit(0);
+}
+
 bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
     const auto t0 = Clock::now();
     m.file = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
@@ -3575,6 +3707,11 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         (void) t0;
         (void) want_mtp;
         return load_gemma4(m, err);
+    }
+    if (const strata::MetaValue* a = m.file->meta().get("general.architecture"); a && a->s == "inkling2") {
+        (void) t0;
+        (void) want_mtp;
+        return load_inkling2(m, err);
     }
     const strata::GgufModel& gm = *m.file;
     if (!strata::core::geometry_from_gguf(gm.meta(), m.g, m.top_k, err)) return false;
