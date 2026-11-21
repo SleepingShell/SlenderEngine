@@ -264,7 +264,7 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
 // and the softmax is the same expression.
 __global__ void route_resident_k(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
                                  const int32_t* __restrict__ res, int n_tok, float margin, int lo, int hi,
-                                 unsigned long long* __restrict__ stats) {
+                                 unsigned long long* __restrict__ stats, int drop, float wmax) {
     const int t = blockIdx.x;
     if (t >= n_tok) return;
     const int lane = (int) threadIdx.x;
@@ -275,6 +275,27 @@ __global__ void route_resident_k(const float* __restrict__ logits, int32_t* __re
     int swaps = 0, tail = 0, before = 0;
     if (lane == 0)
         for (int r = 0; r < 10; ++r) before += res[my[r]] < 0;
+    if (drop) {   // SUB-KLD: zero the weight of a non-allowed tail entry instead of swapping it
+                  // (drop 1: no renormalisation; drop 2: the kept weights are rescaled to the old sum = softmax of the kept logits)
+        if (lane == 0) {
+            float* w = weights + (size_t) t * 10;
+            float old_sum = 0.0f, kept = 0.0f;
+            for (int r = 0; r < 10; ++r) old_sum += w[r];
+            for (int r = 0; r < 10; ++r)   // ROUTE70: ranks lo..hi, or (wmax > 0) any rank whose weight is below wmax
+                if (((r >= lo && r <= hi) || (wmax > 0.0f && w[r] < wmax)) && res[my[r]] < 0) { w[r] = 0.0f; ++tail; ++swaps; }
+            if (drop == 2 && swaps) {
+                for (int r = 0; r < 10; ++r) kept += w[r];
+                if (kept > 0.0f) { const float s = old_sum / kept; for (int r = 0; r < 10; ++r) w[r] *= s; }
+            }
+            if (stats) {
+                atomicAdd(stats + 0, (unsigned long long) tail);
+                atomicAdd(stats + 1, (unsigned long long) swaps);
+                atomicAdd(stats + 2, (unsigned long long) before);
+                atomicAdd(stats + 3, (unsigned long long) (before - swaps));
+            }
+        }
+        return;
+    }
     for (int r = lo; r <= hi && r < 10; ++r) {
         const int e = my[r];
         if (res[e] >= 0) continue;                      // already resident: uniform across the warp
@@ -319,10 +340,10 @@ __global__ void route_resident_k(const float* __restrict__ logits, int32_t* __re
     }
 }
 void native_route_resident(const float* logits, int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, float margin,
-                           int rank_lo, int rank_hi, unsigned long long* stats, void* stream) {
+                           int rank_lo, int rank_hi, unsigned long long* stats, void* stream, int drop, float wmax) {
     if (!stream || n_tok < 1 || !res_layer) throw std::invalid_argument("native_route_resident: bad arguments");
     route_resident_k<<<(unsigned) n_tok, 32, 0, static_cast<cudaStream_t>(stream)>>>(
-        logits, ids, weights, res_layer, n_tok, margin, rank_lo, rank_hi, stats);
+        logits, ids, weights, res_layer, n_tok, margin, rank_lo, rank_hi, stats, drop, wmax);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

@@ -23,5 +23,9 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
 /// STRATA_ROUTE_RESIDENT: swap non-resident tail-rank experts for resident ones within `margin` logits (see the .cu).
 /// `stats` is nullptr or 4 device uint64 counters: tail entries seen, swaps, non-resident before, non-resident after.
 void native_route_resident(const float* logits, int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, float margin,
-                           int rank_lo, int rank_hi, unsigned long long* stats, void* stream);
+                           int rank_lo, int rank_hi, unsigned long long* stats, void* stream, int drop = 0,
+                           float wmax = 0.0f);
+/// drop != 0 (SUB-KLD research): a non-resident entry in ranks lo..hi is not swapped but gets weight 0 (no renormalisation,
+/// as STRATA_ROUTE_TAIL_SKIP); the others keep the router's weights.  wmax > 0 (ROUTE70, drop mode only): also any non-resident
+/// entry whose router weight is below wmax, whatever its rank.
 }

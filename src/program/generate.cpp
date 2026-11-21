@@ -522,7 +522,7 @@ bool refill_blocking() {
     return v;
 }
 
-// STRATA_REFILL_PINNED=N (fork, opt-in, 1..16): the slots a batched prompt borrowed are refilled by N threads, each
+// STRATA_REFILL_PINNED=N (fork, 1..16; 4 by default with an IQ pack on Windows + NVIDIA, see apply_fork_defaults; 0 = off): the slots a batched prompt borrowed are refilled by N threads, each
 // reading runs of 2 blobs (copy_blobs: the RAM copy, or merged unbuffered reads) into its own two pinned buffers and
 // copying them up on its own stream, instead of this thread reading every blob and queueing a pageable copy.  The
 // lent experts are the GPU tier's, which the RAM copy complements, so nearly all are file reads (~1 GB, 380 ms on
@@ -3381,6 +3381,10 @@ static void apply_fork_defaults(int argc, char** argv) {
         // HC-UPMIX (2026-11-08): the prompt path's hyper-connection up GEMM and mix as one kernel on chunks of 33+ tokens (sm_80+; older
         // cards keep the pair): 50K +4.3% on an RTX 4070 Ti, logits byte-identical there (and on an RTX 5090 upstream)
         def("STRATA_HC_UPMIX", "1");
+        // PF-GAP (2026-11-08): the slots a prompt borrowed are refilled by 4 threads with their own pinned buffers (PR #1's refill_pinned,
+        // ~42 MB pinned): after a 50K prompt 1,050 -> 410 ms, short prompts 190 -> 70 ms on an RTX 4070 Ti, 0 slots differing.  One card
+        // only; where it can't run the old refill does.  8 threads gave nothing over 4.  STRATA_REFILL_PINNED=0 turns it off.
+        def("STRATA_REFILL_PINNED", "4");
         // HEAD-ROOM (2026-11-08): a serve prompt of 4,096+ new tokens borrows the drafter's weights and the output head - none of them is
         // read while a prompt is read - for its chunk buffers, so it reads in larger chunks (fewer passes over the experts): DFlash2 50K
         // +11%, MTP +19.5% on a 12 GB card; everything is back, byte for byte, before the first token.  The drafter is the one on the

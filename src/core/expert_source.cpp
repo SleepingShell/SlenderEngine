@@ -3829,8 +3829,7 @@ void RouterLookahead::stats_score(int64_t layer, const int32_t* ids, int64_t n, 
     }
 }
 
-bool RouterLookahead::configure_top4(FileExpertSource& source, const std::string& path, std::string& err) {
-    std::ifstream in(path, std::ios::binary);
+bool RouterLookahead::configure_top4(FileExpertSource& source, const std::string& path, std::string& err) {    std::ifstream in(path, std::ios::binary);
     char magic[4] = {0, 0, 0, 0};
     int32_t h[5] = {0, 0, 0, 0, 0};
     if (!in.read(magic, 4) || std::memcmp(magic, "CBG1", 4) != 0 || !in.read(reinterpret_cast<char*>(h), sizeof h)) {
@@ -3855,8 +3854,7 @@ bool RouterLookahead::configure_top4(FileExpertSource& source, const std::string
     std::lock_guard<std::mutex> lk(mu_);
     guess_ = std::move(g);
     guess_bias_ = std::move(b);
-    top4_source_ = &source;
-    return true;
+    top4_source_ = &source;    return true;
 }
 
 void RouterLookahead::run() {
@@ -3889,14 +3887,12 @@ void RouterLookahead::run() {
         const int depth = src_ != nullptr && !src_->read_ahead_open() ? 1 : depth_;   // 149: the gate closed
         const int first = top4 != nullptr ? 1 : 0;
         const int last = top4 != nullptr ? 2 : depth;
-        for (int dj = first; dj < last && layer0 + dj < (int64_t) routers_.size(); ++dj) {
-        layer = layer0 + dj;
+        for (int dj = first; dj < last && layer0 + dj < (int64_t) routers_.size(); ++dj) {        layer = layer0 + dj;
         want.clear();
         wconf.clear();
         atr_rank.clear();
         const bool scored = src_->wants_scores();
-        const uint16_t* weights = top4 != nullptr ? guess_[(size_t) layer].data() : routers_[(size_t) layer].data();
-        // The router dot is AVX2 (kq_avx2.cpp); a CPU without AVX2 (the experimental older-CPU builds) takes the AVX1
+        const uint16_t* weights = top4 != nullptr ? guess_[(size_t) layer].data() : routers_[(size_t) layer].data();        // The router dot is AVX2 (kq_avx2.cpp); a CPU without AVX2 (the experimental older-CPU builds) takes the AVX1
         // one (kq_avx1.cpp) or, without AVX, the same sums in plain C++.  From the Strata_Dirigo fork (rwkeyes): an
         // AVX-only Xeon E5-2687W died here (vpmovzxwd) on its first request.  An estimate only (which experts to
         // prefetch); the order of the additions differs between the three, the output does not depend on it.
@@ -3908,13 +3904,11 @@ void RouterLookahead::run() {
             strata::kernels::cpu::bf16_rows_dot_multi(weights, (int) n_expert_, (int) n_embd_,
                                                       x_.data(), (int) nt, logits.data());
         } else if (strata::kernels::cpu::cpu_avx1_ok()) {
-            strata::kernels::cpu::bf16_rows_dot_multi_avx1(weights, (int) n_expert_,
-                                                           (int) n_embd_, x_.data(), (int) nt, logits.data());
+            strata::kernels::cpu::bf16_rows_dot_multi_avx1(weights, (int) n_expert_,                                                           (int) n_embd_, x_.data(), (int) nt, logits.data());
         } else {
             // a mul and an add, not std::fma: without an FMA instruction that is a libm call per element (74x
             // slower on a Xeon E5-2665, measured by the fork)
-            const uint16_t* rw = weights;
-            for (int64_t r = 0; r < n_expert_; ++r) {
+            const uint16_t* rw = weights;            for (int64_t r = 0; r < n_expert_; ++r) {
                 const uint16_t* wr = rw + (size_t) r * (size_t) n_embd_;
                 for (int64_t t = 0; t < nt; ++t) {
                     const float* xr = x_.data() + (size_t) t * (size_t) n_embd_;
@@ -3933,8 +3927,7 @@ void RouterLookahead::run() {
         if (top4 != nullptr) {
             const float* bias = guess_bias_[(size_t) layer].data();
             for (int64_t t = 0; t < nt; ++t)
-                for (int64_t e = 0; e < n_expert_; ++e) logits[(size_t) (t * n_expert_ + e)] += bias[e];
-        }
+                for (int64_t e = 0; e < n_expert_; ++e) logits[(size_t) (t * n_expert_ + e)] += bias[e];        }
         const int kmax = stats_on_ ? (int) std::min<int64_t>(k_ + 10, n_expert_) : k_;
         const int ks[3] = {k_, (int) std::min<int64_t>(k_ + 4, n_expert_), kmax};
         std::vector<uint64_t> sm;
@@ -5867,6 +5860,150 @@ int tail_skip_rank() {
 }
 void set_tail_skip_rank(int r) { g_tail_skip_rank.store(r > 0 && r < 10 ? r : 0, std::memory_order_relaxed); }
 
+namespace {
+// Q6-TAILQ STRATA_TAIL_ALT=R (opt-in, 1-9, changes the output): a missed expert that EVERY token of the window routes only at
+// rank >= R, and that would be read from the file (not in VRAM, not in the RAM tier), is computed from a second, smaller
+// pack's copy of the same expert instead of read at the main pack's precision.  The router's weight is kept.
+// STRATA_TAIL_ALT_PACK = that pack's folder (its native_experts.txt); STRATA_TAIL_ALT_FILES = its experts.bin copies,
+// ';'-separated (reads alternate between them by expert), default <pack>/experts.bin.  Native packs only; Windows only.
+constexpr int kTailAltMax = 128;   // alternate experts per layer-window; more keep the main pack
+struct TailAlt {
+    int rank = 0;
+    std::vector<strata::kernels::cpu::NativeFmt> fmt;
+    std::vector<uint64_t> off, bytes;
+    uint64_t max_blob = 0;
+    std::atomic<long long> used{0};
+#if defined(_WIN32)
+    std::vector<HANDLE> files;
+    struct Req { uint8_t* buf = nullptr; OVERLAPPED ov{}; HANDLE ev = nullptr; uint32_t skew = 0; int fi = 0; uint32_t len = 0; uint64_t want = 0; };
+    Req req[kTailAltMax];
+#endif
+    bool issue(int64_t layer, int32_t e, int j) {
+#if defined(_WIN32)
+        Req& r = req[j];
+        const uint64_t o = off[(size_t) layer] + (uint64_t) e * bytes[(size_t) layer];
+        const uint64_t a = o & ~4095ull;
+        r.skew = (uint32_t) (o - a);
+        r.want = bytes[(size_t) layer];
+        r.len = (uint32_t) ((r.skew + r.want + 4095) & ~4095ull);
+        r.fi = (int) ((e + layer) % (int64_t) files.size());
+        std::memset(&r.ov, 0, sizeof r.ov);
+        r.ov.Offset = (DWORD) (a & 0xffffffffull);
+        r.ov.OffsetHigh = (DWORD) (a >> 32);
+        ResetEvent(r.ev);
+        r.ov.hEvent = r.ev;
+        if (!ReadFile(files[(size_t) r.fi], r.buf, r.len, nullptr, &r.ov) && GetLastError() != ERROR_IO_PENDING) return false;
+        return true;
+#else
+        (void) layer; (void) e; (void) j;
+        return false;
+#endif
+    }
+    bool wait(int j) {
+#if defined(_WIN32)
+        Req& r = req[j];
+        DWORD got = 0;
+        if (!GetOverlappedResult(files[(size_t) r.fi], &r.ov, &got, TRUE)) return false;
+        return (uint64_t) got >= r.skew + r.want;
+#else
+        (void) j;
+        return false;
+#endif
+    }
+    const uint8_t* blob(int j) const {
+#if defined(_WIN32)
+        return req[j].buf + req[j].skew;
+#else
+        (void) j;
+        return nullptr;
+#endif
+    }
+};
+TailAlt* tail_alt() {
+    static TailAlt* t = []() -> TailAlt* {
+        using namespace strata::kernels::cpu;
+        const char* rv = std::getenv("STRATA_TAIL_ALT");
+        int rank = rv != nullptr ? std::atoi(rv) : 0;
+        // MIX-REAP: STRATA_TAIL_ALT=all = every missed file read, rank 0 included (Q6 in VRAM / RAM, the alternate pack for misses)
+        const bool all_ranks = rv != nullptr && std::strcmp(rv, "all") == 0;
+        if (all_ranks) rank = 0;
+        else if (rank < 1 || rank > 9) return nullptr;
+        auto fail = [](const std::string& why) -> TailAlt* {
+            std::fprintf(stderr, "strata: STRATA_TAIL_ALT is off: %s\n", why.c_str());
+            return nullptr;
+        };
+#if !defined(_WIN32)
+        return fail("Windows only");
+#else
+        const char* pv = std::getenv("STRATA_TAIL_ALT_PACK");
+        if (pv == nullptr || *pv == 0) return fail("STRATA_TAIL_ALT_PACK is not set");
+        const std::string pack = pv;
+        const ExpertLayout& main = expert_layout();
+        if (!main.native) return fail("the main pack is not a native pack");
+        auto* a = new TailAlt;
+        a->rank = rank;
+        const size_t nl = (size_t) main.n_layers;
+        a->fmt.resize(nl);
+        a->off.assign(nl, ~0ull);
+        a->bytes.assign(nl, 0);
+        std::ifstream in(pack + "/native_experts.txt");
+        if (!in) return fail(pack + "/native_experts.txt cannot be read");
+        std::string line, err;
+        uint64_t total = 0;
+        while (std::getline(in, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            std::istringstream ss(line);
+            long long l = -1, gt = -1, dt = -1;
+            unsigned long long o = 0, b = 0;
+            if (!(ss >> l >> gt >> dt >> o >> b) || l < 0 || (size_t) l >= nl) return fail("a malformed line: " + line);
+            NativeFmt f;
+            if (!native_fmt((int) gt, (int) dt, H, FF, f, err)) return fail(err);
+            if (f.bytes != b) return fail("layer " + std::to_string(l) + ": blob size does not match its formats");
+            if (q2_native_kernels((int) gt)) return fail("a Q2_0 gate/up layer is not supported");
+            if (main.fmt[(size_t) l].had_gu || main.fmt[(size_t) l].had_d) return fail("Hadamard-folded main pack");
+            f.layer = (int) l;
+            a->fmt[(size_t) l] = f;
+            a->off[(size_t) l] = o;
+            a->bytes[(size_t) l] = b;
+            a->max_blob = std::max<uint64_t>(a->max_blob, b);
+            total = std::max<uint64_t>(total, o + b * (uint64_t) main.n_expert);
+        }
+        for (size_t l = 0; l < nl; ++l)
+            if (a->bytes[l] == 0) return fail("layer " + std::to_string(l) + " is missing from the alternate pack");
+        std::string list;
+        if (const char* fv = std::getenv("STRATA_TAIL_ALT_FILES"); fv != nullptr && *fv != 0) list = fv;
+        else list = pack + "/experts.bin";
+        for (size_t from = 0; from <= list.size();) {
+            size_t semi = list.find(';', from);
+            if (semi == std::string::npos) semi = list.size();
+            const std::string path = list.substr(from, semi - from);
+            from = semi + 1;
+            if (path.empty()) continue;
+            HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                   FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
+            if (h == INVALID_HANDLE_VALUE) return fail("cannot open " + path);
+            LARGE_INTEGER sz{};
+            GetFileSizeEx(h, &sz);
+            if ((uint64_t) sz.QuadPart < total) return fail(path + " is smaller than the alternate pack's layout");
+            a->files.push_back(h);
+        }
+        if (a->files.empty()) return fail("no experts.bin to read");
+        const size_t cap = (size_t) ((a->max_blob + 8191) & ~4095ull);
+        for (int j = 0; j < kTailAltMax; ++j) {
+            a->req[j].buf = (uint8_t*) VirtualAlloc(nullptr, cap, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            a->req[j].ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+            if (a->req[j].buf == nullptr || a->req[j].ev == nullptr) return fail("buffers");
+        }
+        std::fprintf(stderr, "strata serve: STRATA_TAIL_ALT=%d is ON (changes the output): a missed file read routed at rank %d or "
+                             "lower by every token of a window is computed from %s (%zu file%s, blobs up to %llu B)\n",
+                     rank, rank, pack.c_str(), a->files.size(), a->files.size() == 1 ? "" : "s", (unsigned long long) a->max_blob);
+        return a;
+#endif
+    }();
+    return t;
+}
+}  // namespace
+
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out, strata::kernels::cpu::NativeArithmetic arithmetic) {
     using namespace strata::kernels::cpu;
@@ -5948,7 +6085,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // ---- plan v0.3 P6: the GPU's share, decided and published FIRST so the GPU starts while the CPU works.
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
-    int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
+    int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe, -2 skipped, -3 the alternate pack (STRATA_TAIL_ALT)
+    TailAlt* const ta = native ? tail_alt() : nullptr;
+    int n_alt = 0;
+    int32_t alt_e[kTailAltMax];
     if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
         int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
         int nd = 0, nmiss = 0;
@@ -6000,9 +6140,99 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (e < 0 || e >= d.n_expert || minr[q] < tail_low) continue;
                 if (d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;   // resident
                 if (minr[q] < tail_rank && d.src->in_ram_tier(d.layers, e)) continue;   // STRATA_ROUTE_TAIL_SKIP_FILE: in RAM, so kept
+                // BND-2 STRATA_ROUTE_TAIL_SKIP_FILE_LAYERS=a-b[,c-d] (opt-in): the file skip's lower rank only in these layers;
+                // the other layers keep the STRATA_ROUTE_TAIL_SKIP rank (protected layers).  Unset: every layer.
+                static const std::vector<uint8_t> file_layers = [] {
+                    std::vector<uint8_t> m;
+                    const char* v = std::getenv("STRATA_ROUTE_TAIL_SKIP_FILE_LAYERS");
+                    if (v == nullptr || *v == 0) return m;
+                    m.assign(256, 0);
+                    std::string s = v;
+                    for (size_t from = 0; from < s.size();) {
+                        size_t c = s.find(',', from);
+                        if (c == std::string::npos) c = s.size();
+                        const std::string part = s.substr(from, c - from);
+                        from = c + 1;
+                        const size_t dash = part.find('-');
+                        const int a = std::atoi(part.c_str());
+                        const int b = dash == std::string::npos ? a : std::atoi(part.c_str() + dash + 1);
+                        for (int l = std::max(0, a); l <= std::min(255, b); ++l) m[(size_t) l] = 1;
+                    }
+                    std::fprintf(stderr, "strata serve: STRATA_ROUTE_TAIL_SKIP_FILE_LAYERS=%s: the file skip's rank applies only in these layers\n", v);
+                    return m;
+                }();
+                if (minr[q] < tail_rank && !file_layers.empty() && (d.layers >= (int64_t) file_layers.size() || !file_layers[(size_t) d.layers])) continue;
                 skip_d[q] = true;
                 --nmiss;
                 ++d.tail_experts;
+            }
+        }
+        // Q6-TAILQ STRATA_TAIL_ALT: tail experts that would be file reads come from the alternate pack instead
+        bool alt_d[kMaxWindowEntries];
+        for (int q = 0; q < nd; ++q) alt_d[q] = false;
+        if (ta != nullptr && d.peer == nullptr && d.remote_count == 0) {
+            int minr[kMaxWindowEntries];
+            for (int q = 0; q < nd; ++q) minr[q] = 99;
+            for (int64_t i = 0; i < n; ++i) {
+                int q = 0;
+                while (q < nd && distinct[q] != first_of[i]) ++q;
+                if (q < nd) minr[q] = std::min(minr[q], (int) (i % k));
+            }
+            // IQ-UP STRATA_TAIL_ALT_FORCE_LAYERS=a-b[,c-d] (opt-in, quality screen only): in these layers EVERY routed expert, resident
+            // or not, is computed from the alternate pack (a hybrid pack's numbers for those layers, without building one; slow: the
+            // VRAM and RAM copies are bypassed there); the other layers use no alternate at all.  Unset: the rank rule above.
+            static const std::vector<uint8_t> force_layers = [] {
+                std::vector<uint8_t> m;
+                const char* v = std::getenv("STRATA_TAIL_ALT_FORCE_LAYERS");
+                if (v == nullptr || *v == 0) return m;
+                m.assign(256, 0);
+                const std::string s = v;
+                for (size_t from = 0; from < s.size();) {
+                    size_t c = s.find(',', from);
+                    if (c == std::string::npos) c = s.size();
+                    const std::string part = s.substr(from, c - from);
+                    from = c + 1;
+                    const size_t dash = part.find('-');
+                    const int a = std::atoi(part.c_str());
+                    const int b = dash == std::string::npos ? a : std::atoi(part.c_str() + dash + 1);
+                    for (int l = std::max(0, a); l <= std::min(255, b); ++l) m[(size_t) l] = 1;
+                }
+                std::fprintf(stderr, "strata serve: STRATA_TAIL_ALT_FORCE_LAYERS=%s: every expert of these layers from the alternate pack\n", v);
+                return m;
+            }();
+            const bool forced = !force_layers.empty() && d.layers < (int64_t) force_layers.size() && force_layers[(size_t) d.layers];
+            for (int q = 0; q < nd && n_alt < kTailAltMax && (force_layers.empty() || forced); ++q) {
+                const int32_t e = ids[distinct[q]];
+                if (skip_d[q] || e < 0 || e >= d.n_expert) continue;
+                const bool resident = d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0;
+                // ROUTE70 STRATA_TAIL_ALT_TOP=r (opt-in, quality screen only): instead of the tail rule, an expert that some token of the
+                // window routes at rank <= r is computed on the CPU from the alternate pack, resident or not (Q6 for the top entries)
+                static const int alt_top = [] {
+                    const char* v = std::getenv("STRATA_TAIL_ALT_TOP");
+                    if (v == nullptr || *v == 0) return -1;
+                    const int r = std::atoi(v);
+                    std::fprintf(stderr, "strata serve: STRATA_TAIL_ALT_TOP=%d: experts routed at rank <= %d by any token of a window from the alternate pack\n", r, r);
+                    return r;
+                }();
+                // STRATA_TAIL_ALT_TOP_NONRES=1: only experts not resident in VRAM (those already on the CPU path)
+                static const bool alt_top_nonres = [] { const char* v = std::getenv("STRATA_TAIL_ALT_TOP_NONRES"); return v != nullptr && v[0] == '1'; }();
+                if (alt_top >= 0 && !forced) {
+                    if (minr[q] > alt_top) continue;
+                    if (alt_top_nonres && resident) continue;
+                } else if (!forced) {
+                    if (minr[q] < ta->rank) continue;
+                    if (resident) continue;                                                           // resident
+                    if (d.src->in_ram_tier(d.layers, e)) continue;                                    // a RAM read: cheap
+                }
+                if (!ta->issue(d.layers, e, n_alt)) continue;                                         // read failed to start: main pack
+                alt_d[q] = true;
+                alt_e[n_alt++] = e;
+                if (!resident) --nmiss;
+            }
+            if (n_alt > 0) {
+                const long long u = ta->used.fetch_add(n_alt, std::memory_order_relaxed) + n_alt;
+                if (u / 200000 != (u - n_alt) / 200000)
+                    std::fprintf(stderr, "strata: STRATA_TAIL_ALT: %lld experts from the alternate pack so far\n", u);
             }
         }
         // STRATA_PCIE_BALANCE (opt-in, #1548): the count comes from the measured CPU and GPU costs instead of the share
@@ -6025,6 +6255,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (skip_d[q]) {                       // STRATA_ROUTE_TAIL_SKIP: neither copied nor computed
                 for (int64_t i = i0; i < n; ++i)
                     if (first_of[i] == i0) kind[i] = -2;
+                continue;
+            }
+            if (alt_d[q]) {                        // STRATA_TAIL_ALT: the CPU, from the alternate pack's blob
+                for (int64_t i = i0; i < n; ++i)
+                    if (first_of[i] == i0) kind[i] = -3;
                 continue;
             }
             if (e >= 0 && e < d.n_expert) {
@@ -6124,7 +6359,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan);
     bool any_cpu = false;
     for (int64_t i = 0; i < n; ++i)
-        if (kind[i] == -1) { any_cpu = true; break; }   // -2: skipped (STRATA_ROUTE_TAIL_SKIP), no work
+        if (kind[i] == -1 || kind[i] == -3) { any_cpu = true; break; }   // -2: skipped (STRATA_ROUTE_TAIL_SKIP), no work
     if (d.dres_check != nullptr && any_cpu) {   // STRATA_ADAPT_CHECKRES
         bool published = false;
         for (int64_t i = 0; i < n && !published; ++i)
@@ -6145,6 +6380,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             else
                 act_quant_q8_1(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
         }
+    }
+    static thread_local std::vector<uint8_t> alt_act;   // STRATA_TAIL_ALT: the activations in the alternate layer's format
+    if (n_alt > 0) {
+        if (alt_act.size() < (size_t) strata::kernels::kWindowMaxT * kNativeActBytes)
+            alt_act.resize((size_t) strata::kernels::kWindowMaxT * kNativeActBytes);
+        for (int64_t t = 0; t < n_tok; ++t)
+            native_quant_act(ta->fmt[(size_t) d.layers], x_f + (size_t) t * H, alt_act.data() + (size_t) t * kNativeActBytes);
     }
     const auto c2 = std::chrono::steady_clock::now();
     // 149-cold STRATA_COLD_OVERLAP (d.cold_mode): which of the CPU's experts still have a blob to read.  Mode 1 reads
@@ -6249,6 +6491,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     std::memset(row, 0, (size_t) H * sizeof(float));
                 continue;
             }
+            if (kind[i] == -3) continue;    // STRATA_TAIL_ALT: computed after the others (below), its reads overlapping them
             ++d.cache_refused;
             int16_t& jo = d.job_of[(size_t) e];
             if (jo < 0) {
@@ -6347,11 +6590,59 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         d.ms_jobs -= run_ms_extra;
     }
     const auto c3 = std::chrono::steady_clock::now();
-    if (d.plan != nullptr) d.plan->cpu_jobs = njobs;
+    if (d.plan != nullptr) d.plan->cpu_jobs = njobs + n_alt;   // (STRATA_TAIL_ALT jobs run after, below)
     pt("run", njobs);
     if (njobs > 0 && npend == 0) {
         if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs, arithmetic);
         else d.pool->run_split_multi(d.jobs_multi.data(), njobs);
+    }
+    if (n_alt > 0) {   // MIX-REAP STRATA_TAIL_ALT: the alternate experts last, so their reads ran beside the work above
+        for (int j = 0; j < n_alt; ++j)
+            if (!ta->wait(j)) {
+                d.failed = true;
+                d.fail = "STRATA_TAIL_ALT: an alternate expert read failed";
+                d.fail_layer = d.layers;
+                d.fail_expert = alt_e[j];
+                return;
+            }
+        for (int64_t i = 0; i < n; ++i)
+            if (ids[i] >= 0 && ids[i] < d.n_expert) d.job_of[(size_t) ids[i]] = -1;
+        int na = 0;
+        for (int64_t t = 0; t < n_tok; ++t)
+            for (int64_t jj = 0; jj < k; ++jj) {
+                const int64_t i = t * k + jj;
+                if (kind[i] != -3) continue;
+                const int64_t e = ids[i];
+                float* row = out + (size_t) i * H;
+                {
+                    int16_t& ja = d.job_of[(size_t) e];
+                    if (ja < 0) {
+                        int j = 0;
+                        while (j < n_alt && alt_e[j] != (int32_t) e) ++j;
+                        ja = (int16_t) na++;
+                        ExpertJobMulti& nj = d.jobs_multi[(size_t) ja];
+                        nj.blob = ta->blob(j);
+                        nj.nt = 0;
+                        nj.fmt = &ta->fmt[(size_t) d.layers];
+                    }
+                    if (d.jobs_multi[(size_t) ja].nt == MAXT) {
+                        const int16_t prev = ja;
+                        ja = (int16_t) na++;
+                        ExpertJobMulti& nj = d.jobs_multi[(size_t) ja];
+                        nj.blob = d.jobs_multi[(size_t) prev].blob;
+                        nj.fmt = d.jobs_multi[(size_t) prev].fmt;
+                        nj.nt = 0;
+                    }
+                    ExpertJobMulti& jb = d.jobs_multi[(size_t) ja];
+                    jb.act[jb.nt] = &d.act_multi[(size_t) t];
+                    jb.nact[jb.nt] = alt_act.data() + (size_t) t * kNativeActBytes;
+                    jb.out[jb.nt] = row;
+                    ++jb.nt;
+                    ++d.multi_entries;
+                    continue;
+                }
+            }
+        if (na > 0) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), na, arithmetic);
     }
     if (d.remote_count > 0) {
         static thread_local std::string remote_error;

@@ -749,6 +749,7 @@ MMPROJ = "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
 # packs): OWN_PATH_FAMILIES, offered in the same menu and installed by install_own_path.  NVIDIA (CUDA) and AMD (HIP)
 # only: the Intel Arc (SYCL) engine refuses it.
 QWEN36_FILES = {
+    "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf": (22663387424, "0b21525e972670ed59e1812e170b27c26355381f0656ecc4e25617ece7dac58b"),
     "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf": (22853663008, "55983c5a75a1ab969824077b3bb3de4146e82a9234072b48ad4e8f92ad3fe9f1"),
     "Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf": (32611711264, "35fce994cd36104a7dc1bd8a4bdf13778145664c00fdef6773aebc9246e5019c"),
     "Qwen3.6-35B-A3B-Q8_0.gguf": (37801097504, "c1283d8b80c3e38b2735ddbc9766d3b3126f44d6c484be419d4e101d09a76131"),
@@ -764,10 +765,15 @@ OWN_PATH_FAMILIES = {
                # RAM: the engine keeps a copy of every expert in RAM when they do not all fit in VRAM (the hybrid mode),
                # so the file's size plus room for the OS and the rest (measured: UD-Q4_K_XL on a 46 GB PC with a 12 GB
                # card, 18.75 GiB of experts pinned)
-               "models": {"UD-Q4_K_XL": {"about": "4-bit (Unsloth Dynamic), the smallest", "ram_gb": 32},
+               "models": {"UD-Q4_K_M": {"about": "4-bit (Unsloth Dynamic), the size this fork's 35B speed work was measured on "
+                                                  "(FAST-SETUP-35B.bat)", "ram_gb": 32},
+                          "UD-Q4_K_XL": {"about": "4-bit (Unsloth Dynamic)", "ram_gb": 32},
                           "UD-Q6_K_XL": {"about": "6-bit (Unsloth Dynamic), closer to the full model", "ram_gb": 44},
                           "Q8_0": {"about": "8-bit, the closest to the full model", "ram_gb": 52}},
                "sha256": QWEN36_FILES,
+               # below ram_gb it still starts: the experts are a read-only mapped file, so what does not fit in RAM is read
+               # back from the SSD as it is needed (slow, no page-file writes); 16 GB PCs ask with "yes" as the answer
+               "pages_ok_gb": 15,
                # the engine's KV cache per context token: 10 attention layers + the MTP block, 2 KV heads x 256, K and
                # V in fp32 (strata-q36)
                "kv_bytes_per_token": 11 * 2 * 256 * 2 * 4,
@@ -7203,6 +7209,95 @@ def mmproj_beside(gguf_dir, name: str, size: int | None = None):
     return None
 
 
+def hf_hub_cache() -> Path:
+    """The Hugging Face hub cache huggingface_hub and its CLI download into: HF_HUB_CACHE (or the older HUGGINGFACE_HUB_CACHE),
+    else HF_HOME/hub, else ~/.cache/huggingface/hub."""
+    for k in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+        if os.environ.get(k):
+            return Path(os.environ[k]).expanduser()
+    if os.environ.get("HF_HOME"):
+        return Path(os.environ["HF_HOME"]).expanduser() / "hub"
+    return Path.home() / ".cache" / "huggingface" / "hub"
+
+
+def hf_cached_file(url: str, size: int):
+    """The file `url` names (a Hugging Face .../<repo>/resolve/<rev>/<file> URL) as the hub cache already has it - a copy fetched
+    with `hf download`, huggingface_hub, LM Studio's or llama.cpp's Hugging Face option - else None.  Its snapshot at the pinned
+    revision first, then any other snapshot of that repository; only a whole file of the pinned `size` (a symbolic link to the
+    cache's blob is followed).  The caller checks its SHA-256, so another revision with the same bytes is accepted too."""
+    m = HF_FILE.match(url)
+    if m is None:
+        return None
+    snaps = hf_hub_cache() / ("models--" + m.group("repo").replace("/", "--")) / "snapshots"
+    try:
+        revs = sorted((d for d in snaps.iterdir() if d.is_dir()), key=lambda d: d.name != m.group("rev"))
+    except OSError:
+        return None
+    for d in revs:
+        f = d / m.group("path")
+        try:
+            if f.is_file() and f.stat().st_size == size:
+                return f
+        except OSError:
+            continue
+    return None
+
+
+def take_from_hf_cache(url: str, dst: Path, size: int):
+    """A pinned file the Hugging Face cache already has (hf_cached_file), so setup does not download it again: hard-linked to
+    `dst` on the same drive (no space used, `dst` is then setup's own file); on another drive it is used where it is (returned,
+    and never deleted or changed by setup: the caller checks it as the person's own file).  None: not in the cache; `dst`: linked."""
+    src = hf_cached_file(url, size)
+    if src is None:
+        return None
+    say(f"  {dst.name} is in the Hugging Face cache ({src.parent.parent.parent.name.replace('models--', '').replace('--', '/')}): "
+        "no download")
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        os.link(src.resolve(), dst)
+        return dst
+    except OSError:
+        return src
+
+
+def ask_model_path(name: str, size: int, dst: Path, yes: bool):
+    """The model file not found here or in the Hugging Face cache: ask where it is before downloading it (a person who has it
+    elsewhere types its path, or its folder's; Enter downloads).  The answer is checked for the file and its size; a file of
+    another size is accepted only when it is a whole GGUF (the caller warns, as for --gguf-dir).  Hard-linked to `dst` on the
+    same drive, else used where it is (never moved or deleted).  None: download (also with --yes, no question)."""
+    if yes:
+        return None
+    say()
+    say(f"  {name} ({size / 1e9:.1f} GB) is not in the models folder or the Hugging Face cache.")
+    flush_typed_ahead()
+    while True:
+        try:
+            ans = input("  If you already have it, type its path (the file or its folder); press Enter to download it: ").strip()
+        except EOFError:
+            return None
+        ans = ans.strip().strip('"').strip("'")
+        if not ans:
+            return None
+        f = Path(ans).expanduser()
+        if f.is_dir():
+            f = f / name
+        if not f.is_file():
+            say(f"  not found: {f}")
+            continue
+        have = f.stat().st_size
+        if have != size and not own_gguf_is_whole(f):
+            say(f"  {f.name} is {have:,} bytes, not {size:,}, and not a whole GGUF file: another path, or Enter to download")
+            continue
+        if f.resolve() == dst.resolve():
+            return dst
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.link(f.resolve(), dst)
+            return dst
+        except OSError:
+            return f
+
+
 def share_sibling_file(dst: Path, parent: Path, name: str, size: int) -> bool:
     """A shared file that sits in another model's folder under `parent` (parent/<model folder>/<name>; Qwen3.6 keeps its picture file beside each size) is made
     available at `dst` without the network: a hard link, else a copy.  Only a file of the pinned `size`; its SHA-256 is checked by the caller's download(), as for
@@ -8432,19 +8527,30 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     say()
     for i, m in enumerate(names, 1):
         d = fam["models"][m]
-        size = fam["sha256"][fam["file"].format(q=m)][0]
-        fit = "" if ram >= d["ram_gb"] else f"   <- needs {d['ram_gb']} GB RAM, you have {ram:.0f}"
-        say(f"  {i}) {m:10s} {d['about']}; download {size / 1e9:.1f} GB{fit}")
+        fname = fam["file"].format(q=m)
+        size = fam["sha256"][fname][0]
+        fit = "" if ram >= d["ram_gb"] else f"   <- {d['ram_gb']} GB RAM for full speed, you have {ram:.0f}"
+        local = Path(a.gguf_dir or Path(a.models_dir) / (fam["tag"] + m)) / fname
+        where = ("already here" if local.is_file() and local.stat().st_size == size else
+                 "in your Hugging Face cache, no download" if hf_cached_file(fam["hf"] + fname, size) else
+                 f"download {size / 1e9:.1f} GB (or give its path if you have it)")
+        say(f"  {i}) {m:10s} {d['about']}; {size / 1e9:.1f} GB, {where}{fit}")
     rec = own_path_size(fam, ram)
     if not a.model:
-        say(f"  Recommended for {ram:.0f} GB of RAM: {rec} (the largest that fits; any size can be chosen)")
+        fits = any(ram >= d["ram_gb"] for d in fam["models"].values())
+        say(f"  Recommended for {ram:.0f} GB of RAM: {rec} " + ("(the largest that fits; any size can be chosen)" if fits else
+            "(no size runs at full speed with this RAM; this is the one measured here; any size can be chosen)"))
     model = a.model or names[int(ask("Which size?", [str(i) for i in range(1, len(names) + 1)],
                                      str(names.index(rec) + 1), a.yes)) - 1]
     if ram < fam["models"][model]["ram_gb"]:
-        confirm_risk(f"{model} needs about {fam['models'][model]['ram_gb']} GB of RAM; this PC has {ram:.0f} GB: the "
-                     "OS may page and it may not start", bool(a.model), a.yes,
-                     f"{model} needs about {fam['models'][model]['ram_gb']} GB of RAM",
-                     f"choose a smaller size, or --model {model} --yes to install it anyway", "  Install it anyway?")
+        full = fam["models"][model]["ram_gb"]
+        runs = ram >= fam.get("pages_ok_gb", full)
+        msg = (f"{model} runs at full speed with {full} GB of RAM; this PC has {ram:.0f} GB, so the experts that do not fit "
+               "are read back from the SSD as they are needed: it starts and answers, but slowly"
+               if runs else f"{model} needs about {full} GB of RAM; this PC has {ram:.0f} GB: the OS may page and it may not start")
+        confirm_risk(msg, bool(a.model) or runs, a.yes, f"{model} needs about {full} GB of RAM",
+                     f"choose a smaller size, or --model {model} --yes to install it anyway", "  Install it anyway?",
+                     "y" if runs else "n")
         warn(f"installing {model} with {ram:.0f} GB of RAM, as you chose")
     ok(f"size: {model}")
     tag = fam["tag"] + model
@@ -8487,7 +8593,17 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     part = gguf.with_name(gguf.name + ".part")
     def have(p: Path) -> bool:                         # --gguf-dir: the person's own file has no finish mark; verify_sha256 checks and writes it
         return p.exists() and (done(p) or bool(a.gguf_dir))
-    left = 0 if have(gguf) else (size - (part.stat().st_size if part.is_file() else 0)) / 1e9
+    pin_name = gguf.name
+    in_cache = False                                   # the model file used where it is (the Hugging Face cache or a path given; another drive)
+    if not a.gguf_dir and not have(gguf) and not part.exists():
+        got = take_from_hf_cache(fam["hf"] + gguf.name, gguf, size)
+        if got is None:                                # not there either: ask for its path before downloading 23 GB
+            got = ask_model_path(gguf.name, size, gguf, a.yes)
+        if got is not None and got != gguf:
+            gguf, in_cache = got, True
+        elif got == gguf:
+            in_cache = not done(gguf)                  # linked here: checked below as the person's own file (never deleted)
+    left = 0 if (have(gguf) or in_cache) else (size - (part.stat().st_size if part.is_file() else 0)) / 1e9
     if left and free_gb(folder) < left:
         fail(f"not enough free disk space in {folder}: need ~{left:.0f} GB, {free_gb(folder):.0f} GB free", ("use --data-dir on a bigger drive (strata launch --data-dir)" if CONTROL else "use --models-dir on a bigger drive"))
     if left and free_gb(folder) < left + 1:
@@ -8511,13 +8627,15 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     ok("engine: the engine component (looked up when the model loads)" if CONTROL else f"engine: {eng / EXE}")
 
     step(5, f"downloading {fam['title']} {model}")
-    if have(gguf):
+    if in_cache:
+        ok(f"{gguf.name}: the copy already on this PC is used ({gguf})")
+    elif have(gguf):
         ok(f"{gguf.name} already downloaded")
     else:
         if a.gguf_dir:
             fail(f"{gguf} is missing", f"put {gguf.name} in {folder}, or drop --gguf-dir to download it")
         download(fam["hf"] + gguf.name, gguf)
-    verify_sha256(gguf, *fam["sha256"][gguf.name], own=bool(a.gguf_dir))
+    verify_sha256(gguf, *fam["sha256"][pin_name], own=bool(a.gguf_dir) or in_cache)
     ok(f"model file: {gguf}")
     mmproj = folder / fam["mmproj"]
     if vision != "none":                               # the image encoder: Unsloth's mmproj, pinned, size + SHA-256 checked
@@ -8525,13 +8643,20 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
             # another size of this model has it already (the same file, kept beside each size): linked here, not fetched again
             if share_sibling_file(mmproj, Path(a.models_dir), mmproj.name, fam["sha256"][mmproj.name][0]):
                 say(f"  {mmproj.name}: the copy of another {fam['title']} size is used (no download)")
-        if have(mmproj):
+            else:
+                got = take_from_hf_cache(fam["mmproj_hf"] + mmproj.name, mmproj, fam["sha256"][mmproj.name][0])
+                if got is not None and got != mmproj:
+                    mmproj = got
+        mm_cache = mmproj.parent != folder
+        if mm_cache:
+            ok(f"{mmproj.name}: the Hugging Face cache's copy is used where it is")
+        elif have(mmproj):
             ok(f"{mmproj.name} already downloaded")
         else:
             if a.gguf_dir:
                 fail(f"{mmproj} is missing", f"put {mmproj.name} in {folder}, or drop --gguf-dir to download it")
             download(fam["mmproj_hf"] + mmproj.name, mmproj, "vision encoder")
-        verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=bool(a.gguf_dir))
+        verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=bool(a.gguf_dir) or mm_cache)
         ok(f"vision encoder: {mmproj}")
 
     step(6, "preparing the model for Strata")
@@ -10332,6 +10457,10 @@ def main() -> int:
     cpu, avx2, avx512 = cpu_info()
     need = min(d["ram_gb"] for d in MODELS.values() if not d.get("mem_total"))   # Gyro counts VRAM + RAM: not a RAM floor
     low_ok = low_ram_fits("IQ1_M", ram, low_ram_vram(gpu)) and a.low_ram != "off"   # the smallest model, mapped
+    own_family = getattr(a, "family", None) in OWN_PATH_FAMILIES   # Qwen3.6-35B-A3B: its size step checks RAM against its own files
+    if own_family:
+        need = min(d["ram_gb"] for d in OWN_PATH_FAMILIES[a.family]["models"].values())
+        low_ok = ram >= OWN_PATH_FAMILIES[a.family].get("pages_ok_gb", need)
     if ram < need - 4 and not a.check and not low_ok:
         # every model keeps ALL its experts in RAM (23+ GB); VRAM only holds a copy of the most-used ones, so a
         # bigger GPU does not lower this.  The owner's rule: a stop by default, a risk the user can take (--model
@@ -10345,7 +10474,8 @@ def main() -> int:
                      "NAME --yes installs one anyway")
         warn(f"going on with {ram:.0f} GB of RAM, as you chose")
     ram_msg = (f"RAM: {ram:.0f} GB" if ram >= need - 4 else f"RAM: {ram:.0f} GB (less than the {need} GB the smallest model needs)"
-               + ("; the GPU's VRAM makes up for it (the low-RAM mode)" if ram < need - 4 and low_ok else ""))
+               + ("; the GPU's VRAM makes up for it (the low-RAM mode)" if ram < need - 4 and low_ok and not own_family else "")
+               + ("; it runs, with the experts partly read from the SSD (slow)" if ram < need - 4 and low_ok and own_family else ""))
     (ok if ram >= need - 4 or low_ok else warn)(ram_msg)       # #977: a RAM below every model's floor is not [ok]
     pf = page_file_gb()
     if pf is not None and pf < 4:

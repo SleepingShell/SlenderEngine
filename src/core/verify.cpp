@@ -71,6 +71,9 @@
 #endif
 
 #include <algorithm>
+#include <random>
+#include <fstream>
+#include <sstream>
 #include <atomic>
 #include <map>
 #include <set>
@@ -165,6 +168,130 @@ struct RouteResidentCfg {
         return p;
     }
 };
+// STRATA_ROUTE_RESIDENT_RANDOM=<seed> (+ STRATA_ROUTE_RESIDENT_RANDOM_PCT=<share of experts per layer, default 9>):
+// research control for STRATA_ROUTE_RESIDENT (SUB-KLD).  The swap targets come from a FIXED RANDOM set of experts per
+// layer instead of the ones resident in VRAM: the same mechanism with "what happens to be resident" replaced by "any
+// set of that size".  Changes the output; the dispatch plan still uses the real residency.  One GPU only.
+std::atomic<int32_t*> g_rr_random{nullptr};
+void rr_random_init(int n_layers, int n_expert) {
+    // MIX-REAP STRATA_ROUTE_KEEP=<file> (opt-in, changes the output): a keep list, one line per layer "layer id id ...". With
+    // STRATA_ROUTE_RESIDENT=1e30 and STRATA_ROUTE_RESIDENT_RANKS=0-9, every pick outside the list is replaced by the best kept
+    // expert not already picked and the weights become the softmax of the selected logits: the top 10 among the kept experts with
+    // the router's renormalisation, i.e. a pruned model's routing (the softmax denominator cancels).  Same table as the random control.
+    if (const char* kf = std::getenv("STRATA_ROUTE_KEEP"); kf != nullptr && *kf != 0 && g_rr_random.load() == nullptr && n_layers > 0) {
+        std::vector<int32_t> h((size_t) n_layers * (size_t) n_expert, -1);
+        std::ifstream in(kf);
+        std::string line;
+        int layers_read = 0;
+        long long kept = 0;
+        while (std::getline(in, line)) {
+            std::istringstream ss(line);
+            int l = -1, e = -1;
+            if (!(ss >> l) || l < 0 || l >= n_layers) continue;
+            ++layers_read;
+            while (ss >> e)
+                if (e >= 0 && e < n_expert) { h[(size_t) l * (size_t) n_expert + (size_t) e] = 0; ++kept; }
+        }
+        int32_t* d = nullptr;
+        if (layers_read != n_layers || cudaMalloc((void**) &d, h.size() * sizeof(int32_t)) != cudaSuccess ||
+            cudaMemcpy(d, h.data(), h.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (d != nullptr) cudaFree(d);
+            std::fprintf(stderr, "route-resident: STRATA_ROUTE_KEEP=%s could not be used (%d of %d layers read)\n", kf, layers_read, n_layers);
+            return;
+        }
+        g_rr_random.store(d);
+        std::fprintf(stderr, "route-resident: STRATA_ROUTE_KEEP=%s is on: routing among %lld kept experts (%d layers; changes the output)\n",
+                     kf, kept, layers_read);
+        return;
+    }
+    const char* v = std::getenv("STRATA_ROUTE_RESIDENT_RANDOM");
+    if (v == nullptr || g_rr_random.load() != nullptr || n_layers <= 0 || n_expert <= 0) return;
+    const unsigned seed = (unsigned) std::strtoul(v, nullptr, 10);
+    double pct = 9.0;
+    if (const char* p = std::getenv("STRATA_ROUTE_RESIDENT_RANDOM_PCT")) pct = std::atof(p);
+    const int keep = std::clamp((int) std::lround(pct / 100.0 * n_expert), 1, n_expert);
+    std::vector<int32_t> h((size_t) n_layers * (size_t) n_expert, -1);
+    std::vector<int> perm((size_t) n_expert);
+    for (int l = 0; l < n_layers; ++l) {
+        std::mt19937 rng(seed * 1000003u + (unsigned) l);
+        for (int e = 0; e < n_expert; ++e) perm[(size_t) e] = e;
+        std::shuffle(perm.begin(), perm.end(), rng);
+        for (int q = 0; q < keep; ++q) h[(size_t) l * (size_t) n_expert + (size_t) perm[(size_t) q]] = 0;
+    }
+    int32_t* d = nullptr;
+    if (cudaMalloc((void**) &d, h.size() * sizeof(int32_t)) != cudaSuccess ||
+        cudaMemcpy(d, h.data(), h.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (d != nullptr) cudaFree(d);
+        std::fprintf(stderr, "route-resident: the random table could not be made; STRATA_ROUTE_RESIDENT_RANDOM is off\n");
+        return;
+    }
+    g_rr_random.store(d);
+    std::fprintf(stderr, "route-resident: STRATA_ROUTE_RESIDENT_RANDOM=%u is on: swap targets from a fixed random %d of %d experts "
+                         "per layer (research control, changes the output)\n", seed, keep, n_expert);
+}
+// ROUTE70 (research, opt-in, changes the output; drop mode): STRATA_ROUTE_RESIDENT_LAYER_LO="a-b:R[,c-d:R]" sets the lowest dropped rank
+// per layer (R 10 = nothing dropped there); unlisted layers keep STRATA_ROUTE_RESIDENT_RANKS' low end.  STRATA_ROUTE_RESIDENT_WMAX=w also
+// drops any non-resident entry whose router weight is below w (any rank).  Both act on the per-entry weights (verify router only).
+inline int rr_layer_lo(int64_t l, int dflt) {
+    static const std::vector<int> tab = [] {
+        std::vector<int> t(256, -1);
+        const char* v = std::getenv("STRATA_ROUTE_RESIDENT_LAYER_LO");
+        if (v == nullptr || *v == 0) return t;
+        const std::string s = v;
+        for (size_t from = 0; from < s.size();) {
+            size_t c = s.find(',', from);
+            if (c == std::string::npos) c = s.size();
+            const std::string part = s.substr(from, c - from);
+            from = c + 1;
+            const size_t colon = part.find(':'), dash = part.find('-');
+            if (colon == std::string::npos) continue;
+            const int a = std::atoi(part.c_str());
+            const int b = (dash != std::string::npos && dash < colon) ? std::atoi(part.c_str() + dash + 1) : a;
+            const int r = std::atoi(part.c_str() + colon + 1);
+            for (int q = std::max(0, a); q <= std::min(255, b); ++q) t[(size_t) q] = r;
+        }
+        std::fprintf(stderr, "route-resident: STRATA_ROUTE_RESIDENT_LAYER_LO=%s (per-layer lowest dropped rank)\n", v);
+        return t;
+    }();
+    return (l >= 0 && l < (int64_t) tab.size() && tab[(size_t) l] >= 0) ? tab[(size_t) l] : dflt;
+}
+// STRATA_ROUTE_RESIDENT_LAYER_WMAX="a-b:w[,c-d:w]" (ROUTE70): per-layer weight threshold; unlisted layers keep STRATA_ROUTE_RESIDENT_WMAX.
+inline float rr_layer_wmax(int64_t l, float dflt) {
+    static const std::vector<float> tab = [] {
+        std::vector<float> t(256, -1.0f);
+        const char* v = std::getenv("STRATA_ROUTE_RESIDENT_LAYER_WMAX");
+        if (v == nullptr || *v == 0) return t;
+        const std::string s = v;
+        for (size_t from = 0; from < s.size();) {
+            size_t c = s.find(',', from);
+            if (c == std::string::npos) c = s.size();
+            const std::string part = s.substr(from, c - from);
+            from = c + 1;
+            const size_t colon = part.find(':'), dash = part.find('-');
+            if (colon == std::string::npos) continue;
+            const int a = std::atoi(part.c_str());
+            const int b = (dash != std::string::npos && dash < colon) ? std::atoi(part.c_str() + dash + 1) : a;
+            const float w = (float) std::atof(part.c_str() + colon + 1);
+            for (int q = std::max(0, a); q <= std::min(255, b); ++q) t[(size_t) q] = w;
+        }
+        std::fprintf(stderr, "route-resident: STRATA_ROUTE_RESIDENT_LAYER_WMAX=%s (per-layer weight threshold)\n", v);
+        return t;
+    }();
+    return (l >= 0 && l < (int64_t) tab.size() && tab[(size_t) l] >= 0.0f) ? tab[(size_t) l] : dflt;
+}
+inline float rr_wmax() {
+    static const float w = [] {
+        const char* v = std::getenv("STRATA_ROUTE_RESIDENT_WMAX");
+        const float x = v != nullptr ? (float) std::atof(v) : 0.0f;
+        if (x > 0.0f) std::fprintf(stderr, "route-resident: STRATA_ROUTE_RESIDENT_WMAX=%g (non-resident entries below this weight dropped)\n", x);
+        return x > 0.0f ? x : 0.0f;
+    }();
+    return w;
+}
+// STRATA_ROUTE_RESIDENT_DROP=1 (SUB-KLD research): the non-allowed tail entries are dropped (weight 0) instead of swapped
+inline int g_rr_drop() { static const int on = [] { const char* v = std::getenv("STRATA_ROUTE_RESIDENT_DROP"); return v != nullptr ? std::clamp(std::atoi(v), 0, 2) : 0; }(); return on; }
 RouteResidentCfg& route_resident_cfg() {
     static RouteResidentCfg c;
     static const bool parsed = [] {
@@ -887,6 +1014,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     release_gpu_fn().store(&release_live_verifiers);
     cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
     rr_stats_ = route_resident_cfg().stats_on(device_);   // STRATA_ROUTE_RESIDENT: this GPU's counters, outside graph capture
+    if (route_resident_cfg().margin > 0.0f) rr_random_init((int) g.n_layers, (int) g.n_expert);   // SUB-KLD control, outside capture
     strata::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
     strata::kernels::fused_gr_persist_init();   // opt-in STRATA_HC_PERSIST=1 (HIP)
     wt_ = &wt;
@@ -2233,9 +2361,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (route_resident_cfg().margin > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr) {
             // STRATA_ROUTE_RESIDENT: after the router, before the plan/doorbell read ids_/w_ (opt-in, changes the output)
             try {
-                native_route_resident(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n,
-                                      route_resident_cfg().margin, route_resident_cfg().lo, route_resident_cfg().hi,
-                                      rr_stats_ != nullptr ? rr_stats_ + (n <= 8 ? 4 : 0) : nullptr, cs);
+                int32_t* const rr_tab = g_rr_random.load(std::memory_order_relaxed);   // SUB-KLD control, else residency
+                native_route_resident(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K,
+                                      (rr_tab != nullptr ? rr_tab : hits_.d_res) + l * g.n_expert, n,
+                                      route_resident_cfg().margin, rr_layer_lo(l, route_resident_cfg().lo), route_resident_cfg().hi,
+                                      rr_stats_ != nullptr ? rr_stats_ + (n <= 8 ? 4 : 0) : nullptr, cs, g_rr_drop(), rr_layer_wmax(l, rr_wmax()));
             } catch (const std::exception& e) { err = "verify route-resident: " + std::string(e.what()); return false; }
         }
         if (rs_on_ && G == 1 && n <= 8 && T <= 8)
