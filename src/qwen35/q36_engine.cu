@@ -12224,3 +12224,117 @@ int strata::qwen35::run(int argc, char** argv) {
                  gen.size() / (ms_since(t1) / 1000.0));
     return 0;
 }
+// ---- the Inkling 2 backend (MR-4): the host forward behind the runtime contract --------------------------------
+// A Session holds the token sequence and re-runs the whole forward per call - the same shape as STRATA_INK2_STEPS, so
+// the logits are the reference's by construction.  MR-6 gives it per-application state; this path then stays as
+// --inkling-replay.  The INK-0 harness (STRATA_INK2_IDS) keeps the direct path: kNeedsLegacyPath.
+namespace strata::models {
+namespace {
+
+class InkSink final : public strata::runtime::ChunkSink {
+public:
+    bool on_chunk(int64_t) override { return true; }
+};
+
+class InkSession final : public strata::runtime::Session {
+public:
+    explicit InkSession(std::shared_ptr<const strata::GgufModel> gm) : gm_(std::move(gm)), c_(*gm_) { c_.load(); }
+
+    int slot() const override { return 0; }
+    int64_t position() const override { return (int64_t) ids_.size(); }
+
+    bool prefill(const int32_t* ids, int64_t n, strata::runtime::ChunkSink& sink) override {
+        ids_.reserve(ids_.size() + (size_t) n);
+        for (int64_t i = 0; i < n; ++i) ids_.push_back((int) ids[i]);
+        return run() && sink.on_chunk(n);
+    }
+
+    bool step(const strata::runtime::Row* rows, int n_rows) override {
+        if (n_rows != 1 || rows[0].n < 1) return false;
+        for (int k = 0; k < rows[0].n; ++k) ids_.push_back((int) rows[0].tok[k]);
+        return run();
+    }
+
+    int32_t pick(int) const override {
+        int best = 0;
+        for (int i = 1; i < (int) logits_.size(); ++i)
+            if (logits_[(size_t) i] > logits_[(size_t) best]) best = i;
+        return best;
+    }
+
+    bool logits(int, float* dst, int64_t n) const override {
+        const int64_t m = std::min<int64_t>(n, (int64_t) logits_.size());
+        std::memcpy(dst, logits_.data(), (size_t) m * sizeof(float));
+        return m == n;
+    }
+
+    void reset() override {
+        ids_.clear();
+        logits_.clear();
+    }
+
+private:
+    bool run() {
+        logits_ = ink2::forward_ctx(c_, ids_);
+        return !logits_.empty();
+    }
+
+    std::shared_ptr<const strata::GgufModel> gm_;
+    ink2::Ctx c_;
+    std::vector<int> ids_;
+    std::vector<float> logits_;
+};
+
+class InkBackend final : public strata::runtime::ModelBackend {
+public:
+    explicit InkBackend(std::shared_ptr<const strata::GgufModel> gm) : gm_(std::move(gm)) {}
+
+    const strata::runtime::BackendInfo& info() const override {
+        static const strata::runtime::BackendInfo i{"inkling2", "Inkling 2 Mini"};
+        return i;
+    }
+    strata::runtime::BackendCaps caps() const override { return strata::runtime::BackendCaps{}; }
+    int64_t vocab() const override { return (int64_t) ink2::N_VOCAB_UNPADDED; }
+    int slots() const override { return 1; }
+
+    strata::runtime::Session* session(int slot) override {
+        if (slot != 0) return nullptr;
+        if (!s_) s_ = std::make_unique<InkSession>(gm_);
+        return s_.get();
+    }
+    void reset_all() override {
+        if (s_) s_->reset();
+    }
+
+private:
+    std::shared_ptr<const strata::GgufModel> gm_;
+    std::unique_ptr<InkSession> s_;
+};
+
+}  // namespace
+
+std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runtime::OpenRequest& req, std::string& err) {
+    if (std::getenv("STRATA_INK2_IDS") != nullptr) {   // the INK-0 reference harness keeps the model's own path
+        err = kNeedsLegacyPath;
+        return nullptr;
+    }
+    const std::string path = strata::qwen35::detail::qwen_model_path(req.argc, req.argv);
+    if (path.empty()) {
+        err = "bad arguments";
+        return nullptr;
+    }
+    try {
+        auto gm = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
+        const strata::MetaValue* a = gm->meta().get("general.architecture");
+        if (!a || a->s != "inkling2") {
+            err = "not an inkling2 file";
+            return nullptr;
+        }
+        return std::make_unique<InkBackend>(std::move(gm));
+    } catch (const std::exception& e) {
+        err = e.what();
+        return nullptr;
+    }
+}
+
+}  // namespace strata::models
