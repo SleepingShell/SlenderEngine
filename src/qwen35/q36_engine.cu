@@ -11630,13 +11630,23 @@ int serve(Engine& E) {
 
 }  // namespace
 
-int strata::qwen35::run(int argc, char** argv) {
+// --------------------------------------------------------------------------------- the q36 engine's own entry points
+// MR-3a: the command line and "arguments -> ready engine" sequence, lifted out of run() unchanged so that the backend
+// factory (MR-3b, strata::runtime) can open the same model the same way.  A pure move: same parsing order, same
+// messages, same auto-chunk rule, same load/init/place/reset/warm-up order.
+namespace strata::qwen35::detail {
+
+struct QwenOpts {
     std::string model, tokens, force, dump_full, emb_file;
     int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0, hybrid_rows = 128;
     double expert_vram = -1.0;
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1;
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
+};
+
+/// 0 = parsed, 2 = usage (printed).  serve ignores flags this engine does not have (the config passes a few of its own).
+int qwen_parse_args(int argc, char** argv, QwenOpts& o) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -11644,46 +11654,46 @@ int strata::qwen35::run(int argc, char** argv) {
             return argv[++i];
         };
         // strata's names where they mean the same thing (the family switch passes strata's command line on)
-        if (a == "--model" || a == "--native") model = next();
-        else if (a == "--max-new") n_gen = std::atoi(next().c_str());
-        else if (a == "--no-token-graph") graph = false;
-        else if (a == "--pool-workers") cpu_threads = std::atoi(next().c_str());
+        if (a == "--model" || a == "--native") o.model = next();
+        else if (a == "--max-new") o.n_gen = std::atoi(next().c_str());
+        else if (a == "--no-token-graph") o.graph = false;
+        else if (a == "--pool-workers") o.cpu_threads = std::atoi(next().c_str());
         else if (a == "--gpu") (void) next();   // applied by strata before the switch (CUDA/HIP_VISIBLE_DEVICES)
         else if (a == "--greedy") {}            // --tokens decodes greedily here anyway
-        else if (a == "--serve") serve_mode = true;
-        else if (a == "--max-context" || a == "--ctx") ctx = std::atoi(next().c_str());
-        else if (a == "--chunk" || a == "--prefill") { const std::string v = next(); chunk = v == "auto" ? 0 : std::atoi(v.c_str()); }
+        else if (a == "--serve") o.serve_mode = true;
+        else if (a == "--max-context" || a == "--ctx") o.ctx = std::atoi(next().c_str());
+        else if (a == "--chunk" || a == "--prefill") { const std::string v = next(); o.chunk = v == "auto" ? 0 : std::atoi(v.c_str()); }
         else if (a == "--tokens") {   // ids, or @file with the ids (long prompts past the command line's limit)
-            tokens = next();
-            if (!tokens.empty() && tokens[0] == '@') {
-                std::ifstream tf(tokens.substr(1));
-                tokens.assign(std::istreambuf_iterator<char>(tf), std::istreambuf_iterator<char>());
+            o.tokens = next();
+            if (!o.tokens.empty() && o.tokens[0] == '@') {
+                std::ifstream tf(o.tokens.substr(1));
+                o.tokens.assign(std::istreambuf_iterator<char>(tf), std::istreambuf_iterator<char>());
             }
         }
-        else if (a == "--n") n_gen = std::atoi(next().c_str());
-        else if (a == "--force") force = next();
-        else if (a == "--emb") emb_file = next();   // --tokens with pictures: a strata-vision file (the ids carry <|image_pad|> runs)
-        else if (a == "--dump-full-logits") dump_full = next();
-        else if (a == "--bench-pp") bench_pp = std::atoi(next().c_str());
-        else if (a == "--bench-tg") bench_tg = std::atoi(next().c_str());
-        else if (a == "--no-graph") graph = false;
-        else if (a == "--no-warmup") warm = false;
+        else if (a == "--n") o.n_gen = std::atoi(next().c_str());
+        else if (a == "--force") o.force = next();
+        else if (a == "--emb") o.emb_file = next();   // --tokens with pictures: a strata-vision file (the ids carry <|image_pad|> runs)
+        else if (a == "--dump-full-logits") o.dump_full = next();
+        else if (a == "--bench-pp") o.bench_pp = std::atoi(next().c_str());
+        else if (a == "--bench-tg") o.bench_tg = std::atoi(next().c_str());
+        else if (a == "--no-graph") o.graph = false;
+        else if (a == "--no-warmup") o.warm = false;
         else if (a == "--mtp") {
             // a number of drafts; Flash-Next's "--mtp <draft layer dir>" means nothing for this family
             const std::string v = next();
-            if (!v.empty() && std::isdigit((unsigned char) v[0])) mtp_d = std::atoi(v.c_str());
+            if (!v.empty() && std::isdigit((unsigned char) v[0])) o.mtp_d = std::atoi(v.c_str());
             else std::fprintf(stderr, "strata-q36: ignoring --mtp %s (this family's MTP is the GGUF's own block: --mtp N "
                                       "drafts)\n", v.c_str());
         }
-        else if (a == "--draft-vocab") draft_vocab = std::atoi(next().c_str());   // the MTP drafts pick among the first N token ids
-        else if (a == "--vision") vision = true;                                  // pictures (GENI): the encoder is strata-vision's
-        else if (a == "--batch" || a == "--slots") batch = std::atoi(next().c_str());   // sessions decoding together
-        else if (a == "--batch-mtp") batch_mtp = true;                                  // ... each verifying an MTP proposal
-        else if (a == "--expert-vram") expert_vram = std::atof(next().c_str());   // GiB for the routed experts
-        else if (a == "--cpu-threads") cpu_threads = std::atoi(next().c_str());
-        else if (a == "--expert-slots") expert_slots = std::atoi(next().c_str());
-        else if (a == "--hybrid-rows") hybrid_rows = std::atoi(next().c_str());
-        else if (serve_mode && a.rfind("--", 0) == 0) {
+        else if (a == "--draft-vocab") o.draft_vocab = std::atoi(next().c_str());   // the MTP drafts pick among the first N token ids
+        else if (a == "--vision") o.vision = true;                                  // pictures (GENI): the encoder is strata-vision's
+        else if (a == "--batch" || a == "--slots") o.batch = std::atoi(next().c_str());   // sessions decoding together
+        else if (a == "--batch-mtp") o.batch_mtp = true;                                  // ... each verifying an MTP proposal
+        else if (a == "--expert-vram") o.expert_vram = std::atof(next().c_str());   // GiB for the routed experts
+        else if (a == "--cpu-threads") o.cpu_threads = std::atoi(next().c_str());
+        else if (a == "--expert-slots") o.expert_slots = std::atoi(next().c_str());
+        else if (a == "--hybrid-rows") o.hybrid_rows = std::atoi(next().c_str());
+        else if (o.serve_mode && a.rfind("--", 0) == 0) {
             // serve passes the config's args plus a few of its own: one this engine does not have is said and skipped
             // (with its value), not fatal
             const bool val = i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0;
@@ -11698,7 +11708,12 @@ int strata::qwen35::run(int argc, char** argv) {
             return 2;
         }
     }
-    if (model.empty()) { std::fprintf(stderr, "strata-q36: --model is required\n"); return 2; }
+    if (o.model.empty()) { std::fprintf(stderr, "strata-q36: --model is required\n"); return 2; }
+    return 0;
+}
+
+/// The environment defaults this path sets before anything reads them, and the argument range checks.  0 = ok.
+int qwen_preflight(QwenOpts& o) {
     auto set_default = [](const char* k, const char* v) {   // unless the variable is set already
         if (std::getenv(k) != nullptr) return;
 #if !defined(_WIN32)
@@ -11733,19 +11748,25 @@ int strata::qwen35::run(int argc, char** argv) {
                          rdna2 ? (small_card ? ", RDNA2" : "RDNA2") : "", std::getenv("STRATA_Q8_PACKED"),
                          rdna2 ? (std::string(", STRATA_DENSE_MMQ=") + std::getenv("STRATA_DENSE_MMQ")).c_str() : "");
     }
-    if (mtp_d < 0 || mtp_d > 7) { std::fprintf(stderr, "strata-q36: --mtp takes 0 .. 7 drafts\n"); return 2; }
-    if (chunk < 0 || chunk > 4096 || ctx < 256) { std::fprintf(stderr, "strata-q36: bad --chunk / --max-context\n"); return 2; }
-    Model m;
+    if (o.mtp_d < 0 || o.mtp_d > 7) { std::fprintf(stderr, "strata-q36: --mtp takes 0 .. 7 drafts\n"); return 2; }
+    if (o.chunk < 0 || o.chunk > 4096 || o.ctx < 256) { std::fprintf(stderr, "strata-q36: bad --chunk / --max-context\n"); return 2; }
+    return 0;
+}
+
+enum OpenStatus { kOpenOk = 0, kOpenError = 1, kOpenNoForward = 3 };   // 3: loaded and placed, but its forward is not in this build
+
+/// Arguments -> ready engine: the model, the auto-chunk rule, the buffers, the experts, the fresh session state, the
+/// draft settings and the warm-up, in the order the tokens/bench/serve paths expect.  Prints its own diagnostics.
+int qwen_open(QwenOpts& o, Model& m, Engine& E) {
     std::string err;
     try {
-        if (!load(model, m, err, mtp_d > 0)) { std::fprintf(stderr, "strata-q36: %s\n", err.c_str()); return 1; }
+        if (!load(o.model, m, err, o.mtp_d > 0)) { std::fprintf(stderr, "strata-q36: %s\n", err.c_str()); return kOpenError; }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "strata-q36: %s\n", e.what());
-        return 1;
+        return kOpenError;
     }
-    Engine E;
-    E.use_graph = graph;
-    if (chunk == 0) {
+    E.use_graph = o.graph;
+    if (o.chunk == 0) {
         // auto: the largest chunk (4096 .. 1024) that fits beside every expert in VRAM; 2048 when they will not all fit (a prompt chunk streams every layer's
         // experts over PCIe once, so a bigger chunk pays that once for more tokens)
         size_t fr = 0, tot = 0, experts = 0;
@@ -11758,52 +11779,52 @@ int strata::qwen35::run(int argc, char** argv) {
         fr += packed;
         // the engine's buffers at 512 (~1.1 GiB on gfx1201 at 8K, less the scores buffer's shrink) + the small reserve
         const double want = (double) experts + 1.1 * (1ull << 30);
-        const bool fits = expert_slots <= 0 && (expert_vram < 0 ? want <= (double) fr
-                                                               : (double) experts <= expert_vram * (double) (1ull << 30));
-        chunk = fits ? 512 : 2048;
+        const bool fits = o.expert_slots <= 0 && (o.expert_vram < 0 ? want <= (double) fr
+                                                                   : (double) experts <= o.expert_vram * (double) (1ull << 30));
+        o.chunk = fits ? 512 : 2048;
         const double GiB = (double) (1ull << 30);
-        if (fits && expert_vram < 0) {
+        if (fits && o.expert_vram < 0) {
             // a bigger prompt chunk feeds the MMQ expert kernels more rows per expert (R9700, UD-Q4_K_XL, pp4096: 512 3390, 1024
             // 4495, 2048 5353, 4096 5750 tok/s): the largest that fits beside the experts.  Its buffers grow by about 0.5 MiB per
             // token (measured 0.47: 1.66 GiB more at 4096 than at 512), the sessions' K / V caches by 50 KB per cell and session.
             // With several slots a long prompt would hold the other slots' windows for a whole chunk: 1024 at most there.
             // (measured on a 32 GB R9700 at 8192 cells, 512 chunk: 1.77 GiB of buffers + K / V; the free room after init must still hold
             // every expert and the 0.77 GiB reserve, or place_experts gives the packed decode copies back - slower decode - or goes hybrid)
-            const int ns = std::max(1, batch);
+            const int ns = std::max(1, o.batch);
             const double kv_one = 45056.0, kv_shared = 5120.0;   // per cell: a session's K / V, and the fp16 copies the prompt attention keeps
-            const double sess_extra = std::max(0.0, (double) ctx * (kv_one * ns + kv_shared) - 8192.0 * (kv_one + kv_shared));
+            const double sess_extra = std::max(0.0, (double) o.ctx * (kv_one * ns + kv_shared) - 8192.0 * (kv_one + kv_shared));
             const int cap = ns > 1 ? 1024 : 4096;
             for (int c : {4096, 2048, 1024})
                 if (c <= cap && (double) experts + 2.75 * GiB + (double) (c - 512) * 0.5 * 1048576.0 + sess_extra <= (double) fr_raw) {   // (no give-back of the packed decode copies for a bigger chunk)
-                    chunk = c;
+                    o.chunk = c;
                     break;
                 }
         } else if (!fits) {
             // the hybrid mode: 2048 (a chunk streams every layer's experts over PCIe once); a small card, where the chunk's buffers
             // would take the slots' room, falls back to less
             const double fr_gib = (double) fr / GiB;
-            chunk = fr_gib >= 7.5 ? 2048 : fr_gib >= 5.5 ? 1024 : 512;
+            o.chunk = fr_gib >= 7.5 ? 2048 : fr_gib >= 5.5 ? 1024 : 512;
         }
-        if (const char* cv = std::getenv("STRATA_Q36_CHUNK")) chunk = std::max(256, std::min(8192, std::atoi(cv)));   // force a chunk (512: the old default; up to 8192 by hand)
+        if (const char* cv = std::getenv("STRATA_Q36_CHUNK")) o.chunk = std::max(256, std::min(8192, std::atoi(cv)));   // force a chunk (512: the old default; up to 8192 by hand)
         if (std::getenv("STRATA_Q36_PLACE_DEBUG"))
             std::fprintf(stderr, "strata-q36: chunk rule: free %.2f GiB (raw %.2f, with %.2f packed), main experts %.2f GiB, chunk %d\n",
-                         fr / 1073741824.0, fr_raw / 1073741824.0, packed / 1073741824.0, experts / 1073741824.0, chunk);
+                         fr / 1073741824.0, fr_raw / 1073741824.0, packed / 1073741824.0, experts / 1073741824.0, o.chunk);
     }
     size_t fr_init0 = 0;
     {
         size_t tot = 0;
         CK(cudaMemGetInfo(&fr_init0, &tot));
     }
-    E.init(m, ctx, chunk, batch, vision);
+    E.init(m, o.ctx, o.chunk, o.batch, o.vision);
     if (m.arch == Model::Arch::Gemma4) {
         size_t fr = 0, tot = 0;
         CK(cudaMemGetInfo(&fr, &tot));
         std::fprintf(stderr, "strata-q36: the engine's buffers took %.2f GiB of VRAM (chunk %d, context %d)\n",
-                     (double) (fr_init0 - fr) / (1 << 30), chunk, ctx);
+                     (double) (fr_init0 - fr) / (1 << 30), o.chunk, o.ctx);
     }
-    if (!place_experts(m, E, expert_vram, cpu_threads, hybrid_rows, expert_slots, err)) {
+    if (!place_experts(m, E, o.expert_vram, o.cpu_threads, o.hybrid_rows, o.expert_slots, err)) {
         std::fprintf(stderr, "strata-q36: %s\n", err.c_str());
-        return 1;
+        return kOpenError;
     }
     if (m.arch == Model::Arch::Gemma4) {   // MM2b-2: load and placement only (the Gemma forward is MM2b-3)
         size_t fr = 0, tot = 0;
@@ -11818,8 +11839,35 @@ int strata::qwen35::run(int argc, char** argv) {
                          pmc.WorkingSetSize / 1073741824.0, pmc.PeakWorkingSetSize / 1073741824.0, pmc.PagefileUsage / 1073741824.0);
 #endif
         std::fprintf(stderr, "strata-q36: the Gemma 4 forward is not in this build yet (MM2b-3)\n");
-        return 0;
+        return kOpenNoForward;
     }
+    E.reset();
+    E.mtp_d = m.has_mtp ? o.mtp_d : 0;
+    if (o.draft_vocab < 0 && std::getenv("STRATA_Q36_DRAFT_VOCAB") != nullptr) o.draft_vocab = std::atoi(std::getenv("STRATA_Q36_DRAFT_VOCAB"));
+    E.draft_n = std::max(0, o.draft_vocab);
+    E.bmtp = (o.batch_mtp || (std::getenv("STRATA_BATCH_MTP") != nullptr && std::string(std::getenv("STRATA_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0;
+    if (o.batch_mtp && !E.bmtp) std::fprintf(stderr, "strata-q36: --batch-mtp needs --batch N (2 or more) and --mtp N: ignored\n");
+    if (o.warm) E.warmup();
+    return kOpenOk;
+}
+
+}  // namespace strata::qwen35::detail
+
+int strata::qwen35::run(int argc, char** argv) {
+    namespace qd = strata::qwen35::detail;
+    qd::QwenOpts o;
+    if (const int st = qd::qwen_parse_args(argc, argv, o); st) return st;
+    if (const int st = qd::qwen_preflight(o); st) return st;
+    Model m;
+    Engine E;
+    if (const int st = qd::qwen_open(o, m, E); st) return st == qd::kOpenNoForward ? 0 : 1;
+    const std::string& tokens = o.tokens;
+    const std::string& force = o.force;
+    const std::string& dump_full = o.dump_full;
+    const std::string& emb_file = o.emb_file;
+    int n_gen = o.n_gen;
+    const int bench_pp = o.bench_pp, bench_tg = o.bench_tg, mtp_d = o.mtp_d;
+    const bool serve_mode = o.serve_mode, batch_mtp = o.batch_mtp, vision = o.vision;
     struct Report {
         Engine& E;
         ~Report() {
@@ -11870,13 +11918,6 @@ int strata::qwen35::run(int argc, char** argv) {
                          E.ra_wait_ms);
         }
     } report{E};
-    E.reset();
-    E.mtp_d = m.has_mtp ? mtp_d : 0;
-    if (draft_vocab < 0 && std::getenv("STRATA_Q36_DRAFT_VOCAB") != nullptr) draft_vocab = std::atoi(std::getenv("STRATA_Q36_DRAFT_VOCAB"));
-    E.draft_n = std::max(0, draft_vocab);
-    E.bmtp = (batch_mtp || (std::getenv("STRATA_BATCH_MTP") != nullptr && std::string(std::getenv("STRATA_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0;
-    if (batch_mtp && !E.bmtp) std::fprintf(stderr, "strata-q36: --batch-mtp needs --batch N (2 or more) and --mtp N: ignored\n");
-    if (warm) E.warmup();
     if (serve_mode) return serve(E);
     if (bench_pp > 0 || bench_tg > 0) {
         // llama-bench's shapes: a prompt of bench_pp tokens from a fresh state, then bench_tg tokens one at a time
