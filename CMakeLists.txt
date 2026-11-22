@@ -925,7 +925,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(NOT STRATA_HIP_GFX906)
   # MR-2: the runtime layer - infrastructure every model backend shares.  It starts with the host sampler, moved
   # verbatim out of q36_engine.cu; serve/cli/profiling and the backend registry join it in MR-3.
-  add_library(strata_runtime STATIC src/runtime/sampling.cpp src/runtime/registry.cpp)
+  add_library(strata_runtime STATIC src/runtime/sampling.cpp src/runtime/registry.cpp src/runtime/cli.cpp src/runtime/driver.cpp)
   target_include_directories(strata_runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_runtime PRIVATE strata_warnings)
   add_library(strata_qwen35 STATIC src/qwen35/q36_engine.cu src/qwen35/q36_swq.cu src/models/backends.cpp)

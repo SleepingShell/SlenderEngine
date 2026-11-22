@@ -85,6 +85,8 @@ public:
     virtual Session* session(int slot) = 0;
     /// Every session to a fresh sequence (a new request on any slot).
     virtual void reset_all() = 0;
+    /// Waits until the backend's queued work is done (the plain modes' timings; a host-only backend does nothing).
+    virtual void sync() {}
     /// The backend's own counters, for the gates (`report(stderr)` before exit).
     virtual void report(std::FILE*) {}
 };

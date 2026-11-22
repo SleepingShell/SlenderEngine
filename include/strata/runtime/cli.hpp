@@ -1,0 +1,36 @@
+// include/strata/runtime/cli.hpp - the command line every model backend's entry path shares (MR-4).
+//
+// These flags mean the same thing whichever family runs: the model file, the context, the prompt chunk, the plain
+// modes (--tokens / --bench-*), serve, graph/warm-up switches.  A backend reads the ones it knows and ignores the
+// rest; the family-specific ones (--expert-vram, --hybrid-rows, --mtp, --vision, --batch, ...) are parsed here too
+// and simply not used by a backend that has no such concept.
+//
+// The semantics are the q36 engine's, moved verbatim (MR-4): the same names, the same defaults, the same messages,
+// the same "serve ignores what it does not know" rule.  A second parser would be a second set of defaults.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace strata::runtime {
+
+struct EngineOpts {
+    std::string model, tokens, force, dump_full, emb_file;
+    int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0, hybrid_rows = 128;
+    double expert_vram = -1.0;
+    bool warm = true;
+    int expert_slots = 0, batch = 0, draft_vocab = -1;
+    bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
+};
+
+/// 0 = parsed, 2 = usage (printed).  `--tokens @file` reads the ids from the file.
+int parse_engine_args(int argc, char** argv, EngineOpts& o);
+
+/// The argument range checks that are family-independent.  0 = ok, 2 = bad (printed).
+int check_engine_args(const EngineOpts& o);
+
+/// "12,34,56" or "@file" -> ids.  Empty on an empty string.
+std::vector<int32_t> parse_ids(const std::string& s);
+
+}  // namespace strata::runtime
