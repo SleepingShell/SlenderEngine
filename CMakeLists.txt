@@ -925,10 +925,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(NOT STRATA_HIP_GFX906)
   # MR-2: the runtime layer - infrastructure every model backend shares.  It starts with the host sampler, moved
   # verbatim out of q36_engine.cu; serve/cli/profiling and the backend registry join it in MR-3.
-  add_library(strata_runtime STATIC src/runtime/sampling.cpp)
+  add_library(strata_runtime STATIC src/runtime/sampling.cpp src/runtime/registry.cpp)
   target_include_directories(strata_runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_runtime PRIVATE strata_warnings)
-  add_library(strata_qwen35 STATIC src/qwen35/q36_engine.cu src/qwen35/q36_swq.cu)
+  add_library(strata_qwen35 STATIC src/qwen35/q36_engine.cu src/qwen35/q36_swq.cu src/models/backends.cpp)
   # Q36-T TP2: the fused SwiGLU + q8_1 kernel reproduces kernels built with --use_fast_math, so it is built the same way
   set_source_files_properties(src/qwen35/q36_swq.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
   target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
@@ -1835,6 +1835,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(runtime_sampling_test tests/runtime/sampling_test.cpp src/runtime/sampling.cpp)
   target_include_directories(runtime_sampling_test PRIVATE include)
   add_test(NAME runtime_sampling_test COMMAND runtime_sampling_test)
+
+  # MR-3: the architecture -> backend table: registration is idempotent, an unknown arch never matches, and the
+  # table is the whole of what the runtime needs to find a model family
+  add_executable(runtime_registry_test tests/runtime/registry_test.cpp src/runtime/registry.cpp)
+  target_include_directories(runtime_registry_test PRIVATE include)
+  add_test(NAME runtime_registry_test COMMAND runtime_registry_test)
 
   # The GPU test runs ON THE TARGET PC. `--selftest` allocates
   # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -

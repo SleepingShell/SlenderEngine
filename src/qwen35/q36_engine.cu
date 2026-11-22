@@ -18,6 +18,10 @@
 // [--force IDS] [--dump-full-logits F] (tools/qwen35/kl.py's reference interface), --bench-pp N / --bench-tg N.
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/dequant.hpp"
+#include "strata/models/backends.hpp"
+#include "strata/models/qwen36.hpp"
+#include "strata/runtime/backend.hpp"
+#include "strata/runtime/registry.hpp"
 #include <unordered_map>
 #include <thread>
 #include "strata/core/family_layout.hpp"
@@ -11851,10 +11855,261 @@ int qwen_open(QwenOpts& o, Model& m, Engine& E) {
     return kOpenOk;
 }
 
+// ---- the backend the runtime sees (MR-3) -------------------------------------------------------------------------
+// A thin forward to the engine's own path: prefill/step are Engine::process, pick is Engine::greedy (the device argmax),
+// logits is Engine::host_logits_row, reset is Engine::reset.  No state layout, buffer or kernel changes; that is what
+// makes the gate bitwise.  The session holds a slot index, not a copy of the state.
+
+class NoopSink final : public strata::runtime::ChunkSink {
+public:
+    bool on_chunk(int64_t) override { return true; }
+};
+
+class QwenSession final : public strata::runtime::Session {
+public:
+    QwenSession(Engine& E, int slot) : E_(E), slot_(slot) {}
+
+    int slot() const override { return slot_; }
+    int64_t position() const override { return E_.sess[(size_t) slot_].pos; }
+
+    bool prefill(const int32_t* ids, int64_t n, strata::runtime::ChunkSink& sink) override {
+        E_.select(slot_);
+        const int64_t got = E_.process(ids, n, [&sink](int64_t done) { return sink.on_chunk(done); });
+        window_ = false;
+        return got == n;
+    }
+
+    bool step(const strata::runtime::Row* rows, int n_rows) override {
+        if (n_rows <= 0) return false;
+        E_.select(rows[0].session);
+        if (n_rows == 1) {   // the decode path the tokens CLI and the serve loop use
+            int32_t one = rows[0].tok[0];
+            E_.process(&one, 1, [](int64_t) {});
+            window_ = false;
+        } else {             // a batch window: one row per session
+            Engine::Group gr[8];
+            const int G = std::min(n_rows, (int) Engine::kVerify);
+            for (int i = 0; i < G; ++i) gr[i] = {rows[i].session, rows[i].n, {rows[i].tok[0], rows[i].tok[1]}};
+            E_.run_rows(gr, G, false);
+            window_ = true;
+        }
+        return true;
+    }
+
+    int32_t pick(int row) const override {
+        if (window_) return E_.rows_pick[std::min(row, (int) Engine::kVerify - 1)];
+        return E_.greedy();
+    }
+
+    bool logits(int row, float* dst, int64_t n) const override {
+        std::vector<float> tmp;
+        E_.host_logits_row(row, tmp);
+        const int64_t m = std::min<int64_t>(n, (int64_t) tmp.size());
+        std::memcpy(dst, tmp.data(), (size_t) m * sizeof(float));
+        return m == n;
+    }
+
+    void reset() override {
+        E_.select(slot_);
+        E_.reset();
+    }
+
+private:
+    Engine& E_;
+    int slot_;
+    bool window_ = false;
+};
+
+class QwenBackend final : public strata::runtime::ModelBackend {
+public:
+    QwenOpts o;
+    Model m;
+    Engine E;
+    int64_t vocab_ = 0;
+
+    const strata::runtime::BackendInfo& info() const override {
+        static const strata::runtime::BackendInfo i{"qwen35moe", "Qwen3.6-35B-A3B"};
+        return i;
+    }
+    strata::runtime::BackendCaps caps() const override {
+        strata::runtime::BackendCaps c;
+        c.max_slots = E.n_sess;
+        c.batching = E.n_sess > 1;
+        c.speculative = m.has_mtp;
+        c.vision = o.vision;
+        return c;
+    }
+    int64_t vocab() const override { return vocab_; }
+    int slots() const override { return E.n_sess; }
+    strata::runtime::Session* session(int slot) override {
+        if (slot < 0 || slot >= E.n_sess) return nullptr;
+        if (sessions_.empty()) {
+            sessions_.reserve((size_t) E.n_sess);
+            for (int i = 0; i < E.n_sess; ++i) sessions_.push_back(std::make_unique<QwenSession>(E, i));
+        }
+        return sessions_[(size_t) slot].get();
+    }
+    void reset_all() override { E.reset(); }
+
+private:
+    std::vector<std::unique_ptr<QwenSession>> sessions_;
+};
+
+/// The plain modes driven through the contract: `--bench-*` and `--tokens` without MTP, vision or checkpoints (the
+/// factory sends those to the model's own path until they have hooks - MR-3c).  Serve still hands the engine to the
+/// existing loop for the same reason; it moves in MR-3c.
+int qwen_run_backend(strata::runtime::ModelBackend& be) {
+    auto& qb = static_cast<QwenBackend&>(be);
+    const QwenOpts& o = qb.o;
+    // The gate's evidence that the request is served through the contract (a log line, no arithmetic).
+    std::fprintf(stderr, "strata-q36: %s (%s) opened through the runtime backend contract: %d slot(s), vocab %lld\n",
+                 be.info().title, be.info().arch, be.slots(), (long long) be.vocab());
+    if (o.serve_mode) return serve(qb.E);
+    NoopSink sink;
+    if (o.bench_pp > 0 || o.bench_tg > 0) {
+        auto* s = be.session(0);
+        std::vector<int32_t> toks((size_t) std::max(o.bench_pp, 1));
+        std::mt19937 rng(1234);
+        for (auto& t : toks) t = (int32_t) (rng() % 200000u);
+        for (int rep = 0; rep < 3; ++rep) {
+            be.reset_all();
+            const auto t0 = Clock::now();
+            s->prefill(toks.data(), (int64_t) toks.size(), sink);
+            CK(cudaStreamSynchronize(qb.E.st));
+            const double pp_ms = ms_since(t0);
+            const auto t1 = Clock::now();
+            int nx = s->pick(0);
+            for (int i = 0; i < o.bench_tg; ++i) {
+                const strata::runtime::Row r{0, {nx, 0}, 1};
+                s->step(&r, 1);
+                nx = s->pick(0);
+            }
+            const double tg_ms = ms_since(t1);
+            std::printf("bench %d: pp%d %.1f tok/s, tg%d %.1f tok/s\n", rep, (int) toks.size(),
+                        (double) toks.size() / (pp_ms / 1000.0), o.bench_tg,
+                        o.bench_tg > 0 ? (double) o.bench_tg / (tg_ms / 1000.0) : 0.0);
+            std::fflush(stdout);
+        }
+        return 0;
+    }
+    const std::vector<int32_t> prompt = parse_ids(o.tokens.c_str()), forced = parse_ids(o.force.c_str());
+    if (prompt.empty()) {
+        std::fprintf(stderr, "strata-q36: --tokens, --serve or --bench-pp is required\n");
+        return 2;
+    }
+    int n_gen = o.n_gen;
+    if (!forced.empty()) n_gen = (int) forced.size() + 1;
+    FILE* ff = o.dump_full.empty() ? nullptr : std::fopen(o.dump_full.c_str(), "wb");
+    auto* s = be.session(0);
+    std::vector<float> lg((size_t) be.vocab());
+    std::vector<int32_t> gen;
+    const auto t0 = Clock::now();
+    if (!s->prefill(prompt.data(), (int64_t) prompt.size(), sink)) {
+        std::fprintf(stderr, "strata-q36: the prompt read failed\n");
+        if (ff) std::fclose(ff);
+        return 1;
+    }
+    const double pp_ms = ms_since(t0);
+    const auto t1 = Clock::now();
+    for (int i = 0; i < n_gen; ++i) {
+        const int a = (int) s->pick(0);
+        gen.push_back(a);
+        if (ff) {
+            s->logits(0, lg.data(), (int64_t) lg.size());
+            std::fwrite(lg.data(), 4, lg.size(), ff);
+        }
+        if (i + 1 == n_gen) break;
+        const int32_t nx = i < (int) forced.size() ? forced[(size_t) i] : (int32_t) a;
+        const strata::runtime::Row r{0, {nx, 0}, 1};
+        if (!s->step(&r, 1)) {
+            std::fprintf(stderr, "strata-q36: the decode step failed\n");
+            if (ff) std::fclose(ff);
+            return 1;
+        }
+    }
+    if (ff) std::fclose(ff);
+    std::printf("gen:");
+    for (int t : gen) std::printf(" %d", t);
+    std::printf("\n");
+    std::fprintf(stderr, "strata-q36: prompt %zu tokens in %.1f ms (%.1f tok/s), %zu generated in %.1f ms (%.1f tok/s)\n",
+                 prompt.size(), pp_ms, prompt.size() / (pp_ms / 1000.0), gen.size(), ms_since(t1),
+                 gen.size() / (ms_since(t1) / 1000.0));
+    return 0;
+}
+
+/// The GGUF's architecture string, read from the header only (`--model`/`--native`), for the registry lookup.
+std::string qwen_model_path(int argc, char** argv) {
+    for (int i = 1; i + 1 < argc; ++i)
+        if (!std::strcmp(argv[i], "--model") || !std::strcmp(argv[i], "--native")) return argv[i + 1];
+    return {};
+}
+
+std::string qwen_arch_of(const std::string& path) {
+    try {
+        const strata::GgufFile meta(strata::gguf_split_paths(path).front());
+        if (const strata::MetaValue* a = meta.get("general.architecture")) return a->s;
+    } catch (const std::exception&) {
+        // not readable here: the legacy path below reports it properly
+    }
+    return {};
+}
+
 }  // namespace strata::qwen35::detail
+
+namespace strata::models {
+
+const char* const kNeedsLegacyPath = "needs the model's direct path";
+
+std::unique_ptr<strata::runtime::ModelBackend> qwen36_open(const strata::runtime::OpenRequest& req, std::string& err) {
+    namespace qd = strata::qwen35::detail;
+    auto be = std::make_unique<qd::QwenBackend>();
+    if (const int st = qd::qwen_parse_args(req.argc, req.argv, be->o); st) {
+        err = "bad arguments";
+        return nullptr;
+    }
+    // MR-3: no hooks for these in the contract yet, so the caller keeps the model's own path.  Checked before
+    // qwen_preflight so a fallback does not print the card defaults twice.
+    if (be->o.mtp_d > 0 || be->o.vision || !be->o.emb_file.empty() || be->o.batch > 1 || be->o.batch_mtp ||
+        std::getenv("STRATA_Q36_CKPT") != nullptr) {
+        err = kNeedsLegacyPath;
+        return nullptr;
+    }
+    if (const int st = qd::qwen_preflight(be->o); st) {
+        err = "bad arguments";
+        return nullptr;
+    }
+    const int st = qd::qwen_open(be->o, be->m, be->E);
+    if (st == qd::kOpenNoForward) {
+        err = "the model's forward is not in this build";
+        return nullptr;
+    }
+    if (st != qd::kOpenOk) {
+        err = "could not open the model";
+        return nullptr;
+    }
+    be->vocab_ = be->m.g.n_vocab;
+    return be;
+}
+
+}  // namespace strata::models
 
 int strata::qwen35::run(int argc, char** argv) {
     namespace qd = strata::qwen35::detail;
+    // MR-3: a registered backend owns its model.  Today that is qwen35moe; inkling2/gemma4 keep the direct path below
+    // until their backends land (MR-4), and a capability without a runtime hook yet also falls back to it.
+    strata::models::register_backends();
+    const std::string backend_path = qd::qwen_model_path(argc, argv);
+    if (!backend_path.empty()) {
+        if (const strata::runtime::BackendEntry* e = strata::runtime::find_backend(qd::qwen_arch_of(backend_path))) {
+            std::string err;
+            std::unique_ptr<strata::runtime::ModelBackend> be = e->open({argc, argv}, err);
+            if (be) return qd::qwen_run_backend(*be);
+            if (err != strata::models::kNeedsLegacyPath) {
+                std::fprintf(stderr, "strata-q36: %s\n", err.c_str());
+                return err == "bad arguments" ? 2 : 1;
+            }
+        }
+    }
     qd::QwenOpts o;
     if (const int st = qd::qwen_parse_args(argc, argv, o); st) return st;
     if (const int st = qd::qwen_preflight(o); st) return st;
