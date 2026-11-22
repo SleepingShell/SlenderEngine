@@ -1842,6 +1842,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(runtime_registry_test PRIVATE include)
   add_test(NAME runtime_registry_test COMMAND runtime_registry_test)
 
+  # MR-8: a third, non-transformer family registered and driven through the contract - the extensibility proof
+  add_executable(runtime_echo_backend_test tests/runtime/echo_backend_test.cpp src/runtime/registry.cpp src/runtime/driver.cpp)
+  target_include_directories(runtime_echo_backend_test PRIVATE include)
+  add_test(NAME runtime_echo_backend_test COMMAND runtime_echo_backend_test)
+
   # The GPU test runs ON THE TARGET PC. `--selftest` allocates
   # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -
   # which is correct: an engine that targets one GPU should not report a pass for having no GPU.
