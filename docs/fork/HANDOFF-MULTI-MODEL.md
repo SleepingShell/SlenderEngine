@@ -1,0 +1,130 @@
+# HANDOFF: SlenderEngine multi-model runtime refactor (MR), 2026-11-22
+
+Self-contained state for the next coding agent. Branch **`refactor/mm-runtime`**, worktree
+`D:\Projects\FlashNextStuff\SlenderEngine-refactor`, base tag **`inkling-native-parity`** (`598610ce`), HEAD
+**`2c598b9f`**, working tree clean. A copy of this file is committed at `docs/fork/HANDOFF-MULTI-MODEL.md`.
+
+## 1. Verified state at handoff (measured, this session)
+
+Gate = `refactor-baseline/2026-11-22-tag` (R0) → `refactor-baseline/tip-2c598b9f`. Engine binary
+`build-refactor/strata-q36.exe`, sha256 `1D8155EE0DF0DB988ACA29ABC15FF5B931FB12D992B6C4F617D270D182547EAA`;
+no source under `src/`/`include/` changed between the MR-4 gate and the tip, so one binary produced every result below.
+
+| Check | Result |
+| --- | --- |
+| Qwen p1 logits (29-token parity prompt, 2 rows) | **bitwise** equal to R0, `1f83e7b7759253e9b3fd5f42b785f23b2c48e6ce4330e31e5f963514655cc08c` |
+| Qwen p2k logits (2,048 tokens) | **bitwise** equal, `54ae66b0236d53392c277dd68e036d37746b3b86b56c8dfc2dcaa1ec7c19ba5c` |
+| Qwen pin_slots32 (placement pinned, `--expert-slots 32`) | **bitwise** equal |
+| Qwen placement counters | identical: `32 of 256` experts a layer, chunk 2048, KV q8_0 0.73 GiB/session, same buffers line |
+| Qwen speed16 (29-token prompt, 16 greedy steps, median of 2–3) | **32.9 tok/s** vs R0 35.6 (**−7.6 %**, gate band 25 %) |
+| Qwen `--bench-pp 4096 --bench-tg 64` | 1,437 / 1,771 / 1,770 pp; 27.7 / 25.0 / **1.3** tg — the 1.3 is a thrash outlier, recorded as an observation, **never gated** (see §5) |
+| Inkling 2, all eight INK-0 anchors through `--tokens` | **8/8 bitwise** equal to R0 (`max|d| 0.000000`, 200,058 values each); argmax 68014, 68014, 68014, 150721, 25, 68014, 68014, 68014 |
+| Inkling step row (prompt + token 68014) | **bitwise** equal to R0's 14-token reference (`ink-p1-step1.bin`); greedy `68014, 54756` |
+| Inkling `STRATA_INK2_IDS` reference path | unchanged (no contract line) and **bitwise** equal to R0 |
+| In-repo tests at the tip | **4/4**: `qwen35_sampling_test`, `runtime_sampling_test`, `runtime_registry_test`, `runtime_echo_backend_test` |
+| `strata_runtime` contract proof | `runtime_echo_backend_test`: a third, non-transformer family registered with one line and driven through `runtime::run_plain` |
+
+Artifacts (outside the repo, deliberate): `refactor-baseline/2026-11-22-tag/` (R0: logits, logs, ids, JSON),
+`refactor-baseline/tip-2c598b9f/` (this gate), `refactor-baseline/mr4b/anchors/` (8 anchor ids + dumps),
+`memtools/refactor/r0_baseline.py` (capture/compare tool).
+
+**Failed or incomplete checks, stated plainly:** (a) the synthetic bench is not repeatable on this box (1.3–60.9
+tok/s for the same binary) and is therefore not a gate; (b) speed16 is only a coarse ±25 % band, not a 1.5 % one;
+(c) `strata.exe` (the Flash-Next entry) was **not built** in `build-refactor`, only `strata-q36`; (d) MR-3c..R9 are
+not started.
+
+## 2. Commits on the branch (oldest first)
+
+| Commit | What | Gate |
+| --- | --- | --- |
+| `0b1cb81f` | MR-2: host sampler (`Sampling`, penalties, `draw_cands`, `sample`) → `src/runtime/`, new `strata_runtime` lib, qwen35 header a shim, unit test | bitwise Qwen p1/p2k/pin16, Inkling p1; 2 tests |
+| `5b26cb53` | MR-3a: `run()`'s command line + "arguments → ready engine" → `detail::QwenOpts/qwen_parse_args/qwen_preflight/qwen_open` (pure move) | all logits bitwise, 6/6 |
+| `56fd8be5` | MR-3b: the backend contract (`backend.hpp`), registry, manifest (`src/models/backends.cpp`), Qwen adapter; `run()` asks the registry | Qwen logits bitwise **through the contract**, placement identical, 3 tests |
+| `abe68bce` | MR-4a: `--tokens` / `--bench-*` → `src/runtime/driver.cpp` over `Session`; shared `cli.{hpp,cpp}`; `ModelBackend::sync()` | bitwise, 6/6 |
+| `cdc0c43b` | MR-4: Inkling 2 registered; `InkSession` = whole-sequence host forward; `STRATA_INK2_IDS` keeps the direct path | 8/8 anchors bitwise, step row bitwise, env path bitwise, Qwen p1 bitwise |
+| `549d0f1b` | MR-8: `tests/runtime/echo_backend_test.cpp`, a third family proving one-line registration; touches only `tests/` + CMake | 3/3 tests |
+| `2c598b9f` | Docs: `docs/fork/MODEL-BACKENDS.md` (contract, five steps to add a family, rules, gate recipe) | — |
+
+## 3. Architecture as built
+
+Three layers, one thin contract, **no layer list, no graph DSL, no universal step order**.
+
+- **A. Contract** `include/strata/runtime/backend.hpp`: `Session{slot, position, prefill(ids, n, ChunkSink&),
+  step(Row*, n), pick(row), logits(row, dst, n), reset}`; `ModelBackend{info, caps, vocab, slots, session(i),
+  reset_all, sync, report}`; `Row{session, tok[2], n}` (the engine's `Group`), `ChunkSink`, `BackendCaps`,
+  `OpenRequest{argc, argv}`, `BackendFactory`. Virtual calls are O(1) per prompt chunk / decode window.
+- **B. Backends**: `qwen35moe` = the existing `Model`/`Engine` wrapped by `QwenBackend`/`QwenSession` inside
+  `src/qwen35/q36_engine.cu`; `inkling2` = `InkBackend`/`InkSession` beside `namespace ink2` in the same TU.
+  Both keep their own state layout, execution order and kernels; the engine's buffers/graphs are untouched.
+- **C. Shared**: `src/runtime/` — `sampling`, `registry` (arch → factory; registration is a **call**, idempotent,
+  first-wins; a static initializer would be dead-stripped), `cli` (shared `EngineOpts`/`parse_engine_args`/`parse_ids`),
+  `driver` (`run_plain` over any backend), plus the manifest `src/models/backends.cpp` (one line per family).
+  Unchanged and shared: `src/kernels`, `src/prefill`, `src/artifact` (GGUF, dequant), `src/core` (Flash-Next, R9).
+
+Capabilities without a contract hook (MTP drafting, vision, checkpoints, multi-slot batch) make the factory return
+`strata::models::kNeedsLegacyPath` *before* touching CUDA; `run()` then takes the model's own path exactly as before.
+
+## 4. Build and test (exact)
+
+```
+cmd /c D:\Projects\FlashNextStuff\build-refactor.bat        # MSVC 14.44 + nvcc 13.4, Ninja, sm_89, Release, tests ON
+cd D:\Projects\FlashNextStuff\build-refactor
+ctest -R "runtime_|sampling"                                 # 4/4
+python memtools\refactor\r0_baseline.py qwen    --exe build-refactor\strata-q36.exe --out refactor-baseline\<step>
+python memtools\refactor\r0_baseline.py speed   --exe build-refactor\strata-q36.exe --out refactor-baseline\<step> --reps 3
+python memtools\refactor\r0_baseline.py inkling --exe build-refactor\strata-q36.exe --out refactor-baseline\<step>
+python memtools\refactor\r0_baseline.py compare --a refactor-baseline\2026-11-22-tag --b refactor-baseline\<step> --speed-tol 25
+```
+
+Inkling one prompt through the backend (≈2.3 min per forward): `strata-q36 --model <inkling.gguf> --tokens @<ids>
+--n 1 --dump-full-logits <out.bin>`; the 8-anchor sweep's ids/dumps are in `refactor-baseline/mr4b/anchors/`.
+Qwen config is fixed at `--max-context 65536 --prefill auto --mtp 0 --pool-workers 19` and `STRATA_Q36_KV=q8_0`.
+
+Environment notes for the next session: this box's shell is denied writes under `state/`, `memtools/`, `logs/`
+(use the editor tools there; artifacts belong in the workspace root like `refactor-baseline/`); `.git` writes and the
+CMake/Ninja jobserver need an approved escalation; the model files are in `C:\Users\Rafid\.cache\huggingface\hub`
+(21.11 GiB Qwen UD-Q4_K_M + its `.q36blobs`, 14.65 GiB Inkling UD-IQ4_XS).
+
+## 5. Decisions and why (do not silently undo these)
+
+1. **Bitwise logits are the correctness gate**, not the oracle band: the tag's build reproduces its own dumps byte for
+   byte across build directories, so a move that shifts one float must fail.
+2. **The synthetic bench is not gated.** The same binary measured 1.3–60.9 tok/s on it (hybrid mode, an 18.68 GiB
+   file-mapped blob cache on a 32 GB box). Speed is a median-of-N 16-step decode within 25 %.
+3. **Placement counters are compared separately** (`hybrid_layer`, `context`, `buffers`, `packed_giveback`), because on
+   a 12 GB card placement decides the sampled text; identical text alone would not prove identical math.
+4. **Registration is a call** (`strata::models::register_backends()` at the entry point), because `strata_qwen35` is a
+   static library and a self-registering object can be dropped.
+5. **Capabilities fall back rather than pretend** (`kNeedsLegacyPath`), which is why nothing that worked before changed
+   behaviour.
+6. **The Inkling replay stays** as the permanent correctness reference (`STRATA_INK2_IDS`), and the backend's
+   `InkSession` deliberately has the same shape until MR-6 gives it state.
+7. **The recovery snapshot is a file archive, not a branch** (`backups/refactor-2026-11-22-daily-wip/`, 34 files,
+   every SHA256 verified) so no commit was written for another session's work.
+8. **Refactoring and new behaviour are separate commits**; the two behaviour-adding steps (Inkling backend, echo
+   backend) are behind their own gates.
+
+## 6. Exact remaining work, in order
+
+| Step | Work | Files | Gate |
+| --- | --- | --- | --- |
+| **MR-3c (next)** | `Serve` over the contract: replace `serve(Engine&)`'s direct `E.*` use with `Session::prefill/step/pick/logits` + a `caps`-gated capability interface for MTP drafts, vision and checkpoints; delete `kNeedsLegacyPath` for Qwen if the hooks cover them | `src/runtime/serve.{hpp,cpp}` (new), `src/qwen35/q36_engine.cu`, `src/models/backends.cpp` | same protocol trace via `tools/qwen35/q36_solo_gate.py`, `q36_batch_gate.py`; same text on a fixed seed; Qwen logits bitwise; Inkling unaffected |
+| **MR-5** | Split `q36_engine.cu` (12.3k lines) into `src/models/qwen36/{model,engine,mixers,attention,experts,mtp,cache}.*`, `src/memory/{alloc,residency,transfer,blob_store}.*`, and move `namespace ink2` + the Inkling backend into `src/models/inkling2/`; per-file compile options (`q36_swq.cu`'s `--use_fast_math`) must travel | as listed; `CMakeLists.txt` | Qwen logits bitwise in every mode; placement counters identical; speed16 within band; Inkling 8/8 bitwise; LTO for the model lib if cross-TU inlining costs > bandwidth |
+| **MR-0b** | `STRATA_INK2_DUMP_TENSORS=<dir>`: per-application `l_in`/`l_out` plus Q/K/V/R/attn/router/expert for chosen slots; a comparator against `ref/raw` (the capture-path band already recorded) — required before MR-6 changes the Inkling path | `src/models/inkling2/` (after MR-5), `memtools/refactor/` | dumps match the NumPy reference on the same tensors at the recorded per-tensor maxima; default off, no math change |
+| **MR-6** | Inkling state: per-application KV + conv state, the depth bank and cross-pass messages in the session; incremental decode; the replay becomes `--inkling-replay` | `src/models/inkling2/{cache,forward}.cpp` | 8 anchors unchanged; incremental tokens/logits equal the replay's for N ≤ 16; intermediate tensors within the MR-0b band |
+| **MR-7** | Inkling on the GPU: shared `native_mmvq`/MMQ with Situ + per-expert scale, residency via `src/memory`, graphs | `src/models/inkling2/`, `src/kernels/iq_kernels.*`, `src/prefill/moe_mmq.*` | Q-STD vs llama.cpp; decode/prefill vs the INK estimates in `state/QUEUE-q36.md`; no Qwen regression |
+| **MR-9 (R9)** | Flash-Next on the contract: `ExpertSource` behind a `memory::Residency` provider, `QsaState` behind its `Session`, `generate.cpp` reduced to the registry; **the refactor is not complete before this is validated** | `src/core/*`, `src/program/generate.cpp`, `src/models/qwen4exp/` | Flash-Next's identity gates + Q-STD; daily launcher files untouched |
+| MR-7b+ | Resume Inkling decoding/GPU work on the new backend (the original INK-7/8 rows) | — | the INK queue rows |
+
+Also open, smaller: `gemma4` registration when MM2b-3 resumes (its loader is `load_gemma4` in the q36 TU); a
+`--families` listing driven by the registry; `src/q35`'s old name in paths vs the family name.
+
+## 7. Invariants the next agent must keep
+
+- `speed-fork` (`700c374d`), `inkling-port` (`598610ce`), the daily checkout `SlenderEngine` (34 uncommitted
+  entries), `SlenderEngine-mm`, `SlenderEngine-q36opt` and both backups are **untouched**; work only in
+  `SlenderEngine-refactor` on `refactor/mm-runtime`.
+- No merge back into the daily checkout without the user's word; no pushes.
+- Every structural commit is a pure move with a bitwise gate; behaviour changes get their own commit and their own
+  reference (the oracle or the replay).
+- Numbers are tagged measured (with their folder) or estimate; an estimate is never a ceiling.
