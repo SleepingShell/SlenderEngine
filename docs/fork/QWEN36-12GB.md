@@ -1,6 +1,6 @@
 # Qwen3.6-35B-A3B on a 12 GB card with 32 GB of RAM
 
-This page is for running [Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) on the `src/qwen35` engine path
+This page is for running [Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) on the `src/models/qwen36` engine path
 with a 12 GB NVIDIA card and 32 GB of RAM, at the full 262,144-token context with an 8-bit K/V cache. It lists the
 switches that give the best measured speed, what each does and what was measured. The experts don't fit in VRAM on
 such a card, so the engine runs in its hybrid mode: some experts in VRAM, the rest computed on the CPU from RAM.
@@ -193,7 +193,7 @@ in host memory; the packed Q8_0 decode copy is off. `STRATA_Q36_BLOB_CACHE=0`, `
   accumulate), K/V tiles pipelined through shared memory, two blocks per SM.
 - `STRATA_Q36_FA2_SEG=32768`, `STRATA_Q36_ATT_MFLOATS=13`: the attention's FP16 copy and score buffers in small
   segments, freeing ~0.9 GiB at 262K for expert slots.
-- `STRATA_Q36_GDN_TC=1`: the delta-rule recurrence on tensor cores (`src/qwen35/q36_gdn_tc.cuh`, from the split
+- `STRATA_Q36_GDN_TC=1`: the delta-rule recurrence on tensor cores (`src/models/qwen36/q36_gdn_tc.cuh`, from the split
   engine's `gdn_tc_prompt.cuh`), sm_80 and later. `STRATA_Q36_GDN_COLS=16` sets the fallback kernel's column blocks.
 - `STRATA_Q36_MOE_OUT2=1`, `STRATA_Q36_SGEMM8=1`: the expert combine pass and the small FP32 GEMMs (router, delta-net
   alpha / beta, shared-expert gate).
@@ -201,7 +201,7 @@ in host memory; the packed Q8_0 decode copy is off. `STRATA_Q36_BLOB_CACHE=0`, `
   decode already uses. A 50K read +7%. `STRATA_Q36_LAZY_F16=1` (acts only with it): the FP16 copy of a chunk's input
   is made only when a projection falls back to cuBLAS.
 - `STRATA_Q36_SWQ=1`: the prompt experts' SwiGLU and the 8-bit image for the down product in one kernel
-  (`src/qwen35/q36_swq.cu`). `STRATA_Q36_QSCATTER=1`: each token's activations quantized once for its 8 experts
+  (`src/models/qwen36/q36_swq.cu`). `STRATA_Q36_QSCATTER=1`: each token's activations quantized once for its 8 experts
   instead of once per expert. Together a 50K read +4% (noisy pairs).
 - `STRATA_Q36_CKPT=1`: the recurrent state saved at the end of a prompt, so a follow-up continues from it instead of
   reading the conversation again. `STRATA_Q36_CK_EXACT=1`: the checkpoint sits at the prompt's last `<|im_start|>`

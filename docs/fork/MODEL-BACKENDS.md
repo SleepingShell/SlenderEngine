@@ -71,6 +71,10 @@ class ModelBackend {
 
 | arch | backend | state | notes |
 | --- | --- | --- | --- |
-| `qwen35moe` | `src/qwen35` (adapter in `q36_engine.cu`) | core path on the contract; serve still direct (MR-3c) | RAM tier, VRAM slots, CPU pool, MTP drafts, checkpoints, vision |
-| `inkling2` | `namespace ink2` + backend in `q36_engine.cu` (move pending, MR-5) | host replay through the contract; `STRATA_INK2_IDS` keeps the reference path | 24 blocks, loop ×3, relative bias, Situ MoE; state and GPU are MR-6/MR-7 |
+| `qwen35moe` | `src/models/qwen36/` (engine + adapter in `qwen36_engine.cu`, library `strata_qwen35`) | core path on the contract; serve over the contract (MR-3c) | RAM tier, VRAM slots, CPU pool, MTP drafts, checkpoints, vision |
+| `inkling2` | `src/models/inkling2/` (library `strata_inkling2`) | host replay through the contract; `STRATA_INK2_IDS` keeps the reference path | 24 blocks, loop ×3, relative bias, Situ MoE; state and GPU are MR-6/MR-7 |
 | `echo-test` | `tests/runtime/echo_backend_test.cpp` | test only | the non-transformer proof that registration is one line |
+
+The shared model definition both families fill (`Mat`, `Mix`, `Layer`, `Model`) is `src/models/model_types.hpp`; the
+residency/transfer/blob-cache machinery is `src/memory/`. `src/models/backends.cpp` is still the only file that says
+which families are in the build.

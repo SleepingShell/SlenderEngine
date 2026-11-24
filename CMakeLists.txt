@@ -917,29 +917,62 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(strata-g4ref src/gemma4/g4ref.cu)
   target_include_directories(strata-g4ref PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata-g4ref PRIVATE strata_kernels strata_warnings ${_strata_gpu_runtime_target})
-  # the engine path for the same family (serve protocol, prompt chunks, decode graph): src/qwen35/q36_engine.cu, a
+  # the engine path for the same family (serve protocol, prompt chunks, decode graph): src/models/qwen36/, a
   # library that `strata` switches to for a qwen35moe model (the family switch at the top of its main) and that
   # strata-q36 wraps on its own.  Not on gfx906 (#3172, #3271): it calls cuBLAS entry points the wave64 compat layer does
   # not map (cublasSgemm, cublasGemmStridedBatchedEx) and its kernels assume 32-lane warps; main() guards every use with
   # STRATA_HAVE_QWEN35, so a gfx906 build links and runs the Qwen3.8 family, and `strata --families` says so
   if(NOT STRATA_HIP_GFX906)
+  add_library(strata_qwen35 STATIC src/models/qwen36/qwen36_engine.cu src/models/qwen36/q36_swq.cu src/models/backends.cpp)
+  # MR-5: src/qwen35/q36_engine.cu is retired.  What that one translation unit held now lives in four modules, one
+  # library each (the target names predate the split; the sources and the ownership are what moved):
+  #   strata_qwen35   src/models/qwen36/     the Qwen 3.6 engine: kernels, Mat/Layer/Model + load, Engine, expert
+  #                                          placement, the ModelBackend/Session adapter and run(); q36_swq.cu rides
+  #                                          with it (its per-file --use_fast_math travels, see below); backends.cpp
+  #                                          is still the family manifest (one line per family)
+  #   strata_inkling2 src/models/inkling2/   the Inkling 2 loader, the host forward (namespace ink2) and
+  #                                          InkBackend/InkSession
+  #   strata_memory   src/memory/            device allocation + KV geometry, the expert streamer, the expert blob
+  #                                          cache and the hybrid mode's slot table (Hy)
+  #   strata_runtime  src/runtime/           the shared infrastructure (below)
+  # The model definition both families fill (Mat / Mix / Layer / Model) is src/models/model_types.hpp; the modules
+  # include each other through it and through -I src, never by reaching into a sibling's directory.
   # MR-2: the runtime layer - infrastructure every model backend shares.  It starts with the host sampler, moved
-  # verbatim out of q36_engine.cu; MR-3 added the registry and the shared command line, MR-3c the serve loop.
+  # verbatim out of q36_engine.cu; MR-3 added the registry and the shared command line, MR-3c the serve loop, MR-5
+  # the model-path lookup (cli.cpp's model_path, which the Inkling 2 factory used to ask qwen35::detail for).
+
   add_library(strata_runtime STATIC src/runtime/sampling.cpp src/runtime/registry.cpp src/runtime/cli.cpp
                                  src/runtime/driver.cpp src/runtime/serve.cpp)
   target_include_directories(strata_runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_runtime PRIVATE strata_warnings)
-  add_library(strata_qwen35 STATIC src/qwen35/q36_engine.cu src/qwen35/q36_swq.cu src/models/backends.cpp)
+  # MR-5: the memory module - what an expert placement and a cache allocation need, with no model code in it.
+  # device allocation and the KV cache's geometry (alloc.cu, kv.cu), the pageable-arena expert streamer (transfer.hpp,
+  # header-only: its methods are all in the struct body) and the expert blob cache (blob_store.cu).
+  add_library(strata_memory STATIC src/memory/alloc.cu src/memory/kv.cu src/memory/blob_store.cu)
+  target_include_directories(strata_memory PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
+  target_link_libraries(strata_memory PUBLIC strata_warnings ${_strata_gpu_runtime_target})
+  # MR-5: the Inkling 2 backend - the loader, its host forward and the runtime contract over it.  No CUDA kernels yet
+  # (MR-7): the forward is host code that reuses the GGUF reader and the artifact dequantizers.
+  add_library(strata_inkling2 STATIC src/models/inkling2/inkling2.cu)
+  target_include_directories(strata_inkling2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
+  target_link_libraries(strata_inkling2 PUBLIC strata_runtime strata_artifact strata_warnings ${_strata_gpu_runtime_target})
   # Q36-T TP2: the fused SwiGLU + q8_1 kernel reproduces kernels built with --use_fast_math, so it is built the same way
-  set_source_files_properties(src/qwen35/q36_swq.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
-  target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(strata_qwen35 PRIVATE strata_runtime strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target})
+  set_source_files_properties(src/models/qwen36/q36_swq.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+  target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
+  target_link_libraries(strata_qwen35 PRIVATE strata_runtime strata_memory strata_inkling2 strata_prefill strata_kernels
+                                  strata_warnings ${_strata_gpu_runtime_target})
   if(STRATA_NATIVE_EXPERTS)
     # the hybrid mode (experts that do not all fit in VRAM): the CPU expert pool on ggml-cpu's arithmetic
     target_link_libraries(strata_qwen35 PRIVATE strata_kernels_cpu)
     target_compile_definitions(strata_qwen35 PRIVATE STRATA_Q36_CPU_POOL=1)
+    # the memory module's Hy holds the pool's NativeFmt under the same definition (src/memory/residency.hpp); both
+    # translation units must see one layout, so the definition travels with the module.
+    target_compile_definitions(strata_memory PRIVATE STRATA_Q36_CPU_POOL=1)
   endif()
-  add_executable(strata-q36 src/qwen35/q36_main.cpp)
+  add_executable(strata-q36 src/models/qwen36/q36_main.cpp)
   strata_utf8_manifest(strata-q36)
   target_link_libraries(strata-q36 PRIVATE strata_qwen35 ${_strata_gpu_runtime_target})
   target_link_libraries(strata PRIVATE strata_qwen35)

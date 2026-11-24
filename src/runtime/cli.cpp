@@ -94,4 +94,10 @@ std::vector<int32_t> parse_ids(const std::string& s) {
     return out;
 }
 
+std::string model_path(int argc, char** argv) {
+    for (int i = 1; i + 1 < argc; ++i)
+        if (!std::strcmp(argv[i], "--model") || !std::strcmp(argv[i], "--native")) return argv[i + 1];
+    return {};
+}
+
 }  // namespace strata::runtime

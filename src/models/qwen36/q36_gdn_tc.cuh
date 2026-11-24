@@ -1,4 +1,4 @@
-// src/qwen35/q36_gdn_tc.cuh - R2 (Q36-R): the split engine's tensor-core chunk scan of the delta rule
+// src/models/qwen36/q36_gdn_tc.cuh - R2 (Q36-R): the split engine's tensor-core chunk scan of the delta rule
 // (src/split/src/gdn_tc_prompt.cuh, itself Strata's src/prefill/gdn_tc.cuh) for the q36 engine's prompt delta-net layers,
 // STRATA_Q36_GDN_TC=1, CUDA sm_80+. The algebra, the f16 hi / lo split products, the power-of-two scaling and the register-resident
 // state are unchanged; q36's differences: the gate (log decay) and beta come as [T][nv] arrays (the token walk's inputs), a value

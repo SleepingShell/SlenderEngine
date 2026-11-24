@@ -4,6 +4,14 @@ Self-contained state for the next coding agent. Branch **`refactor/mm-runtime`**
 `D:\Projects\FlashNextStuff\SlenderEngine-refactor`, base tag **`inkling-native-parity`** (`598610ce`), HEAD
 **`2c598b9f`**, working tree clean. A copy of this file is committed at `docs/fork/HANDOFF-MULTI-MODEL.md`.
 
+> **Status 2026-11-24: MR-3c is committed (`144d400b`) and MR-5 is committed on top of it.**
+> `src/qwen35/q36_engine.cu` is retired: the Qwen engine is `src/models/qwen36/` (kernels, loader, `Engine`,
+> placement, `run()`, the backend adapter), Inkling 2 is `src/models/inkling2/` (loader, `namespace ink2`,
+> `InkBackend`/`InkSession`), the shared residency machinery is `src/memory/`, and the model definition both families
+> fill is `src/models/model_types.hpp`. The move is text-verified pure against the old TU
+> (`refactor-baseline/mr5_verify.py`, outside the repo) and the R0 regression is 15/15 with Qwen and Inkling logits
+> bitwise. §3's "backends" paragraph below describes the pre-MR-5 layout (one translation unit); read it as history.
+
 ## 1. Verified state at handoff (measured, this session)
 
 Gate = `refactor-baseline/2026-11-22-tag` (R0) → `refactor-baseline/tip-2c598b9f`. Engine binary

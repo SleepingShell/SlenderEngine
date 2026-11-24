@@ -1,7 +1,7 @@
 // include/strata/models/inkling2.hpp - the Inkling 2 Mini backend's factory (MR-4).
 //
-// The backend lives beside the host forward in src/qwen35/q36_engine.cu (namespace ink2) until MR-5 moves both into
-// src/models/inkling2/.  Its Session runs the whole-sequence host forward: correct, slow, and the reference the state
+// The backend lives beside the host forward in src/models/inkling2/inkling2.cu (namespace ink2 + InkBackend/InkSession,
+// moved there by MR-5).  Its Session runs the whole-sequence host forward: correct, slow, and the reference the state
 // work (MR-6) is checked against.
 #pragma once
 

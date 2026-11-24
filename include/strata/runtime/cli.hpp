@@ -33,4 +33,9 @@ int check_engine_args(const EngineOpts& o);
 /// "12,34,56" or "@file" -> ids.  Empty on an empty string.
 std::vector<int32_t> parse_ids(const std::string& s);
 
+/// The value after `--model` (or `--native`), and nothing else: the file the registry's architecture lookup reads.
+/// MR-5: moved here verbatim from the q36 engine's entry path (it was qwen_model_path), because the Inkling 2 backend
+/// asked qwen35::detail for it - a seam between families that had no reason to exist.
+std::string model_path(int argc, char** argv);
+
 }  // namespace strata::runtime

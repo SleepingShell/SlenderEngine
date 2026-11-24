@@ -1,7 +1,8 @@
 // src/qwen35/q36_ggml_moe.cpp - SP1 (Q36-S): the q36 engine's prompt expert GEMMs on a current llama.cpp's ggml (MUL_MAT_ID,
 // SwiGLU, MUL_MAT_ID), as a DLL of its own: the engine's vendored MMQ is an older llama.cpp's and the current one ran
 // 1.4-2.6x faster on the engine's shapes (test-backend-ops, QUESTIONS.md "Q36-S results, SP0 + SD0"). Built against that
-// tree's ggml (its own CUDA runtime, its own stream), loaded by q36_engine.cu only with STRATA_Q36_GGML_MOE=<this dll>.
+// tree's ggml (its own CUDA runtime, its own stream), loaded by the Qwen 3.6 engine (src/models/qwen36/) only with
+// STRATA_Q36_GGML_MOE=<this dll>.
 // The tensors point at the engine's device buffers (a dummy CUDA buffer marks them as device memory); the caller
 // synchronizes its stream before a call, and the call returns after ggml's compute has finished.
 #include "ggml.h"
