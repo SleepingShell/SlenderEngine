@@ -924,8 +924,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # STRATA_HAVE_QWEN35, so a gfx906 build links and runs the Qwen3.8 family, and `strata --families` says so
   if(NOT STRATA_HIP_GFX906)
   # MR-2: the runtime layer - infrastructure every model backend shares.  It starts with the host sampler, moved
-  # verbatim out of q36_engine.cu; serve/cli/profiling and the backend registry join it in MR-3.
-  add_library(strata_runtime STATIC src/runtime/sampling.cpp src/runtime/registry.cpp src/runtime/cli.cpp src/runtime/driver.cpp)
+  # verbatim out of q36_engine.cu; MR-3 added the registry and the shared command line, MR-3c the serve loop.
+  add_library(strata_runtime STATIC src/runtime/sampling.cpp src/runtime/registry.cpp src/runtime/cli.cpp
+                                 src/runtime/driver.cpp src/runtime/serve.cpp)
   target_include_directories(strata_runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_runtime PRIVATE strata_warnings)
   add_library(strata_qwen35 STATIC src/qwen35/q36_engine.cu src/qwen35/q36_swq.cu src/models/backends.cpp)

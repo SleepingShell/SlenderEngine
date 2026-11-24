@@ -13,7 +13,7 @@
 from pathlib import Path
 import argparse, json, shlex, sys, time
 sys.path.insert(0, __file__.rsplit("/", 1)[0] if "/" in __file__ else ".")
-from q36_harness import Eng, load_prompts
+from q36_harness import Eng, load_prompts, split_args
 
 
 def same(a, b):
@@ -36,7 +36,7 @@ ap.add_argument("--log", default=None)
 ap.add_argument("--env", default="")
 a = ap.parse_args()
 env = dict(kv.split("=", 1) for kv in a.env.split() if "=" in kv)
-eng = Eng(a.exe, shlex.split(a.args), env=env, log=a.log)
+eng = Eng(a.exe, split_args(a.args), env=env, log=a.log)
 print("ready:", eng.ready, "info:", eng.info, "load %.1fs" % eng.load_s, flush=True)
 prompts = load_prompts(a.prompts)
 ok = True

@@ -7,7 +7,31 @@
                               together -> dict(tokens=[..per req], wall, steady_tok_s, ...)
 Run on the lent box; the box's lock / memory cap wrap the whole python call (see run.sh).
 """
-import json, os, queue, subprocess, sys, threading, time
+import json, os, queue, re, subprocess, sys, threading, time
+
+
+def split_args(s):
+    """A command line, whitespace separated; a quoted value loses its quotes but keeps its backslashes (POSIX shlex
+    would eat a Windows path's separators)."""
+    out, i = [], 0
+    while i < len(s):
+        while i < len(s) and s[i].isspace():
+            i += 1
+        if i >= len(s):
+            break
+        if s[i] in "\"'":
+            q, i = s[i], i + 1
+            j = s.find(q, i)
+            j = len(s) if j < 0 else j
+            out.append(s[i:j])
+            i = j + 1
+        else:
+            j = i
+            while j < len(s) and not s[j].isspace():
+                j += 1
+            out.append(s[i:j])
+            i = j
+    return out
 
 
 def load_prompts(path):

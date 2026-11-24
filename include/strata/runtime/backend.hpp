@@ -35,8 +35,9 @@ struct BackendInfo {
 struct BackendCaps {
     int max_slots = 1;          ///< sessions that can decode together
     bool batching = false;      ///< step() may carry rows of several sessions in one window
-    bool speculative = false;   ///< the backend has draft/verify hooks of its own
-    bool vision = false;        ///< image rows may be fed
+    bool speculative = false;   ///< the backend has draft/verify hooks of its own (proposals())
+    bool vision = false;        ///< image rows may be fed (Session::pictures())
+    bool checkpoints = false;   ///< the backend has prompt checkpoints (checkpoints())
     bool prompt_cancel = true;  ///< a prefill sink may return false to stop the read
 };
 
@@ -47,12 +48,24 @@ struct Row {
     int n = 1;
 };
 
+/// A picture among a session's held tokens: its first cell, its cell count and the key the conversation cache
+/// compares (the embeddings' hash, or the one the server sent).
+struct PictureRef {
+    int64_t cell = 0, n = 0;
+    uint64_t hash = 0;
+    bool operator==(const PictureRef& o) const { return cell == o.cell && n == o.n && hash == o.hash; }
+};
+
 /// A prompt chunk boundary.  Return false to stop the read; the tokens read so far stay in the session.
 class ChunkSink {
 public:
     virtual ~ChunkSink() = default;
     virtual bool on_chunk(int64_t done) = 0;
 };
+
+class ProposalHooks;    // serve.hpp: the MTP block's drafts and verify windows
+class PictureHooks;     // serve.hpp: image rows laid over a prompt's cells
+class CheckpointHooks;  // serve.hpp: the recurrent state at a prompt's <|im_start|>
 
 class Session {
 public:
@@ -71,6 +84,33 @@ public:
     virtual bool logits(int row, float* dst, int64_t n) const = 0;
     /// This session's state to a fresh sequence; the weights stay.
     virtual void reset() = 0;
+
+    // ---- MR-3c: what the serve loop needs beyond the above.  All defaulted, so a backend that has none compiles and
+    // serves exactly the requests it can answer; nothing here is a concrete model's name.
+    /// The tokens whose state the session holds: cell i is the token at position i, so a request extending a
+    /// conversation reuses the prefix instead of re-reading it.  Empty: no token-level prefix.  The serve loop keeps
+    /// this list up to date the way the engine's own bookkeeping was kept (a decode appends the cells it fed, a prompt
+    /// read appends what it read, reset clears it), so the state and the list move together.
+    virtual std::vector<int32_t>& held() { static std::vector<int32_t> none; return none; }
+    /// The pictures among the held tokens, in prompt order (empty for a text-only backend), maintained the same way.
+    virtual std::vector<PictureRef>& held_pictures() { static std::vector<PictureRef> none; return none; }
+    /// What one more token would cost: the cells of the state (the context, or a cache window).  The serve loop refuses
+    /// a request that does not fit before it reads a single token.
+    virtual int64_t capacity() const { return 0; }
+    /// A request is in this session's state (a batch slot that is decoding): the loop never takes it over.
+    virtual bool busy() const { return false; }
+    /// When the session was last used, for the LRU pick (any monotone stamp; the runtime only compares).
+    virtual uint64_t stamp() const { return 0; }
+    /// The sampler's fast path: row `row`'s `k` highest logits with their token ids (highest first) and the logits of
+    /// the `n_ids` ids in `ids`.  false: the caller reads the whole row and does exactly the same arithmetic on the
+    /// host, so the draw is identical either way.
+    virtual bool topk(int, int, std::vector<std::pair<int, float>>&, const int32_t*, int, std::vector<float>&) const {
+        return false;
+    }
+    /// The seed hidden state the MTP block reads for its next proposal; nullptr when the backend has no MTP block.
+    virtual const float* seed() const { return nullptr; }
+    /// The pictures of a `caps().vision` backend; nullptr otherwise.
+    virtual PictureHooks* pictures() { return nullptr; }
 };
 
 class ModelBackend {
@@ -89,6 +129,16 @@ public:
     virtual void sync() {}
     /// The backend's own counters, for the gates (`report(stderr)` before exit).
     virtual void report(std::FILE*) {}
+
+    // ---- MR-3c: the optional capabilities the serve loop drives.  Defaulted to nullptr, so a backend without one
+    // compiles unchanged and the loop answers the requests that need it with ERR (see serve.hpp).  No model's name
+    // appears in the runtime, and the loop never casts: `caps()` says whether a pointer is worth asking for.
+    /// Session `src`'s state into `dst` (a conversation read alone that continues in a batch slot); false: none.
+    virtual bool copy_session(int, int) { return false; }
+    /// The MTP block's drafts and verify windows; nullptr when `caps().speculative` is false.
+    virtual ProposalHooks* proposals() { return nullptr; }
+    /// The prompt checkpoints; nullptr when `caps().checkpoints` is false.
+    virtual CheckpointHooks* checkpoints() { return nullptr; }
 };
 
 /// What a factory gets: the process's command line (a backend reads the flags it knows; the q36 path already parses

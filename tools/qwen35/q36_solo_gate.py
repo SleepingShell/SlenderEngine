@@ -3,7 +3,7 @@ prompts, one request each through the serve protocol; the JSON is what two build
 from pathlib import Path
 import argparse, json, shlex, sys, time
 sys.path.insert(0, __file__.rsplit("/", 1)[0] if "/" in __file__ else ".")
-from q36_harness import Eng, load_prompts
+from q36_harness import Eng, load_prompts, split_args
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--exe", required=True)
@@ -14,7 +14,7 @@ ap.add_argument("--prompts", default=str(Path(__file__).resolve().parent / "pari
 ap.add_argument("--keys", default="")
 ap.add_argument("--log", default=None)
 a = ap.parse_args()
-eng = Eng(a.exe, shlex.split(a.args), log=a.log)
+eng = Eng(a.exe, split_args(a.args), log=a.log)
 print("ready", eng.ready, "info", eng.info, "load %.1fs" % eng.load_s, flush=True)
 res = []
 for i, ids in enumerate(load_prompts(a.prompts)):

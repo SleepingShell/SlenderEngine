@@ -23,6 +23,7 @@
 #include "strata/runtime/backend.hpp"
 #include "strata/runtime/driver.hpp"
 #include "strata/runtime/registry.hpp"
+#include "strata/runtime/serve.hpp"
 #include <unordered_map>
 #include <thread>
 #include "strata/core/family_layout.hpp"
@@ -10897,741 +10898,8 @@ std::string build_images(const std::string& path, const std::vector<int32_t>& id
 }
 
 // ------------------------------------------------------------------------------------------------ serve
-/// A batch slot: a session decoding (its next token is `x`, not yet in the state).
-struct Slot {
-    bool active = false, stop = false;
-    int32_t x = 0;
-    int64_t produced = 0, max_new = 0;
-    Sampling smp;
-    std::mt19937_64 rng;
-    std::vector<int32_t> hist;
-    Clock::time_point t0;
-    int32_t draft = 0;            // --batch-mtp: the MTP block's proposal for the token after `x`
-    bool draft_ready = false;
-    long long offered = 0, accepted = 0;
-};
-
-/// The engine protocol (serve/server.py).  One request at a time on the control lines: GEN / GENI (alone: speculative
-/// steps with the MTP block), or with --batch N BGEN / BGENI <slot> (the request's prompt is read into that slot's
-/// session - the decode windows of the other slots go on between its chunks - then its tokens come as BT lines, one
-/// window for every slot decoding, until BDONE).  BSTOP <slot> ends a slot at its next window; STOP the request on the
-/// control lines.
-struct Serve {
-    Engine& E;
-    std::mutex mu;
-    std::condition_variable cv;
-    std::deque<std::string> lines;
-    bool eof = false;
-    std::atomic<bool> stop{false};
-    std::vector<Slot> slots;
-    int n_active = 0;
-    std::vector<float> lg;
-    // decode windows of the other slots between two chunks of a prompt read: STRATA_Q36_READ_WINDOWS (default 1; a chunk
-    // takes ~0.15 s at 512 tokens, a window ~0.012 s: more windows give the decoding slots more of the time a read takes)
-    int read_windows = 1;
-
-    explicit Serve(Engine& e) : E(e), slots((size_t) e.n_sess) {
-        if (const char* v = std::getenv("STRATA_Q36_READ_WINDOWS")) read_windows = std::max(0, std::min(64, std::atoi(v)));
-    }
-
-    /// BSTOP / BYIELD lines among the queued ones: applied now (a window is a moment away at most).
-    void poll_control() {
-        std::lock_guard<std::mutex> lk(mu);
-        for (auto it = lines.begin(); it != lines.end();) {
-            if (it->rfind("BSTOP ", 0) == 0) {
-                const int b = std::atoi(it->c_str() + 6);
-                if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
-                it = lines.erase(it);
-            } else if (it->rfind("BYIELD", 0) == 0) {   // (a read here does not give way: the server then goes on)
-                it = lines.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
-
-    /// One decode window with MTP proposals (--batch-mtp): every active slot's next token, and for up to kVerify - S of the
-    /// slots (the greedy ones, in turn) also the proposal its MTP block made: the window verifies both at once.  A slot whose
-    /// proposal the main model confirms moves two tokens in the window.  The proposals for the next window come right after
-    /// it, from the hidden states the window just produced (the first one of a slot from the state its prompt left).
-    int mtp_turn = 0;
-    void window_mtp() {
-        poll_control();
-        const int N = (int) E.m->g.n_embd;
-        std::vector<int> act;
-        for (int b = 0; b < E.n_sess; ++b)
-            if (slots[(size_t) b].active) act.push_back(b);
-        const int S = (int) act.size();
-        if (S == 0) return;
-        // who verifies a proposal this window: the greedy slots in turn, as many as fit beside one row per slot
-        const int room = Engine::kVerify - S;
-        std::vector<char> cand((size_t) S, 0);
-        int nc = 0;
-        for (int k = 0; k < S && nc < room; ++k) {
-            const int i = (mtp_turn + k) % S;
-            if (!slots[(size_t) act[(size_t) i]].smp.needs_logits()) { cand[(size_t) i] = 1; ++nc; }
-        }
-        ++mtp_turn;
-        // a candidate without a proposal gets its first one from the state its last row left
-        std::vector<Engine::MtpRow> first;
-        std::vector<int> first_of;
-        for (int i = 0; i < S; ++i) {
-            Slot& sl = slots[(size_t) act[(size_t) i]];
-            if (cand[(size_t) i] && !sl.draft_ready) {
-                Engine::Sess& ss = E.sess[(size_t) act[(size_t) i]];
-                first.push_back({act[(size_t) i], sl.x, ss.pos, ss.hlast});
-                first_of.push_back(i);
-            }
-        }
-        if (!first.empty()) {
-            E.mtp_rows(first.data(), (int) first.size());
-            for (size_t k = 0; k < first.size(); ++k) {
-                Slot& sl = slots[(size_t) act[(size_t) first_of[k]]];
-                sl.draft = E.mtp_pick[k];
-                sl.draft_ready = true;
-            }
-        }
-        std::vector<Engine::Group> gr((size_t) S);
-        std::vector<int> row0((size_t) S);
-        int T = 0;
-        for (int i = 0; i < S; ++i) {
-            const Slot& sl = slots[(size_t) act[(size_t) i]];
-            gr[(size_t) i] = {act[(size_t) i], cand[(size_t) i] ? 2 : 1, {sl.x, sl.draft}};
-            row0[(size_t) i] = T;
-            T += gr[(size_t) i].n;
-        }
-        E.run_rows(gr.data(), S, true);
-        // the picks: emit, decide how many rows each slot keeps
-        std::vector<int> keep((size_t) S, 1);
-        std::vector<int32_t> last((size_t) S, 0);
-        std::vector<char> alive((size_t) S, 0);
-        for (int i = 0; i < S; ++i) {
-            const int b = act[(size_t) i];
-            Slot& sl = slots[(size_t) b];
-            Engine::Sess& ss = E.sess[(size_t) b];
-            const int n = gr[(size_t) i].n, r0 = row0[(size_t) i];
-            int y0 = E.rows_pick[r0];
-            if (sl.smp.needs_logits()) {
-                int pk = -1;   // B-TOPK (STRATA_Q36_BATCH_TOPK=1): the row's draw from the GPU's candidates (TD1's contract)
-                if (batch_topk() && sample_gpu(E, sl.smp, sl.hist, sl.rng, pk, r0)) y0 = pk;
-                else {
-                    E.host_logits_row(r0, lg);
-                    y0 = sample(lg, sl.smp, sl.hist, sl.rng);
-                }
-            }
-            bool two = n == 2 && y0 == sl.draft && !is_eos(y0) && !sl.stop && sl.produced + 2 <= sl.max_new &&
-                       ss.pos + 3 <= E.ctx;   // (ss.pos: the position of the slot's next token: the window did not move it)
-            if (n == 2) { ++sl.offered; if (two) ++sl.accepted; }
-            const int rows_kept = two ? 2 : 1;
-            keep[(size_t) i] = rows_kept;
-            const int32_t fed[2] = {sl.x, sl.draft};
-            bool done = false;
-            int y = y0;
-            for (int j = 0; j < rows_kept; ++j) {
-                if (j == 1) y = E.rows_pick[r0 + 1];
-                ss.live.push_back(fed[j]);
-                std::printf("BT %d %d\n", b, y);
-                ++sl.produced;
-                sl.hist.push_back(y);
-                const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
-                                  : ss.pos + j + 2 > E.ctx ? "length" : nullptr;
-                if (fin) {
-                    std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms_since(sl.t0));
-                    if (sl.offered > 0)
-                        std::fprintf(stderr, "strata batch: slot %d: %lld of %lld MTP proposals accepted\n", b, sl.accepted,
-                                     sl.offered);
-                    sl.active = false;
-                    ss.active = false;
-                    --n_active;
-                    done = true;
-                    break;
-                }
-            }
-            last[(size_t) i] = y;
-            alive[(size_t) i] = !done;
-            if (!done) sl.x = y;
-        }
-        E.commit_rows(gr.data(), keep.data(), S);
-        // the hidden state after each slot's last kept row (the seed of a later first proposal), and the next proposals
-        std::vector<Engine::MtpRow> nx;
-        std::vector<int> nx_of, nx_last;
-        for (int i = 0; i < S; ++i) {
-            const int b = act[(size_t) i];
-            Engine::Sess& ss = E.sess[(size_t) b];
-            const int r0 = row0[(size_t) i];
-            CK(cudaMemcpyAsync(ss.hlast, E.hmain + (size_t) (r0 + keep[(size_t) i] - 1) * N, (size_t) N * 4,
-                               cudaMemcpyDeviceToDevice, E.st));
-            Slot& sl = slots[(size_t) b];
-            sl.draft_ready = false;
-            if (!alive[(size_t) i] || !cand[(size_t) i]) continue;
-            const int64_t p_new = ss.pos;   // commit_rows moved it: the cell of the token the next window feeds
-            if (keep[(size_t) i] == 2) {
-                nx.push_back({b, sl.draft, p_new - 1, E.hmain + (size_t) r0 * N});
-                nx.push_back({b, last[(size_t) i], p_new, E.hmain + (size_t) (r0 + 1) * N});
-                nx_last.push_back((int) nx.size() - 1);
-            } else {
-                nx.push_back({b, last[(size_t) i], p_new, E.hmain + (size_t) r0 * N});
-                nx_last.push_back((int) nx.size() - 1);
-            }
-            nx_of.push_back(i);
-        }
-        std::fflush(stdout);
-        if (!nx.empty()) {
-            // (more rows than the window holds: the proposals come in two calls)
-            for (size_t at = 0, k = 0; at < nx.size();) {
-                size_t take = std::min<size_t>(nx.size() - at, Engine::kVerify);
-                while (take > 0 && at + take < nx.size() && nx[at + take].slot == nx[at + take - 1].slot) --take;   // a slot's rows together
-                E.mtp_rows(nx.data() + at, (int) take);
-                for (; k < nx_last.size() && (size_t) nx_last[k] < at + take; ++k) {
-                    Slot& sl = slots[(size_t) act[(size_t) nx_of[k]]];
-                    sl.draft = E.mtp_pick[(size_t) nx_last[k] - at];
-                    sl.draft_ready = true;
-                }
-                at += take;
-            }
-        }
-    }
-
-    /// One decode window over every active slot: one token each.
-    void window() {
-        poll_control();
-        if (E.bmtp && E.mtp_d > 0) {   // proposals need a row to spare and a slot that decodes greedily
-            int act = 0, greedy = 0;
-            for (const Slot& sl : slots)
-                if (sl.active) { ++act; greedy += !sl.smp.needs_logits(); }
-            if (greedy > 0 && Engine::kVerify - act > 0) { window_mtp(); return; }
-        }
-        window_plain();
-    }
-
-    /// One token of every active slot, no proposals.
-    void window_plain() {
-        std::vector<Engine::Row> rows;
-        for (int b = 0; b < E.n_sess; ++b)
-            if (slots[(size_t) b].active) rows.push_back({b, slots[(size_t) b].x});
-        if (rows.empty()) return;
-        E.step_rows(rows.data(), (int) rows.size());
-        const size_t Nb = (size_t) E.m->g.n_embd * 4;
-        for (size_t r = 0; r < rows.size(); ++r) {
-            const int b = rows[r].slot;
-            Slot& sl = slots[(size_t) b];
-            Engine::Sess& ss = E.sess[(size_t) b];
-            if (E.bmtp)   // (the hidden state a later first proposal starts from)
-                CK(cudaMemcpyAsync(ss.hlast, E.hmain + r * (size_t) E.m->g.n_embd, Nb, cudaMemcpyDeviceToDevice, E.st));
-            sl.draft_ready = false;
-            ss.live.push_back(sl.x);
-            int y;
-            if (sl.smp.needs_logits()) {
-                int pk = -1;
-                if (batch_topk() && sample_gpu(E, sl.smp, sl.hist, sl.rng, pk, (int) r)) y = pk;
-                else {
-                    E.host_logits_row((int) r, lg);
-                    y = sample(lg, sl.smp, sl.hist, sl.rng);
-                }
-            } else {
-                y = E.rows_pick[r];
-            }
-            std::printf("BT %d %d\n", b, y);
-            ++sl.produced;
-            sl.hist.push_back(y);
-            const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
-                              : ss.pos + 1 > E.ctx ? "length" : nullptr;
-            if (fin) {
-                std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms_since(sl.t0));
-                sl.active = false;
-                ss.active = false;
-                --n_active;
-            } else {
-                sl.x = y;
-            }
-        }
-        std::fflush(stdout);
-    }
-
-    /// The length of session ss's held tokens when they are a proper start of `ids` with the same pictures, else 0.
-    size_t match_len(const Engine::Sess& ss, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs) const {
-        const size_t L = ss.live.size();
-        if (L == 0 || L >= ids.size() || !std::equal(ss.live.begin(), ss.live.end(), ids.begin())) return 0;
-        std::vector<ImgKey> in_live;
-        for (const ImgKey& k : imgs) {
-            if (k.cell + k.n <= (int64_t) L) in_live.push_back(k);
-            else if (k.cell < (int64_t) L) return 0;   // the held tokens end inside a picture
-        }
-        return in_live == ss.imgs ? L : 0;
-    }
-
-    /// The session a request alone takes: the one holding the longest start of its prompt, else an empty one, else the
-    /// least recently used (never a decoding slot).
-    int pick_session(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs) const {
-        int best = -1, free_empty = -1, lru = -1;
-        size_t bl = 0;
-        for (int i = 0; i < E.n_sess; ++i) {
-            const Engine::Sess& ss = E.sess[(size_t) i];
-            if (ss.active) continue;
-            const size_t l = match_len(ss, ids, imgs);
-            if (l > bl) { bl = l; best = i; }
-            if (ss.live.empty() && free_empty < 0) free_empty = i;
-            if (lru < 0 || ss.used < E.sess[(size_t) lru].used) lru = i;
-        }
-        return best >= 0 ? best : free_empty >= 0 ? free_empty : lru;
-    }
-
-    void request(const std::string& line) {
-        const bool adm = line[0] == 'B';
-        const bool geni = line.rfind(adm ? "BGENI " : "GENI ", 0) == 0;
-        if (!adm && !geni && line.rfind("GEN ", 0) != 0) {
-            std::printf("ERR expected: GEN <max_new> [key=value ...] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>\n");
-            std::fflush(stdout);
-            return;
-        }
-        char* p = const_cast<char*>(line.c_str()) + (adm ? (geni ? 6 : 5) : (geni ? 5 : 4));
-        int slot = -1;
-        if (adm) {
-            char* e1 = nullptr;
-            const long b = std::strtol(p, &e1, 10);
-            p = e1;
-            slot = (int) b;
-            if (e1 == line.c_str() || b < 0 || b >= (long) slots.size() || slots[(size_t) b].active || E.n_sess < 2) {
-                std::printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", E.n_sess < 2 ? 0 : E.n_sess);
-                std::fflush(stdout);
-                return;
-            }
-        }
-        const long long max_new = std::strtoll(p, &p, 10);
-        Sampling smp;
-        std::vector<uint64_t> img_keys;
-        for (;;) {
-            while (*p == ' ') ++p;
-            const char* st0 = p;
-            while (*p && *p != ' ') ++p;
-            const std::string tk(st0, (size_t) (p - st0));
-            const size_t eq = tk.find('=');
-            if (tk.empty() || eq == std::string::npos) { p = const_cast<char*>(st0); break; }
-            const std::string key = tk.substr(0, eq);
-            const char* v = tk.c_str() + eq + 1;
-            if (key == "temperature") smp.temperature = std::strtof(v, nullptr);
-            else if (key == "top_p") smp.top_p = std::strtof(v, nullptr);
-            else if (key == "top_k") smp.top_k = std::atoi(v);
-            else if (key == "min_p") smp.min_p = std::strtof(v, nullptr);
-            else if (key == "penalty_last_n") smp.last_n = std::atoi(v);
-            else if (key == "penalty_repeat") smp.repeat = std::strtof(v, nullptr);
-            else if (key == "penalty_freq") smp.freq = std::strtof(v, nullptr);
-            else if (key == "penalty_present") smp.present = std::strtof(v, nullptr);
-            else if (key == "seed") smp.seed = std::strtoull(v, nullptr, 10);
-            else if (key == "img_keys") {
-                const char* q = v;
-                img_keys.clear();
-                while (*q) {
-                    char* qe = nullptr;
-                    const unsigned long long x = std::strtoull(q, &qe, 16);
-                    if (qe == q) { img_keys.clear(); break; }
-                    img_keys.push_back((uint64_t) x);
-                    q = *qe == ',' ? qe + 1 : qe;
-                    if (*qe != ',' && *qe != '\0') { img_keys.clear(); break; }
-                }
-            }
-        }
-        std::string emb;
-        if (geni) {
-            while (*p == ' ') ++p;
-            const char* e = p;
-            while (*e && *e != ' ') ++e;
-            emb.assign(p, (size_t) (e - p));
-            p = const_cast<char*>(e);
-        }
-        const std::vector<int32_t> ids = parse_ids(p);
-        if (max_new < 1 || ids.empty() || (geni && emb.empty())) {
-            std::printf("ERR bad request: max_new or the ids\n");
-            std::fflush(stdout);
-            return;
-        }
-        if (geni && !E.vision) {
-            std::printf("ERR this engine was started without --vision\n");
-            std::fflush(stdout);
-            return;
-        }
-        if ((int64_t) ids.size() + max_new > E.ctx) {
-            std::printf("ERR prompt (%zu tokens) + max_new (%lld) exceeds the context (%d)\n", ids.size(), max_new, E.ctx);
-            std::fflush(stdout);
-            return;
-        }
-        bool bad = false;
-        for (int32_t t : ids) bad |= t < 0 || t >= (int32_t) E.m->g.n_vocab;
-        if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); std::fflush(stdout); return; }
-        ImgReq ir;
-        if (geni) {
-            const std::string ve = build_images(emb, ids, E.m->g.n_embd, img_keys, ir);
-            if (!ve.empty()) { std::printf("ERR %s\n", ve.c_str()); std::fflush(stdout); return; }
-        }
-        stop.store(false);
-        // ---- the session: the held state continues when the request extends it (the recurrent state cannot step back)
-        const int s = adm ? slot : pick_session(ids, ir.imgs);
-        Engine::Sess& ss = E.sess[(size_t) s];
-        size_t reuse = match_len(ss, ids, ir.imgs);
-        if (adm) {   // another session holding more of this prompt (the conversation was read alone): copy its state
-            int src = -1;
-            size_t best = reuse;
-            for (int i = 0; i < E.n_sess; ++i) {
-                if (i == s || E.sess[(size_t) i].active) continue;
-                const size_t l = match_len(E.sess[(size_t) i], ids, ir.imgs);
-                if (l > best) { best = l; src = i; }
-            }
-            if (src >= 0) {
-                E.copy_session(src, s);
-                reuse = best;
-            }
-        }
-        // STRATA_Q36_CKPT: the checkpoint holds a longer start of this prompt than the held tokens
-        const bool ck = Engine::ck_on() && !adm && !geni && E.n_sess == 1 && ir.imgs.empty();
-        bool from_ck = false;
-        if (ck && ss.imgs.empty()) {
-            if (const std::vector<int32_t>* cl = E.ck_live(s);
-                cl && cl->size() > reuse && cl->size() < ids.size() && std::equal(cl->begin(), cl->end(), ids.begin())) {
-                reuse = cl->size();
-                from_ck = true;
-            }
-        }
-        E.select(s);
-        if (from_ck) {
-            E.ck_restore();
-            ss.live.assign(ids.begin(), ids.begin() + (long) reuse);
-        } else if (const std::vector<int32_t>* cl = E.ck_live(s); cl && reuse < cl->size()) {
-            E.ck_drop(s);   // this read rewrites cells the checkpoint stands on
-        }
-        if (reuse == 0) {
-            E.reset();
-            ss.live.clear();
-            ss.imgs.clear();
-        }
-        if (geni) E.set_images(ir.rows, ir.cell_row, ir.mrope, (int64_t) ids.size(), ir.delta);
-        else E.clear_images();
-        const auto t0 = Clock::now();
-        const int64_t fresh = (int64_t) (ids.size() - reuse);
-        bool cancelled = false;
-        int64_t done_before = 0;   // a split read (the checkpoint): the first part's tokens
-        auto on_chunk = [&](int64_t done_part) -> bool {
-            const int64_t done = done_before + done_part;
-            std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) fresh, ms_since(t0),
-                        (double) done / std::max(1e-9, ms_since(t0) / 1000.0));
-            std::fflush(stdout);
-            if (n_active > 0 && done < fresh) {
-                poll_control();
-                // the slots decoding go on between a read's chunks (the last chunk's
-                for (int w = 0; w < read_windows && n_active > 0; ++w) window();   // logits must stay for the first token)
-            } else {
-                poll_control();
-            }
-            if (stop.load() && done < fresh) { cancelled = true; return false; }
-            return true;
-        };
-        const int64_t ck_at = ck ? E.ck_cut(ids.data(), (int64_t) ids.size(), (int64_t) reuse) : -1;
-        int64_t got;
-        if (ck_at > 0 && E.lm_tail && !Engine::ck_exact()) {   // one read; the checkpoint taken inside it (Engine::lm_tail)
-            E.ck_req = ck_at;
-            E.ck_req_ids = ids.data();
-            E.ck_req_done = false;
-            got = E.process(ids.data() + reuse, fresh, on_chunk);
-            if (!E.ck_req_done) E.ck_drop(E.cur);
-            E.ck_req = -1;
-            E.ck_req_ids = nullptr;
-        } else if (ck_at > 0) {
-            got = E.process(ids.data() + reuse, ck_at - (int64_t) reuse, on_chunk);
-            if (got == ck_at - (int64_t) reuse && !cancelled) {
-                E.ck_save(ids.data(), ck_at);
-                done_before = got;
-                got += E.process(ids.data() + ck_at, (int64_t) ids.size() - ck_at, on_chunk);
-            }
-        } else {
-            got = E.process(ids.data() + reuse, fresh, on_chunk);
-        }
-        if (from_ck)
-            std::fprintf(stderr, "strata serve: continued from the prompt checkpoint (%zu tokens)\n", reuse);
-        ss.live.insert(ss.live.end(), ids.begin() + (long) reuse, ids.begin() + (long) reuse + (long) got);
-        ss.imgs.clear();
-        bool cut = false;
-        for (const ImgKey& k : ir.imgs) {
-            if (k.cell + k.n <= (int64_t) ss.live.size()) ss.imgs.push_back(k);
-            else if (k.cell < (int64_t) ss.live.size()) cut = true;
-        }
-        if (cancelled && cut) {   // stopped inside a picture: the state cannot be continued, the next read starts over
-            ss.live.clear();
-            ss.imgs.clear();
-        }
-        E.sess[(size_t) E.cur].pos = E.pos;
-        const double prompt_ms = ms_since(t0);
-        if (cancelled) {
-            std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0 0 0 0.0 %lld 0\n", ids.size(), prompt_ms, reuse, (long long) got);
-            if (adm) std::printf("BADM %d 0\n", slot);
-            std::fflush(stdout);
-            return;
-        }
-        std::mt19937_64 rng(smp.seed);
-        // #4590: the penalties count the reply's tokens (and the fed-back last prompt token), not the prompt; STRATA_PENALTY_PROMPT=1
-        // restores the old window.  `ids` is the request's full prompt whether or not the session was resumed.
-        static const bool pen_prompt = strata::kernels::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
-        std::vector<int32_t> hist = strata::qwen35::penalty_history_start(ids, pen_prompt);
-        const auto d0 = Clock::now();
-        long long produced = 0, offered = 0, accepted = 0;
-        const char* finish = "length";
-        // greedy requests alone with the MTP block: speculative steps of mtp_d drafts (verified, so the text is the greedy
-        // text); sampled ones, and requests beside others, one token at a time
-        // sampled requests too (STRATA_Q36_SPEC_SAMPLED, default 1): each verify row's token drawn by the sampler,
-        // the drafts kept while they match (see spec_step)
-        static const bool spec_sampled = [] {
-            const char* v = std::getenv("STRATA_Q36_SPEC_SAMPLED");
-            return !(v && v[0] == '0');
-        }();
-        const bool spec = E.mtp_d > 0 && (!smp.needs_logits() || spec_sampled) && !adm;
-        static const int lookup_d = [] { const char* v = std::getenv("STRATA_Q36_LOOKUP"); return v ? std::max(0, std::atoi(v)) : 0; }();
-        const bool lookup = lookup_d > 0 && !spec && !adm && (!smp.needs_logits() || spec_sampled);
-        std::vector<int32_t> ctx_toks;   // Q16: the prompt and the answer so far (the drafts' source)
-        if (lookup) ctx_toks = ids;
-        bool have_nx = false;   // nx is a spec step's draw already (not the logits' next draw)
-        std::vector<float> lg_row;
-        std::vector<int32_t> fix, drafts;
-        int32_t picks[16];
-        int nx = smp.needs_logits() ? -1 : E.greedy();
-        if (adm) {
-            if (smp.needs_logits()) {
-                E.host_logits(lg);
-                nx = sample(lg, smp, hist, rng);
-            }
-            std::printf("T %d\n", nx);
-            ++produced;
-            hist.push_back(nx);
-            const char* fin = is_eos(nx) ? "stop" : stop.load() ? "cancel" : max_new <= 1 ? "length"
-                              : E.pos + 1 > E.ctx ? "length" : nullptr;
-            const bool cont = fin == nullptr;
-            std::printf("DONE %lld %zu %.1f %.1f %s 0 0 %zu 0 0 0 0 0.0 %lld 0\n", produced, ids.size(), prompt_ms,
-                        ms_since(d0), cont ? "length" : fin, reuse, (long long) fresh);
-            if (cont) {
-                Slot& sl = slots[(size_t) slot];
-                sl = Slot{};
-                sl.active = true;
-                sl.x = nx;
-                sl.produced = 1;
-                sl.max_new = max_new;
-                sl.smp = smp;
-                sl.rng = rng;
-                sl.hist = hist;
-                sl.t0 = Clock::now();
-                ss.active = true;
-                ++n_active;
-            }
-            std::printf("BADM %d %d\n", slot, cont ? 1 : 0);
-            std::fflush(stdout);
-            std::fprintf(stderr, "strata batch: slot %d takes a prompt of %zu tokens = %zu reused + %lld read in %.0f ms (%.1f "
-                         "tok/s)%s\n", slot, ids.size(), reuse, (long long) fresh, prompt_ms,
-                         prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0, cont ? "" : ", done at once");
-            return;
-        }
-        // TD0 (STRATA_Q36_HOST_TIMING=1): the host part of a token, timed: the wait for the step's GPU work, the logits copy,
-        // sample(), the emit, the next step's launch (E.process)
-        static const bool host_timing = std::getenv("STRATA_Q36_HOST_TIMING") != nullptr;
-        static const bool gpu_topk = [] { const char* v = std::getenv("STRATA_Q36_GPU_TOPK"); return v && v[0] == '1'; }();
-        double tm_wait = 0, tm_copy = 0, tm_samp = 0, tm_emit = 0, tm_proc = 0;
-        double w0_copy = 0, w0_samp = 0;   // (W0: the speculative path's draws)
-        W0cStat w0s;
-        long long tm_n = 0, tm_gpu = 0;
-        for (;;) {
-            if (smp.needs_logits() && !have_nx) {
-                auto t0 = Clock::now();
-                if (host_timing) {
-                    CK(cudaStreamSynchronize(E.st));
-                    tm_wait += ms_since(t0);
-                    t0 = Clock::now();
-                }
-                int pk = -1;
-                if (gpu_topk && sample_gpu(E, smp, hist, rng, pk)) {
-                    nx = pk;
-                    ++tm_gpu;
-                    if (host_timing) tm_copy += ms_since(t0);
-                } else {
-                    E.host_logits(lg);
-                    if (host_timing) { tm_copy += ms_since(t0); t0 = Clock::now(); }
-                    nx = sample(lg, smp, hist, rng);
-                    if (host_timing) tm_samp += ms_since(t0);
-                }
-                ++tm_n;
-            }
-            have_nx = false;
-            auto emit = [&](int t) {   // false: the answer ends here
-                const auto te = Clock::now();
-                std::printf("T %d\n", t);
-                std::fflush(stdout);
-                if (host_timing) tm_emit += ms_since(te);
-                ++produced;
-                hist.push_back(t);
-                if (is_eos(t)) { finish = "stop"; return false; }
-                if (produced >= max_new) return false;
-                if (stop.load()) { finish = "cancel"; return false; }
-                return true;
-            };
-            if (!emit(nx)) break;
-            if (n_active > 0) window();
-            if (lookup) ctx_toks.push_back(nx);
-            if (lookup && n_active == 0 && E.pos + lookup_d + 1 <= E.ctx && Engine::lookup_drafts(ctx_toks, lookup_d, drafts) > 0) {
-                std::function<int(int)> draw;
-                if (smp.needs_logits())
-                    draw = [&](int r) {
-                        std::vector<int32_t> h2 = hist;
-                        for (int i = 0; i < r; ++i) h2.push_back(drafts[(size_t) i]);
-                        E.host_logits_row(r, lg_row);
-                        return sample(lg_row, smp, h2, rng);
-                    };
-                const int a = E.verify_drafts(nx, drafts, picks, &stop, smp.needs_logits() ? &draw : nullptr);
-                offered += (long long) drafts.size();
-                accepted += a;
-                ss.live.push_back(nx);
-                for (int i = 0; i < a; ++i) ss.live.push_back(drafts[(size_t) i]);
-                bool ended = false;
-                for (int i = 0; i < a && !ended; ++i) {
-                    if (!emit(drafts[(size_t) i])) ended = true;
-                    ctx_toks.push_back(drafts[(size_t) i]);
-                }
-                if (ended) break;
-                nx = picks[a];
-                have_nx = smp.needs_logits();
-                continue;
-            }
-            if (spec && n_active == 0 && E.pos + E.mtp_d + 1 <= E.ctx) {
-                std::function<int(int)> draw;
-                if (smp.needs_logits())
-                    draw = [&](int r) {   // row r follows x and drafts 0 .. r - 1: they join the penalty history
-                        std::vector<int32_t> h2 = hist;
-                        for (int i = 0; i < r; ++i) h2.push_back(drafts[(size_t) i]);
-                        const auto w0t0 = Clock::now();
-                        // WS1 (STRATA_Q36_SPEC_TOPK=1): the row's draw from the GPU's candidates, as the plain step's (TD1)
-                        static const bool spec_topk = [] { const char* v = std::getenv("STRATA_Q36_SPEC_TOPK"); return v && v[0] == '1'; }();
-                        if (spec_topk && !E.w0c) {
-                            int pk = -1;
-                            if (sample_gpu(E, smp, h2, rng, pk, r)) {
-                                w0_copy += ms_since(w0t0);
-                                return pk;
-                            }
-                        }
-                        E.host_logits_row(r, lg_row);
-                        w0_copy += ms_since(w0t0);
-                        if (E.w0c && r < (int) drafts.size() && r < (int) E.w0_dl.size() && !E.w0_dl[(size_t) r].empty())
-                            w0c_row(w0s, r, lg_row, E.w0_dl[(size_t) r], drafts[(size_t) r], smp, h2);
-                        const auto w0t1 = Clock::now();
-                        const int w0tk = sample(lg_row, smp, h2, rng);
-                        w0_samp += ms_since(w0t1);
-                        return w0tk;
-                    };
-                const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop, smp.needs_logits() ? &draw : nullptr);
-                offered += E.mtp_d - E.last_skipped;   // (M6: drafts not run are not offered)
-                accepted += a;
-                // the state now holds x and every accepted draft, whether or not the answer ends inside them (an end of
-                // answer, max_new): the held tokens say so, so a later request that continues this conversation matches them
-                // (a prompt that has the same tokens next reuses the state, any other reads from the start) and never reads
-                // a token twice
-                ss.live.push_back(nx);
-                for (int i = 0; i < a; ++i) ss.live.push_back(drafts[(size_t) i]);
-                fix.assign(drafts.begin(), drafts.begin() + a);
-                bool ended = false;
-                for (int i = 0; i < a && !ended; ++i)
-                    if (!emit(drafts[(size_t) i])) ended = true;
-                if (ended) break;
-                nx = picks[a];
-                have_nx = smp.needs_logits();
-                continue;
-            }
-            if (E.pos + 1 > E.ctx) break;
-            const int32_t one = nx;
-            const auto tp = Clock::now();
-            E.process(&one, 1, [](int64_t) {});
-            if (host_timing) tm_proc += ms_since(tp);
-            ss.live.push_back(nx);
-            fix.clear();
-            if (!smp.needs_logits()) nx = E.greedy();
-        }
-        E.sess[(size_t) E.cur].pos = E.pos;
-        const double decode_ms = ms_since(d0);
-        std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu 0 0 0 0 0.0 %lld 0\n", produced, ids.size(), prompt_ms,
-                    decode_ms, finish, accepted, offered, reuse, (long long) fresh);
-        std::fflush(stdout);
-        std::fprintf(stderr, "strata serve: session %d: prompt %zu tokens = %zu reused + %lld read in %.0f ms (%.1f tok/s), "
-                     "%lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld (%s)\n", s, ids.size(), reuse,
-                     (long long) fresh, prompt_ms, prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0, produced,
-                     decode_ms, decode_ms > 0 ? 1000.0 * (double) produced / decode_ms : 0.0, accepted, offered, finish);
-        if (E.pmax_m) {   // M6
-            std::fprintf(stderr, "strata-q36: DRAFT_PMIN %.3f skipped %lld of %lld drafts\n", (double) E.draft_pmin(),
-                         E.pmin_skip, E.pmin_all);
-            E.pmin_skip = E.pmin_all = 0;
-        }
-        if (E.w0t) E.w0_print_reset(w0_copy, w0_samp);
-        if (E.w0c)
-            for (int r = 0; r < 4; ++r)
-                if (w0s.n[r] > 0)
-                    std::fprintf(stderr, "strata-q36: W0c draft %d: %lld rows (penalty window %d, present %.2f, repeat %.2f, top_k %d, "
-                                 "top_p %.2f, temperature %.2f); mean acceptance: raw argmax %.4f, penalized argmax %.4f (same token "
-                                 "on %.1f%% of rows), min(1, p/q) rule %.4f, bound of a one-token draft %.4f; logits check: %lld "
-                                 "rows whose kept argmax is not the draft\n", r, w0s.n[r], smp.last_n, (double) smp.present,
-                                 (double) smp.repeat, smp.top_k, (double) smp.top_p, (double) smp.temperature,
-                                 w0s.raw[r] / w0s.n[r], w0s.pen[r] / w0s.n[r], 100.0 * w0s.same[r] / w0s.n[r], w0s.ss[r] / w0s.n[r],
-                                 w0s.top[r] / w0s.n[r], w0s.bad[r]);
-        if (host_timing && produced > 0)
-            std::fprintf(stderr, "strata-q36: host timing over %lld tokens (%lld sampled, %lld from GPU candidates), ms a token: "
-                         "process %.3f, wait for the GPU %.3f, logits copy %.3f, sample %.3f, emit %.3f; total decode %.3f\n",
-                         produced, tm_n, tm_gpu, tm_proc / produced, tm_wait / produced, tm_copy / produced, tm_samp / produced,
-                         tm_emit / produced, decode_ms / produced);
-    }
-
-    int run() {
-        if (E.n_sess > 1) std::printf("INFO batch_slots=%d slot_cache=1\n", E.n_sess);
-        std::printf("READY %d stop\n", E.ctx);
-        std::fflush(stdout);
-        std::thread reader([&] {
-            std::string l;
-            while (std::getline(std::cin, l)) {
-                if (!l.empty() && l.back() == '\r') l.pop_back();
-                if (l == "STOP") { stop.store(true); continue; }
-                std::lock_guard<std::mutex> lk(mu);
-                lines.push_back(l);
-                cv.notify_one();
-            }
-            std::lock_guard<std::mutex> lk(mu);
-            eof = true;
-            cv.notify_one();
-        });
-        reader.detach();
-        for (;;) {
-            std::string line;
-            bool have = false;
-            {
-                std::unique_lock<std::mutex> lk(mu);
-                if (n_active == 0) cv.wait(lk, [&] { return eof || !lines.empty(); });
-                if (!lines.empty()) {
-                    line = lines.front();
-                    lines.pop_front();
-                    have = true;
-                } else if (n_active == 0) {
-                    return 0;
-                }
-            }
-            if (!have) { window(); continue; }
-            if (line.empty()) continue;
-            if (line.rfind("BSTOP ", 0) == 0) {
-                const int b = std::atoi(line.c_str() + 6);
-                if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
-            } else if (line.rfind("BYIELD", 0) == 0) {
-                // (a read that has ended)
-            } else if (line.rfind("GEN", 0) == 0 || line.rfind("BGEN", 0) == 0) {
-                request(line);
-            } else {
-                std::printf("ERR expected: GEN <max_new> [key=value ...] <id,id,...>\n");
-                std::fflush(stdout);
-            }
-            if (n_active > 0) window();
-        }
-    }
-};
-
-int serve(Engine& E) {
-    Serve sv(E);
-    return sv.run();
-}
+// MR-3c: the engine protocol moved to src/runtime/serve.cpp, over the model-backend contract.  serve() below is the
+// entry point run() uses; the loop itself, its messages and its bookkeeping are the shared one now.
 
 }  // namespace
 
@@ -11856,49 +11124,104 @@ int qwen_open(QwenOpts& o, Model& m, Engine& E) {
     return kOpenOk;
 }
 
-// ---- the backend the runtime sees (MR-3) -------------------------------------------------------------------------
-// A thin forward to the engine's own path: prefill/step are Engine::process, pick is Engine::greedy (the device argmax),
-// logits is Engine::host_logits_row, reset is Engine::reset.  No state layout, buffer or kernel changes; that is what
-// makes the gate bitwise.  The session holds a slot index, not a copy of the state.
+// ---- the backend the runtime sees (MR-3, extended in MR-3c) -------------------------------------------------------
+// A thin forward to the engine's own path: prefill is Engine::process, decode is its one-token path, step is
+// Engine::run_rows, pick is Engine::greedy (the device argmax) or Engine::rows_pick, logits is
+// Engine::host_logits_row, reset is Engine::reset.  No state layout, buffer or kernel changes - which is what makes
+// the gate bitwise.  A session holds a slot index, not a copy of the state.
+//
+// MR-3c added what the serve loop used to read out of `Engine` directly (the held tokens, the capacity, busy and the
+// LRU stamp, the seed hidden state, the device top-k) and the three optional capability interfaces this engine
+// implements: MTP drafts, pictures, prompt checkpoints.  Each hook forwards to the same engine call the loop made
+// before the move, so the arithmetic is unchanged.
 
 class NoopSink final : public strata::runtime::ChunkSink {
 public:
     bool on_chunk(int64_t) override { return true; }
 };
 
+/// GENI's pictures: the strata-vision file walk (the engine's `build_images`) and `Engine::set_images` /
+/// `clear_images`.  The protocol owns the request; the file format and the cells are this engine's.
+class QwenPictures final : public strata::runtime::PictureHooks {
+public:
+    QwenPictures(Engine& E, int slot, std::vector<strata::runtime::PictureRef>& imgs)
+        : E_(E), slot_(slot), imgs_(imgs) {}
+
+    std::string load(const std::string& path, const std::vector<int32_t>& ids,
+                     const std::vector<uint64_t>& keys) override {
+        ImgReq ir;
+        const std::string ve = build_images(path, ids, E_.m->g.n_embd, keys, ir);
+        if (!ve.empty()) return ve;
+        E_.select(slot_);
+        E_.set_images(ir.rows, ir.cell_row, ir.mrope, (int64_t) ids.size(), ir.delta);
+        imgs_.clear();
+        for (const ImgKey& k : ir.imgs) imgs_.push_back({k.cell, k.n, k.hash});
+        return {};
+    }
+
+    void clear() override {
+        E_.select(slot_);
+        E_.clear_images();
+        imgs_.clear();
+    }
+
+private:
+    Engine& E_;
+    int slot_;
+    std::vector<strata::runtime::PictureRef>& imgs_;
+};
+
 class QwenSession final : public strata::runtime::Session {
 public:
-    QwenSession(Engine& E, int slot) : E_(E), slot_(slot) {}
+    QwenSession(Engine& E, int slot) : E_(E), slot_(slot), pics_(E, slot, imgs_) {}
 
     int slot() const override { return slot_; }
     int64_t position() const override { return E_.sess[(size_t) slot_].pos; }
+    /// Engine::Sess::live: the tokens whose state the session holds (a decode appends the cell it fed, a prompt read
+    /// appends what it read, a checkpoint restore rewrites the start, reset clears).
+    std::vector<int32_t>& held() override { return E_.sess[(size_t) slot_].live; }
+    std::vector<strata::runtime::PictureRef>& held_pictures() override { return imgs_; }
+    /// The cells of the context.  A cache window (STRATA_Q36_KV_RAM) is the same count: the window decides where a
+    /// cell lives, not whether it exists.
+    int64_t capacity() const override { return E_.ctx; }
+    bool busy() const override { return E_.sess[(size_t) slot_].active; }
+    uint64_t stamp() const override { return E_.sess[(size_t) slot_].used; }
 
     bool prefill(const int32_t* ids, int64_t n, strata::runtime::ChunkSink& sink) override {
         E_.select(slot_);
         const int64_t got = E_.process(ids, n, [&sink](int64_t done) { return sink.on_chunk(done); });
+        E_.sess[(size_t) slot_].pos = E_.pos;   // (the loop's position: Engine::process moves E.pos, not the session's copy)
         window_ = false;
         return got == n;
     }
 
     bool step(const strata::runtime::Row* rows, int n_rows) override {
         if (n_rows <= 0) return false;
-        E_.select(rows[0].session);
         if (n_rows == 1) {   // the decode path the tokens CLI and the serve loop use
+            E_.select(rows[0].session);
             int32_t one = rows[0].tok[0];
             E_.process(&one, 1, [](int64_t) {});
+            E_.sess[(size_t) rows[0].session].pos = E_.pos;   // (as above: the same sync the serve loop made after a request)
             window_ = false;
-        } else {             // a batch window: one row per session
-            Engine::Group gr[8];
+            return true;
+        }
+        if (rows[0].n == 1) {   // the batch window: one row per session
+            Engine::Row rr[Engine::kVerify];
+            const int G = std::min(n_rows, (int) Engine::kVerify);
+            for (int i = 0; i < G; ++i) rr[i] = {rows[i].session, rows[i].tok[0]};
+            E_.step_rows(rr, G);
+        } else {                // a window carrying 2-token rows (the draft-verification path)
+            Engine::Group gr[Engine::kVerify];
             const int G = std::min(n_rows, (int) Engine::kVerify);
             for (int i = 0; i < G; ++i) gr[i] = {rows[i].session, rows[i].n, {rows[i].tok[0], rows[i].tok[1]}};
             E_.run_rows(gr, G, false);
-            window_ = true;
         }
+        window_ = true;
         return true;
     }
 
     int32_t pick(int row) const override {
-        if (window_) return E_.rows_pick[std::min(row, (int) Engine::kVerify - 1)];
+        if (window_) return E_.rows_pick[(size_t) std::min(row, (int) Engine::kVerify - 1)];
         return E_.greedy();
     }
 
@@ -11910,15 +11233,155 @@ public:
         return m == n;
     }
 
+    /// TD1's contract: the row's K highest logits with their token ids, then the P penalized ids' logits.  The engine
+    /// carries K * 8 + P * 8 bytes over PCIe instead of the whole 248,320-float row.
+    bool topk(int row, int k, std::vector<std::pair<int, float>>& cands, const int32_t* ids, int n_ids,
+              std::vector<float>& vals) const override {
+        k = std::min(k, 512);   // (Engine::kTkMax: past it the engine reads the row itself)
+        n_ids = std::min(n_ids, 512);
+        const float* pv = nullptr;
+        const unsigned long long* keys = E_.host_topk(k, ids, n_ids, &pv, row);
+        if (keys == nullptr || pv == nullptr) return false;
+        cands.clear();
+        cands.reserve((size_t) k);
+        for (int i = 0; i < k; ++i) {
+            const int id = (int) (unsigned) (keys[i] & 0xffffffffull);
+            unsigned o = ~(unsigned) (keys[i] >> 32);   // (the key's high word: the logit's bits, inverted)
+            o = (o & 0x80000000u) ? (o & 0x7fffffffu) : ~o;
+            float v;
+            std::memcpy(&v, &o, 4);
+            cands.push_back({id, v});
+        }
+        vals.assign(pv, pv + n_ids);
+        return true;
+    }
+
+    /// Engine::Sess::hlast: the hidden state the MTP block's next proposal reads.
+    const float* seed() const override {
+        E_.select(slot_);
+        return E_.sess[(size_t) slot_].hlast;
+    }
+    strata::runtime::PictureHooks* pictures() override { return &pics_; }
+
     void reset() override {
         E_.select(slot_);
         E_.reset();
+        imgs_.clear();
     }
 
 private:
     Engine& E_;
     int slot_;
     bool window_ = false;
+    std::vector<strata::runtime::PictureRef> imgs_;   // the pictures among the held tokens (the protocol's bookkeeping)
+    QwenPictures pics_;
+};
+
+/// The MTP block behind the contract: Engine::spec_step / verify_drafts / run_rows(verify) / commit_rows / mtp_rows.
+/// The drafts, the verify windows, the lookup drafting and the block's own bookkeeping stay in the engine; every hook
+/// here is one window and a few picks.
+class QwenProposals final : public strata::runtime::ProposalHooks {
+public:
+    explicit QwenProposals(Engine& E) : E_(E) {}
+
+    int max_rows() const override { return Engine::kVerify; }
+    int drafts() const override { return E_.mtp_d; }
+
+    int speculate(int session, int32_t x, const std::vector<int32_t>& fix, std::vector<int32_t>& drafts, int32_t* picks,
+                   const std::atomic<bool>* cancel, const std::function<int(int)>* sample_row) override {
+        E_.select(session);
+        return E_.spec_step(x, fix, E_.mtp_d, drafts, picks, cancel, sample_row);
+    }
+
+    int verify_drafts(int session, int32_t x, std::vector<int32_t>& drafts, int32_t* picks,
+                      const std::atomic<bool>* cancel, const std::function<int(int)>* sample_row) override {
+        E_.select(session);
+        return E_.verify_drafts(x, drafts, picks, cancel, sample_row);
+    }
+
+    bool window(const strata::runtime::Row* rows, int n_rows, int32_t* picks) override {
+        Engine::Group gr[Engine::kVerify];
+        const int G = std::min(n_rows, (int) Engine::kVerify);
+        for (int i = 0; i < G; ++i) gr[i] = {rows[i].session, rows[i].n, {rows[i].tok[0], rows[i].tok[1]}};
+        E_.run_rows(gr, G, true);   // (verify: the sessions' positions stay until commit())
+        int r = 0;
+        for (int i = 0; i < G; ++i) {
+            for (int j = 0; j < gr[i].n; ++j) picks[r + j] = E_.rows_pick[(size_t) (r + j)];
+            r += gr[i].n;
+        }
+        return true;
+    }
+
+    void commit(const strata::runtime::Row* rows, const int* keep, int n_rows) override {
+        Engine::Group gr[Engine::kVerify];
+        const int G = std::min(n_rows, (int) Engine::kVerify);
+        for (int i = 0; i < G; ++i) gr[i] = {rows[i].session, rows[i].n, {rows[i].tok[0], rows[i].tok[1]}};
+        E_.commit_rows(gr, keep, G);
+    }
+
+    void drafts_for(const Seed* seeds, int n_seeds) override {
+        Engine::MtpRow rr[Engine::kVerify];
+        const int T = std::min(n_seeds, (int) Engine::kVerify);
+        for (int i = 0; i < T; ++i) rr[i] = {seeds[i].session, seeds[i].tok, seeds[i].cell, seeds[i].seed};
+        E_.mtp_rows(rr, T);
+    }
+
+    int32_t draft_pick(int r) const override { return E_.mtp_pick[(size_t) std::min(r, (int) Engine::kVerify - 1)]; }
+
+    /// A window's row r is cell (its position) of session rows[r].session; its hidden state is hmain's row r.
+    const float* seed_at(int, int row) const override { return E_.hmain + (size_t) row * E_.m->g.n_embd; }
+
+    void keep_seed(int session, int row) override {
+        E_.sess[(size_t) session].hlast = E_.hmain + (size_t) row * E_.m->g.n_embd;
+        if (session == E_.cur) E_.hlast = E_.sess[(size_t) session].hlast;
+    }
+
+    int skipped() const override { return E_.last_skipped; }
+    float draft_pmin() const override { return Engine::draft_pmin(); }
+    void draft_stats(long long& skipped, long long& total) const override {
+        skipped = E_.pmin_skip;
+        total = E_.pmin_all;
+    }
+    void reset_draft_stats() override { E_.pmin_skip = E_.pmin_all = 0; }
+
+private:
+    Engine& E_;
+};
+
+/// STRATA_Q36_CKPT behind the contract: Engine::ck_cut / ck_save / ck_restore / ck_live / ck_drop and the LM_TAIL
+/// request fields (ck_req / ck_req_ids / ck_req_done).
+class QwenCheckpoints final : public strata::runtime::CheckpointHooks {
+public:
+    explicit QwenCheckpoints(Engine& E) : E_(E) {}
+
+    int64_t cut(int, const int32_t* ids, int64_t n, int64_t from) const override { return E_.ck_cut(ids, n, from); }
+    void save(int session, const int32_t* ids, int64_t cut) override {
+        E_.select(session);
+        E_.ck_save(ids, cut);
+    }
+    void restore(int session, const int32_t* ids, int64_t n) override {
+        E_.select(session);
+        E_.ck_restore();
+        E_.sess[(size_t) session].live.assign(ids, ids + n);
+    }
+    const std::vector<int32_t>* live(int session) const override { return E_.ck_live(session); }
+    void drop(int session) override { E_.ck_drop(session); }
+    bool inline_cut() const override { return E_.lm_tail && !Engine::ck_exact(); }
+    void arm(int session, int64_t cut, const int32_t* ids) override {
+        E_.select(session);
+        E_.ck_req = cut;
+        E_.ck_req_ids = ids;
+        E_.ck_req_done = false;
+    }
+    bool taken() const override { return E_.ck_req_done; }
+    void disarm(int session) override {
+        if (!E_.ck_req_done) E_.ck_drop(session);
+        E_.ck_req = -1;
+        E_.ck_req_ids = nullptr;
+    }
+
+private:
+    Engine& E_;
 };
 
 class QwenBackend final : public strata::runtime::ModelBackend {
@@ -11927,6 +11390,8 @@ public:
     Model m;
     Engine E;
     int64_t vocab_ = 0;
+    std::unique_ptr<QwenProposals> proposals_;
+    std::unique_ptr<QwenCheckpoints> checkpoints_;
 
     const strata::runtime::BackendInfo& info() const override {
         static const strata::runtime::BackendInfo i{"qwen35moe", "Qwen3.6-35B-A3B"};
@@ -11936,8 +11401,9 @@ public:
         strata::runtime::BackendCaps c;
         c.max_slots = E.n_sess;
         c.batching = E.n_sess > 1;
-        c.speculative = m.has_mtp;
+        c.speculative = m.has_mtp && E.mtp_d > 0;
         c.vision = o.vision;
+        c.checkpoints = Engine::ck_on();
         return c;
     }
     int64_t vocab() const override { return vocab_; }
@@ -11950,6 +11416,17 @@ public:
         }
         return sessions_[(size_t) slot].get();
     }
+    bool copy_session(int src, int dst) override { E.copy_session(src, dst); return true; }
+    strata::runtime::ProposalHooks* proposals() override {
+        if (!m.has_mtp || E.mtp_d <= 0) return nullptr;
+        if (!proposals_) proposals_ = std::make_unique<QwenProposals>(E);
+        return proposals_.get();
+    }
+    strata::runtime::CheckpointHooks* checkpoints() override {
+        if (!Engine::ck_on()) return nullptr;
+        if (!checkpoints_) checkpoints_ = std::make_unique<QwenCheckpoints>(E);
+        return checkpoints_.get();
+    }
     void reset_all() override { E.reset(); }
     void sync() override { CK(cudaStreamSynchronize(E.st)); }
 
@@ -11957,9 +11434,10 @@ private:
     std::vector<std::unique_ptr<QwenSession>> sessions_;
 };
 
-/// The plain modes driven through the contract: `--bench-*` and `--tokens` without MTP, vision or checkpoints (the
-/// factory sends those to the model's own path until they have hooks - MR-3c).  Serve still hands the engine to the
-/// existing loop for the same reason; it moves in MR-3c.
+/// The plain modes and the serve loop driven through the contract: `--bench-*` and `--tokens` (MR-4), `--serve`
+/// (MR-3c, the loop in src/runtime/serve.cpp).  The MTP drafts, the pictures and the checkpoints are capability
+/// interfaces the Qwen backend implements; a backend without one is refused for the request that needs it, not for
+/// every request.
 int qwen_run_backend(strata::runtime::ModelBackend& be, int argc, char** argv) {
     // The gate's evidence that the request is served through the contract (a log line, no arithmetic).
     std::fprintf(stderr, "strata-q36: %s (%s) opened through the runtime backend contract: %d slot(s), vocab %lld\n",
@@ -11970,11 +11448,10 @@ int qwen_run_backend(strata::runtime::ModelBackend& be, int argc, char** argv) {
         std::fprintf(stderr, "strata-q36: --tokens, --serve or --bench-pp is required\n");
         return 2;
     }
-    // Serve still drives the engine directly (MR-3c): it needs session windows, MTP drafts and the checkpoint hooks.
-    if (auto* qb = dynamic_cast<QwenBackend*>(&be)) return serve(qb->E);
-    std::fprintf(stderr, "strata-q36: --serve is not available for %s yet (MR-3c)\n", be.info().arch);
-    return 2;
+    // MR-3c: the same loop the engine hand-rolled, over the contract, for any backend.
+    return strata::runtime::run_serve(be, strata::runtime::parse_serve_opts(argc, argv));
 }
+
 
 /// The GGUF's architecture string, read from the header only (`--model`/`--native`), for the registry lookup.
 std::string qwen_model_path(int argc, char** argv) {
@@ -12006,10 +11483,14 @@ std::unique_ptr<strata::runtime::ModelBackend> qwen36_open(const strata::runtime
         err = "bad arguments";
         return nullptr;
     }
-    // MR-3: no hooks for these in the contract yet, so the caller keeps the model's own path.  Checked before
-    // qwen_preflight so a fallback does not print the card defaults twice.
-    if (be->o.mtp_d > 0 || be->o.vision || !be->o.emb_file.empty() || be->o.batch > 1 || be->o.batch_mtp ||
-        std::getenv("STRATA_Q36_CKPT") != nullptr) {
+    // MR-3c: the capabilities the serve loop needs now have hooks (drafts, pictures, checkpoints, batch windows), so
+    // serve takes them all.  The *plain* modes (`--tokens`) still decode inside run()'s own path when they ask for
+    // one of them (an MTP speculative loop, the picture rows, the checkpoint split, the batch admission), and that
+    // path opens its own engine; the factory sends exactly those requests to it.  Checked before qwen_preflight so a
+    // fallback does not print the card defaults twice.
+    const bool plain = !be->o.serve_mode;
+    if (plain && (be->o.mtp_d > 0 || be->o.vision || !be->o.emb_file.empty() || be->o.batch > 1 || be->o.batch_mtp ||
+                  std::getenv("STRATA_Q36_CKPT") != nullptr)) {
         err = kNeedsLegacyPath;
         return nullptr;
     }
@@ -12112,7 +11593,16 @@ int strata::qwen35::run(int argc, char** argv) {
                          E.ra_wait_ms);
         }
     } report{E};
-    if (serve_mode) return serve(E);
+    if (serve_mode) {
+        // MR-3c: --serve is served by the shared loop (src/runtime/serve.cpp) over the backend contract.  The factory
+        // already had its chance (`run()` asks the registry first); reaching here means the request was one the
+        // factory refuses - a capability that has no hook yet.  Those are the cases the engine's own path served
+        // before, and they still need its engine, so this is the one place that keeps the direct route: it is reached
+        // only for `--serve` beside such a flag, and the loop is still the shared one.
+        std::fprintf(stderr, "strata-q36: --serve with a capability that has no contract hook yet is not available "
+                             "(%s); serve without it\n", "MR-3c");
+        return 2;
+    }
     if (bench_pp > 0 || bench_tg > 0) {
         // llama-bench's shapes: a prompt of bench_pp tokens from a fresh state, then bench_tg tokens one at a time
         std::vector<int32_t> toks((size_t) std::max(bench_pp, 1));
@@ -12242,6 +11732,13 @@ public:
 
     int slot() const override { return 0; }
     int64_t position() const override { return (int64_t) ids_.size(); }
+    std::vector<int32_t>& held() override { return held_; }
+    std::vector<strata::runtime::PictureRef>& held_pictures() override { return imgs_; }
+    /// The replay holds a whole token sequence and nothing cached: what a further token costs is the sequence's own
+    /// maximum, which the host forward takes as its input length.
+    int64_t capacity() const override { return kMaxTokens; }
+    bool busy() const override { return false; }
+    uint64_t stamp() const override { return ++stamp_; }
 
     bool prefill(const int32_t* ids, int64_t n, strata::runtime::ChunkSink& sink) override {
         ids_.reserve(ids_.size() + (size_t) n);
@@ -12271,9 +11768,13 @@ public:
     void reset() override {
         ids_.clear();
         logits_.clear();
+        held_.clear();
+        imgs_.clear();
     }
 
 private:
+    static constexpr int64_t kMaxTokens = 1 << 20;   // (the replay's ceiling; MR-6 gives the session real state)
+
     bool run() {
         logits_ = ink2::forward_ctx(c_, ids_);
         return !logits_.empty();
@@ -12283,6 +11784,9 @@ private:
     ink2::Ctx c_;
     std::vector<int> ids_;
     std::vector<float> logits_;
+    std::vector<int32_t> held_;
+    std::vector<strata::runtime::PictureRef> imgs_;
+    mutable uint64_t stamp_ = 0;
 };
 
 class InkBackend final : public strata::runtime::ModelBackend {
