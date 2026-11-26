@@ -1,8 +1,31 @@
 # HANDOFF: SlenderEngine multi-model runtime refactor (MR), 2026-11-22
 
 Self-contained state for the next coding agent. Branch **`refactor/mm-runtime`**, worktree
-`D:\Projects\FlashNextStuff\SlenderEngine-refactor`, base tag **`inkling-native-parity`** (`598610ce`), HEAD
-**`2c598b9f`**, working tree clean. A copy of this file is committed at `docs/fork/HANDOFF-MULTI-MODEL.md`.
+`D:\Projects\FlashNextStuff\SlenderEngine-refactor`, base tag **`inkling-native-parity`** (`598610ce`), HEAD the MR-0b
+commit on top of **`05967d41`**, working tree clean.
+
+> **Status 2026-11-26: MR-0b landed as two commits; nothing pushed.**
+> **`05967d41`** ([Engine] Inkling 2: the depth mix has no virtual zero sink — 1 file, +1/−1) is the standalone bugfix;
+> this file and the dump scaffolding are the MR-0b commit on top.
+>
+> *Commit 1* fixes a pre-existing defect here that MR-0b's dumps exposed: `mix_states` added a virtual zero logit to the
+> **depth** softmax, which the model does not have (llama.cpp's own graph uses `ggml_soft_max_ext` with no sink on the
+> depth axis; the sink belongs to the attention only). Measured on a clean Release build (198/198, 0 errors,
+> `strata-q36.exe` sha256 `DF90E260…`, `strata.exe` `A91969D2…`): `ctest` **4/4**, Qwen R0 **5/5 bitwise**, Inkling
+> **8/8 argmax**, step1 **54756**, max|d| vs INK-0 **0.56961-1.15696 → 0.31831-0.96749** and rms **0.11600-0.27091 →
+> 0.07063-0.25730** (six prompts tighter, p2 wider 0.61161 → 0.96749). The decisive number is not the oracle band but
+> that the C++ logits now equal the NumPy reference's to **2.6e-05** (p1) and **1.8e-05** (p2), where the old binary was
+> 0.92-1.20 away.
+>
+> *Commit 2* (MR-0b) gates clean: build 198/198, `ctest` **4/4**, Qwen R0 **5/5 bitwise**, Inkling 8/8 + step1
+> **bitwise vs `05967d41`** with `max|d| 0.000000`, and `ink2_dump_cmp.py` **189/189 per-application tensors + 7/7 top-k
+> on both p1 and p2** (worst 1.42e-4; logits 2.6e-05 / 1.8e-05). **MR-6 has not been started** — its acceptance band is
+> exactly this tensor comparison.
+>
+> **Environment note:** on this box every CUDA binary (this engine included, even a minimal one) crashes with
+> `0xC0000005` when launched from `D:\Projects\FlashNextStuff\…`, while the identical binary (same sha256) runs from
+> `D:\mr0b-run\`, `%TEMP%` or `C:\`. Pre-existing and unrelated to the code; the gates above were run from a copy outside
+> this workspace.
 
 > **Status 2026-11-24: MR-3c is committed (`144d400b`) and MR-5 is committed on top of it.**
 > `src/qwen35/q36_engine.cu` is retired: the Qwen engine is `src/models/qwen36/` (kernels, loader, `Engine`,
@@ -52,6 +75,9 @@ not started.
 | `cdc0c43b` | MR-4: Inkling 2 registered; `InkSession` = whole-sequence host forward; `STRATA_INK2_IDS` keeps the direct path | 8/8 anchors bitwise, step row bitwise, env path bitwise, Qwen p1 bitwise |
 | `549d0f1b` | MR-8: `tests/runtime/echo_backend_test.cpp`, a third family proving one-line registration; touches only `tests/` + CMake | 3/3 tests |
 | `2c598b9f` | Docs: `docs/fork/MODEL-BACKENDS.md` (contract, five steps to add a family, rules, gate recipe) | — |
+| `ca6de947` | MR-5: `q36_engine.cu` split into `src/models/qwen36/`, `src/models/inkling2/`, `src/memory/` | R0 15/15 bitwise, ctest 4/4, pure move |
+| `05967d41` | Inkling 2: the depth mix has no virtual zero sink (`mix_states` `den` starts at 0) — standalone bugfix | ctest 4/4, Qwen 5/5 bitwise, Inkling 8/8 + step1 54756, max\|d\| 0.32-0.97, C++ = NumPy at 2.6e-05 |
+| *(MR-0b, this tip)* | Inkling intermediate dumps (`STRATA_INK2_DUMP_TENSORS`, default off) + `head_rows`/`logit_cols` | build 198/198, ctest 4/4, Qwen 5/5, Inkling bitwise vs `05967d41`, 189/189 tensors + 7/7 top-k on p1/p2 |
 
 ## 3. Architecture as built
 
@@ -116,9 +142,9 @@ CMake/Ninja jobserver need an approved escalation; the model files are in `C:\Us
 
 | Step | Work | Files | Gate |
 | --- | --- | --- | --- |
-| **MR-3c (next)** | `Serve` over the contract: replace `serve(Engine&)`'s direct `E.*` use with `Session::prefill/step/pick/logits` + a `caps`-gated capability interface for MTP drafts, vision and checkpoints; delete `kNeedsLegacyPath` for Qwen if the hooks cover them | `src/runtime/serve.{hpp,cpp}` (new), `src/qwen35/q36_engine.cu`, `src/models/backends.cpp` | same protocol trace via `tools/qwen35/q36_solo_gate.py`, `q36_batch_gate.py`; same text on a fixed seed; Qwen logits bitwise; Inkling unaffected |
-| **MR-5** | Split `q36_engine.cu` (12.3k lines) into `src/models/qwen36/{model,engine,mixers,attention,experts,mtp,cache}.*`, `src/memory/{alloc,residency,transfer,blob_store}.*`, and move `namespace ink2` + the Inkling backend into `src/models/inkling2/`; per-file compile options (`q36_swq.cu`'s `--use_fast_math`) must travel | as listed; `CMakeLists.txt` | Qwen logits bitwise in every mode; placement counters identical; speed16 within band; Inkling 8/8 bitwise; LTO for the model lib if cross-TU inlining costs > bandwidth |
-| **MR-0b** | `STRATA_INK2_DUMP_TENSORS=<dir>`: per-application `l_in`/`l_out` plus Q/K/V/R/attn/router/expert for chosen slots; a comparator against `ref/raw` (the capture-path band already recorded) — required before MR-6 changes the Inkling path | `src/models/inkling2/` (after MR-5), `memtools/refactor/` | dumps match the NumPy reference on the same tensors at the recorded per-tensor maxima; default off, no math change |
+| **MR-3c (done, `144d400b`)** | `Serve` over the contract: replace `serve(Engine&)`'s direct `E.*` use with `Session::prefill/step/pick/logits` + a `caps`-gated capability interface for MTP drafts, vision and checkpoints; delete `kNeedsLegacyPath` for Qwen if the hooks cover them | `src/runtime/serve.{hpp,cpp}` (new), `src/qwen35/q36_engine.cu`, `src/models/backends.cpp` | same protocol trace via `tools/qwen35/q36_solo_gate.py`, `q36_batch_gate.py`; same text on a fixed seed; Qwen logits bitwise; Inkling unaffected |
+| **MR-5 (done, `ca6de947`)** | Split `q36_engine.cu` (12.3k lines) into `src/models/qwen36/{model,engine,mixers,attention,experts,mtp,cache}.*`, `src/memory/{alloc,residency,transfer,blob_store}.*`, and move `namespace ink2` + the Inkling backend into `src/models/inkling2/`; per-file compile options (`q36_swq.cu`'s `--use_fast_math`) must travel | as listed; `CMakeLists.txt` | Qwen logits bitwise in every mode; placement counters identical; speed16 within band; Inkling 8/8 bitwise; LTO for the model lib if cross-TU inlining costs > bandwidth |
+| **MR-0b (done, this tip)** | `STRATA_INK2_DUMP_TENSORS=<dir>`: per-application `l_in`/`l_out` plus Q/K/V/R/attn/router/expert/messages for chosen slots; a comparator against the NumPy dump | `src/models/inkling2/`, `memtools/inkling/` | **done (2026-11-26)**: default off with no math change; build 198/198, ctest 4/4, Qwen R0 5/5 bitwise, Inkling 8/8 + step1 **bitwise vs `05967d41`**, `ink2_dump_cmp` **189/189 tensors + 7/7 top-k on p1 and p2** (worst 1.42e-4). It found the depth-mix sink, fixed standalone in `05967d41` |
 | **MR-6** | Inkling state: per-application KV + conv state, the depth bank and cross-pass messages in the session; incremental decode; the replay becomes `--inkling-replay` | `src/models/inkling2/{cache,forward}.cpp` | 8 anchors unchanged; incremental tokens/logits equal the replay's for N ≤ 16; intermediate tensors within the MR-0b band |
 | **MR-7** | Inkling on the GPU: shared `native_mmvq`/MMQ with Situ + per-expert scale, residency via `src/memory`, graphs | `src/models/inkling2/`, `src/kernels/iq_kernels.*`, `src/prefill/moe_mmq.*` | Q-STD vs llama.cpp; decode/prefill vs the INK estimates in `state/QUEUE-q36.md`; no Qwen regression |
 | **MR-9 (R9)** | Flash-Next on the contract: `ExpertSource` behind a `memory::Residency` provider, `QsaState` behind its `Session`, `generate.cpp` reduced to the registry; **the refactor is not complete before this is validated** | `src/core/*`, `src/program/generate.cpp`, `src/models/qwen4exp/` | Flash-Next's identity gates + Q-STD; daily launcher files untouched |

@@ -19,6 +19,14 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(_WIN32)
+#include <direct.h>
+#include <sys/stat.h>
+#else
+#include <sys/stat.h>
+#include <sys/types.h>
+#endif
+
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/models/backends.hpp"     // kNeedsLegacyPath
@@ -185,6 +193,11 @@ constexpr int NE = 2304, NHEADS = 24, NKVH = 8, HD = 128, NCONV = 4;
 constexpr int NPHYS = 24, CORE0 = 6, CORE1 = 18, NPASS = 3;
 constexpr int NEXP = 128, TOPK = 8, NFF = 1152, RELLEN = 16, RELEXT = 1024;
 constexpr int N_VOCAB_UNPADDED = 200058;
+/// logical applications of a token: the prelude, the loop core three times, then the post-loop blocks.  A logical
+/// slot owns its own attention/conv state; the weights are the 24 physical blocks' (MR-6).
+constexpr int NLOG = NPHYS + (NPASS - 1) * (CORE1 - CORE0);
+constexpr int KVROW = NKVH * HD;
+static_assert(NLOG == 48, "the loop geometry changed");
 constexpr float QKCLIP = 22.627416997969522f, RELCLIP = 8.0f, WSCALE = 8.0f;
 constexpr float SITU_BETA = 4.0f, SITU_LB = 25.0f, SOFTCAP = 30.0f, EPS = 1e-6f;
 
@@ -269,6 +282,153 @@ struct M {
     float& operator()(int i, int j) { return a[(size_t) i * c + j]; }
     float operator()(int i, int j) const { return a[(size_t) i * c + j]; }
 };
+
+// =====================================================================================================
+// MR-0b: intermediate tensor dumps, the C++ half of the comparison against the NumPy reference.
+//
+// STRATA_INK2_DUMP_TENSORS=<dir> - or STRATA_INK2_DUMP=<an existing directory> - turns it on for the FIRST
+// whole-prompt forward of the process; STRATA_INK2_DUMP_SLOTS=<csv of logical slots> picks the applications that
+// also get the attention/MoE detail (default 0,6,17,23,24,36,47 - the prelude's first, the loop core's first and
+// last, the post-loop's first and last, and both later passes' first and last).  Every application writes l_in and
+// l_out, whatever the slot list says.
+//
+// Each tensor is a raw little-endian f32 file, row-major [rows][cols], rows = channels and cols = tokens, named
+// <dir>/<ll>_<what>.f32 with `ll` the logical slot; <dir>/index.txt lists "name rows cols" in write order, so a
+// comparator never has to guess a shape.  The prompt's ids go to <dir>/ids.i32, one int32 row.
+// `memtools/inkling/ink2_forward.py --dump=<dir>` writes the same names and layout from NumPy.
+//
+// Default off.  With the switch unset the forward pays one predictable branch per application and nothing else; with
+// it on the math is untouched (every write is a copy of a value the forward already has).
+struct TDump {
+    bool on = false;            ///< the switch is set (parsed once, from the environment)
+    bool live = false;          ///< inside the forward being dumped
+    bool done = false;          ///< that forward has finished; a second one is not dumped
+    std::string dir;
+    std::vector<char> detail;   ///< per logical slot: also write the detail tensors for this application
+    std::FILE* index = nullptr;
+    int nt = 0;                 ///< tokens in the dumped forward
+    int64_t base = 0;           ///< absolute position of its first token
+
+    /// the detail tensors of logical slot `il` are wanted
+    bool want(int il) const { return live && il >= 0 && (size_t) il < detail.size() && detail[(size_t) il] != 0; }
+
+    /// a file name for logical slot `il` with suffix `what` ("l_in", "Q", ...), zero padded so a directory sorts
+    static std::string name(int il, const char* what) {
+        char b[48];
+        std::snprintf(b, sizeof b, "%02d_%s", il, what);
+        return b;
+    }
+
+    void begin(const std::vector<int>& ids, int64_t base_pos);
+    void end();
+    void put(const std::string& n, const M& m) { putf(n, m.r, m.c, m.a.data()); }
+    void putf(const std::string& n, int rows, int cols, const float* a);
+    void puti(const std::string& n, int rows, int cols, const int* a);
+    /// parse STRATA_INK2_DUMP_TENSORS / STRATA_INK2_DUMP / STRATA_INK2_DUMP_SLOTS; idempotent
+    void open_env();
+};
+
+inline TDump g_dump;
+
+inline bool is_dir_path(const std::string& p) {
+#if defined(_WIN32)
+    struct _stat st;
+    return _stat(p.c_str(), &st) == 0 && (st.st_mode & _S_IFDIR) != 0;
+#else
+    struct stat st;
+    return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+
+inline void make_dir_path(const std::string& p) {
+#if defined(_WIN32)
+    _mkdir(p.c_str());
+#else
+    mkdir(p.c_str(), 0777);
+#endif
+}
+
+inline void TDump::open_env() {
+    if (on) return;
+    const char* tens = std::getenv("STRATA_INK2_DUMP_TENSORS");
+    if (!tens || !*tens) {
+        // the MR-0b switch also answers to STRATA_INK2_DUMP when that names an existing directory (its other use is a
+        // logits file name, which is a path that is not a directory)
+        const char* d = std::getenv("STRATA_INK2_DUMP");
+        if (d && *d && is_dir_path(d)) tens = d;
+    }
+    if (!tens || !*tens) return;
+    dir = tens;
+    make_dir_path(dir);
+    detail.assign((size_t) NLOG, 0);
+    const char* slots = std::getenv("STRATA_INK2_DUMP_SLOTS");
+    if (slots && *slots) {
+        for (const char* p = slots; *p;) {
+            char* e = nullptr;
+            const long v = std::strtol(p, &e, 10);
+            if (e == p) break;
+            if (v >= 0 && v < NLOG) detail[(size_t) v] = 1;
+            p = (*e == ',') ? e + 1 : e;
+        }
+    } else {
+        for (int s : {0, 6, 17, 23, 24, 36, 47}) detail[(size_t) s] = 1;
+    }
+    on = true;
+    std::fprintf(stderr, "ink2: intermediate tensor dumps to %s (slots", dir.c_str());
+    for (int i = 0; i < NLOG; ++i)
+        if (detail[(size_t) i]) std::fprintf(stderr, " %d", i);
+    std::fprintf(stderr, ")\n");
+}
+
+inline void TDump::begin(const std::vector<int>& ids, int64_t base_pos) {
+    if (!on || done) return;
+    live = true;
+    nt = (int) ids.size();
+    base = base_pos;
+    index = std::fopen((dir + "/index.txt").c_str(), "wb");
+    if (!index) std::fprintf(stderr, "ink2: cannot write %s/index.txt (%s)\n", dir.c_str(), std::strerror(errno));
+    std::vector<int> i32(ids.begin(), ids.end());
+    puti("ids", 1, nt, i32.data());
+    char hdr[64];
+    std::snprintf(hdr, sizeof hdr, "# base %lld tokens %d", (long long) base, nt);
+    if (index) std::fprintf(index, "%s\n", hdr);
+}
+
+inline void TDump::end() {
+    if (!live) return;
+    live = false;
+    done = true;
+    if (index) std::fclose(index);
+    index = nullptr;
+}
+
+inline void TDump::putf(const std::string& n, int rows, int cols, const float* a) {
+    if (!live) return;
+    const std::string p = dir + "/" + n + ".f32";
+    std::FILE* f = std::fopen(p.c_str(), "wb");
+    if (!f) {
+        std::fprintf(stderr, "ink2: cannot write %s (%s)\n", p.c_str(), std::strerror(errno));
+        return;
+    }
+    const size_t got = std::fwrite(a, sizeof(float), (size_t) rows * (size_t) cols, f);
+    std::fclose(f);
+    if (got != (size_t) rows * (size_t) cols) std::fprintf(stderr, "ink2: short write to %s\n", p.c_str());
+    if (index) std::fprintf(index, "%s %d %d\n", n.c_str(), rows, cols);
+}
+
+inline void TDump::puti(const std::string& n, int rows, int cols, const int* a) {
+    if (!live) return;
+    const std::string p = dir + "/" + n + ".i32";
+    std::FILE* f = std::fopen(p.c_str(), "wb");
+    if (!f) {
+        std::fprintf(stderr, "ink2: cannot write %s (%s)\n", p.c_str(), std::strerror(errno));
+        return;
+    }
+    std::fwrite(a, sizeof(int), (size_t) rows * (size_t) cols, f);
+    std::fclose(f);
+    if (index) std::fprintf(index, "%s.i32 %d %d\n", n.c_str(), rows, cols);
+}
+
 
 int thread_count() {
     static const int n = (int) std::max(1u, std::thread::hardware_concurrency());
@@ -604,6 +764,8 @@ M run_layer(Ctx& c, int il, int ip, const M& cur, std::vector<M>& bank, const M*
     const Block& b = c.blocks[(size_t) phys];
     const int nt = cur.c;
     const M inpSA = cur;
+    const bool det = g_dump.want(il);
+    if (g_dump.live) g_dump.put(TDump::name(il, "l_in"), inpSA);
     c.src.clear_experts();
 
     M inputs[3] = {cur, cur, cur};
@@ -617,8 +779,29 @@ M run_layer(Ctx& c, int il, int ip, const M& cur, std::vector<M>& bank, const M*
                 for (int t = 0; t < nt; ++t) part(i, t) = mixed(row * NE + i, t);
             inputs[j] = std::move(part);
         }
+        if (det) {
+            // the pre-control inputs of the three attention streams, so a bank or a message defect is separable
+            M pre(3 * NE, nt);
+            for (int j = 0; j < 3; ++j)
+                for (int i = 0; i < NE; ++i)
+                    for (int t = 0; t < nt; ++t) pre(j * NE + i, t) = inputs[j](i, t);
+            g_dump.put(TDump::name(il, "mix_attn"), pre);
+        }
     }
     if (messages) {
+        if (det) {
+            g_dump.put(TDump::name(il, "messages"), *messages);
+            M post(3 * NE, nt);
+            for (int j = 0; j < 3; ++j) {
+                M msg(NE, nt);
+                for (int i = 0; i < NE; ++i)
+                    for (int t = 0; t < nt; ++t) msg(i, t) = (*messages)(j * NE + i, t);
+                const M ctl = control(inputs[j], msg, b.ctrl_down[j], b.ctrl_gain[j], b.ctrl_forget[j]);
+                for (int i = 0; i < NE; ++i)
+                    for (int t = 0; t < nt; ++t) post(j * NE + i, t) = ctl(i, t);
+            }
+            g_dump.put(TDump::name(il, "ctrl_attn"), post);
+        }
         static const char* names[4] = {"attn_", "k_", "v_", "mlp_"};
         (void) names;
         for (int j = 0; j < 3; ++j) {
@@ -646,6 +829,7 @@ M run_layer(Ctx& c, int il, int ip, const M& cur, std::vector<M>& bank, const M*
 
     M Q = mul(b.q, xi[0]);
     l2clip_rows(Q, HD, &b.qclip, QKCLIP);
+    if (det) g_dump.put(TDump::name(il, "Q"), Q);
     const M Pk = mul(b.k, xi[1]), Pv = mul(b.v, xi[2]);
     M K, V;
     if (b.swa) {
@@ -657,6 +841,7 @@ M run_layer(Ctx& c, int il, int ip, const M& cur, std::vector<M>& bank, const M*
         V = conv_dynamic(Pv, b.vconv, dv);
     }
     l2clip_rows(K, HD, nullptr, QKCLIP);
+    if (det) g_dump.put(TDump::name(il, "K"), K);
     for (int t = 0; t < nt; ++t)
         for (int h = 0; h < NKVH; ++h) {
             float ss = 0.0f;
@@ -664,8 +849,10 @@ M run_layer(Ctx& c, int il, int ip, const M& cur, std::vector<M>& bank, const M*
             const float inv = 1.0f / std::sqrt(ss / (float) HD + EPS);
             for (int d = 0; d < HD; ++d) V(h * HD + d, t) *= inv;
         }
+    if (det) g_dump.put(TDump::name(il, "V"), V);
     M R = mul(b.rel, xi[0]);
     l2clip_rows(R, RELLEN, &b.relclip, RELCLIP);
+    if (det) g_dump.put(TDump::name(il, "R"), R);
 
     const M sink = mul(b.sink, xi[0]);
     M attn(NHEADS * HD, nt);
@@ -699,7 +886,9 @@ M run_layer(Ctx& c, int il, int ip, const M& cur, std::vector<M>& bank, const M*
     const M ag = mul(b.gate, xi[0]);
     for (int i = 0; i < attn.r; ++i)
         for (int t = 0; t < nt; ++t) attn(i, t) *= sig_(ag(i, t));
+    if (det) g_dump.put(TDump::name(il, "attn"), attn);
     M post = conv_static(mul(b.out, attn), b.postconv);
+    if (det) g_dump.put(TDump::name(il, "attn_post"), post);
     const bool group_start = (ip % 6 == 0);
     if (group_start) {
         bank.push_back(inpSA);                               // the bank records each block-start stream
@@ -720,6 +909,7 @@ M run_layer(Ctx& c, int il, int ip, const M& cur, std::vector<M>& bank, const M*
 
     const std::string p = "blk." + std::to_string(phys) + ".";
     const M logits = mul(b.router, cur2);
+    if (det) g_dump.put(TDump::name(il, "router"), logits);
     const std::vector<float>& bias = c.src.V(p + "exp_probs_b.bias");
     const bool has_gu_s = c.src.has(p + "ffn_gate_up_exps.scale");
     const bool has_dn_s = c.src.has(p + "ffn_down_exps.scale");
@@ -728,6 +918,9 @@ M run_layer(Ctx& c, int il, int ip, const M& cur, std::vector<M>& bank, const M*
 
     M moe(NE, nt);
     std::vector<int> order((size_t) NEXP);
+    std::vector<int> d_ids;                     // MR-0b: the chosen experts and their weights, [TOPK][nt]
+    std::vector<float> d_w;
+    if (det) { d_ids.assign((size_t) TOPK * nt, 0); d_w.assign((size_t) TOPK * nt, 0.0f); }
     for (int t = 0; t < nt; ++t) {
         std::vector<float> pr((size_t) NEXP), pb((size_t) NEXP);
         for (int e = 0; e < NEXP; ++e) {
@@ -745,6 +938,7 @@ M run_layer(Ctx& c, int il, int ip, const M& cur, std::vector<M>& bank, const M*
         for (int r = 0; r < TOPK; ++r) {
             const int e = order[(size_t) r];
             const float w = pr[(size_t) e] / denom * WSCALE;
+            if (det) { d_ids[(size_t) r * nt + t] = e; d_w[(size_t) r * nt + t] = w; }
             const M& gu = c.src.E(p + "ffn_gate_up_exps.weight", e);
             std::vector<float> g((size_t) gu.r, 0.0f);
             for (int o = 0; o < gu.r; ++o) {
@@ -773,17 +967,47 @@ M run_layer(Ctx& c, int il, int ip, const M& cur, std::vector<M>& bank, const M*
         for (int i = 0; i < NE; ++i) moe(i, t) = (float) acc[(size_t) i];
     }
 
+    if (det) {
+        g_dump.puti(TDump::name(il, "topk"), TOPK, nt, d_ids.data());
+        g_dump.putf(TDump::name(il, "weights"), TOPK, nt, d_w.data());
+        g_dump.put(TDump::name(il, "moe"), moe);
+        g_dump.put(TDump::name(il, "ffn_inp"), ffn_inp);
+    }
     const M ffn_out = conv_static(moe, b.ffnpostconv);
+    if (det) g_dump.put(TDump::name(il, "ffn_out"), ffn_out);
     M res(NE, nt);
     for (int i = 0; i < NE; ++i)
         for (int t = 0; t < nt; ++t) res(i, t) = ffn_inp(i, t) + ffn_out(i, t);
+    if (g_dump.live) g_dump.put(TDump::name(il, "l_out"), res);
     return res;
 }
 
-/// the whole model for one prompt: prelude 0..5, core pass 0 (6..17), passes 1-2 (slots 24..47), then
-/// blocks 18..23, then the output mix, the norm, the head and the softcap.  Returns the last token's logits.
-std::vector<float> forward_ctx(Ctx& c, const std::vector<int>& ids) {
+/// the output head over the last `cols` columns of `normed`, ascending column order, softcapped: appends
+/// cols*N_VOCAB_UNPADDED floats to `out`.  One column is what a decode row is; the replay's whole-column dump
+/// (MR-6's oracle) asks for more, and column j is the last row of a forward over the first j+1 tokens.
+void head_rows(Ctx& c, const M& normed, int cols, std::vector<float>& out) {
+    const int nt = normed.c;
+    cols = std::max(1, std::min(cols, nt));
+    std::vector<float> col((size_t) NE);
+    out.resize((size_t) cols * N_VOCAB_UNPADDED);
+    for (int j = nt - cols; j < nt; ++j) {
+        for (int i = 0; i < NE; ++i) col[(size_t) i] = normed(i, j);
+        float* row = &out[(size_t) (j - (nt - cols)) * N_VOCAB_UNPADDED];
+        for (int o = 0; o < N_VOCAB_UNPADDED; ++o) {
+            const float x = c.src.row_dot(c.path_head, o, col.data());
+            row[o] = SOFTCAP * std::tanh(x / SOFTCAP);
+        }
+    }
+}
+
+/// the whole model for one prompt: prelude 0..5, core pass 0 (6..17), passes 1-2 (slots 24..47), then blocks 18..23,
+/// then the output mix, the norm, the head and the softcap.  The whole-sequence replay of a prompt is the permanent
+/// correctness reference.  `logit_cols` = 1 is the decode row; the MR-6 oracle dumps more columns of a longer
+/// forward, because column j of it is the last row of a forward over the first j+1 tokens (the forward is causal).
+std::vector<float> forward_ctx(Ctx& c, const std::vector<int>& ids, int logit_cols = 1) {
     const int nt = (int) ids.size();
+    g_dump.open_env();                                   // MR-0b: a no-op unless the dump switch is set
+    g_dump.begin(ids, 0);
 
     M cur(NE, nt);
     std::vector<float> row((size_t) NE);
@@ -791,7 +1015,9 @@ std::vector<float> forward_ctx(Ctx& c, const std::vector<int>& ids) {
         c.src.emb_row(c.path_emb, ids[(size_t) t], row.data());
         for (int i = 0; i < NE; ++i) cur(i, t) = row[(size_t) i];
     }
+    if (g_dump.live) g_dump.put("emb", cur);
     cur = rmsnorm(cur, c.tok_norm);
+    if (g_dump.live) g_dump.put("tok_norm", cur);
 
     std::vector<M> bank;
     for (int il = 0; il < CORE0; ++il) cur = run_layer(c, il, il, cur, bank, nullptr);
@@ -821,14 +1047,19 @@ std::vector<float> forward_ctx(Ctx& c, const std::vector<int>& ids) {
     for (int il = CORE1; il < NPHYS; ++il) cur = run_layer(c, il, il, cur, bank, nullptr);
 
     const M mixed = mix_states(bank, cur, c.out_res_q, 1);
+    if (g_dump.live) g_dump.put("out_mixed", mixed);
     const M normed = rmsnorm(mixed, c.out_norm);
+    if (g_dump.live) g_dump.put("out_normed", normed);
 
-    std::vector<float> logits((size_t) N_VOCAB_UNPADDED);
-    std::vector<float> col((size_t) NE);
-    for (int i = 0; i < NE; ++i) col[(size_t) i] = normed(i, nt - 1);
-    for (int o = 0; o < N_VOCAB_UNPADDED; ++o) {
-        const float x = c.src.row_dot(c.path_head, o, col.data());
-        logits[(size_t) o] = SOFTCAP * std::tanh(x / SOFTCAP);
+    std::vector<float> logits;
+    head_rows(c, normed, logit_cols, logits);
+    if (g_dump.live) {
+        // one row per vocabulary entry, one column per token: the same layout as every other tensor here
+        std::vector<float> tr((size_t) logit_cols * N_VOCAB_UNPADDED);
+        for (int j = 0; j < logit_cols; ++j)
+            for (int o = 0; o < N_VOCAB_UNPADDED; ++o) tr[(size_t) o * logit_cols + j] = logits[(size_t) j * N_VOCAB_UNPADDED + o];
+        g_dump.putf("logits", N_VOCAB_UNPADDED, logit_cols, tr.data());
+        g_dump.end();
     }
     return logits;
 }
