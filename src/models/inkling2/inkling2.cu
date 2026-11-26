@@ -398,7 +398,7 @@ M mix_states(const std::vector<M>& bank, const M& cur, const M& query, int nq) {
                 sc[(size_t) d] = acc / std::sqrt((double) e);
                 mx = std::max(mx, sc[(size_t) d]);
             }
-            double den = std::exp(-mx);                                    // the zero sink of the mix
+            double den = 0.0;                                              // no virtual zero sink on the depth axis
             for (double v : sc) den += std::exp(v - mx);
             for (int i = 0; i < e; ++i) {
                 double acc = 0.0;
