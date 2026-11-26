@@ -1,4 +1,3 @@
-// src/models/inkling2/inkling2.cu - Inkling 2 Mini (GGUF architecture inkling2), moved verbatim out of
 // src/qwen35/q36_engine.cu by MR-5.
 //
 // Three parts, in the order the old file had them:
@@ -33,6 +32,7 @@
 #include "strata/models/inkling2.hpp"     // inkling2_open
 #include "strata/runtime/backend.hpp"
 #include "strata/runtime/cli.hpp"         // runtime::model_path
+#include "strata/runtime/driver.hpp"      // runtime::has_flag
 #include "memory/detail.hpp"              // CK
 #include "models/inkling2/inkling2.hpp"
 #include "models/model_types.hpp"
@@ -692,6 +692,14 @@ struct Block {
         sink = s.W(p + "attn_sink_proj.weight");
         rel = s.W(p + "attn_rel.weight");
         relbias = s.W(p + "attn_rel_bias.weight");
+        // the file's table has RELEXT rows; a distance of RELEXT or more clamps to a padded row of zeros (llama.cpp
+        // pads the table by one row: ggml_pad(..., 0, 1)).  Without it, row == RELEXT reads one row past the end.
+        {
+            M padded(relbias.r + 1, relbias.c);
+            for (int r = 0; r < relbias.r; ++r)
+                for (int c = 0; c < relbias.c; ++c) padded(r, c) = relbias(r, c);
+            relbias = std::move(padded);
+        }
         relclip = s.W(p + "attn_rel_clip.weight");
         kconv = s.W(p + "attn_k_conv.weight");
         vconv = s.W(p + "attn_v_conv.weight");
@@ -758,8 +766,174 @@ struct Ctx {
     }
 };
 
-/// one application of a layer; `il` is the cache slot (weights from layer_phys), `ip` the logical index
-M run_layer(Ctx& c, int il, int ip, const M& cur, std::vector<M>& bank, const M* messages) {
+// =====================================================================================================
+// MR-6: per-application decode state, so a decode step costs one token instead of the whole sequence.
+//
+// The replay above is O(n) per token because it re-runs every application over the whole prefix.  What a token
+// actually needs from the past is small, and it is the same list for all 48 applications:
+//
+//   * the attention K/V of the tokens still in reach - the last 1,024 on a sliding-window application (40 of the
+//     48 slots), everything on a full-attention one (8 slots: logical 5, 11, 17, 23, 29, 35, 41 and 47, i.e. the
+//     applications whose weight block is a full-attention one);
+//   * the last NCONV-1 inputs of each of the four short convolutions (K pre-conv, V pre-conv, the attention output
+//     before attn_post_conv, and the MoE output before ffn_post_conv), each independent per slot.
+//
+// Everything else is token-local by construction and needs no state: the depth bank is rebuilt from this token's
+// own streams, the cross-pass messages are mixed from this token's own pass outputs, and the relative-position
+// bias is a function of the distance only.  So a Session is 48 SlotStates plus the weights.
+//
+// Parity: the arithmetic below is the replay's, one column at a time and in the same order (same double
+// accumulators over the same key order, same convolution tap order), which is what makes the two agree bitwise.
+// =====================================================================================================
+
+/// the sliding window of a local application, and the number of tokens a full-attention one appends
+constexpr int WINDOW = RELEXT;
+
+/// one application's short-convolution history: the previous NCONV-1 columns, most recent first
+struct Hist {
+    std::vector<std::vector<float>> prev;   ///< [NCONV-1] columns of `rows` floats
+    int filled = 0;                         ///< how many of them are real tokens (the rest are not added at all)
+
+    void init(int rows) {
+        prev.assign((size_t) (NCONV - 1), std::vector<float>((size_t) rows, 0.0f));
+        filled = 0;
+    }
+    /// the column `lag` tokens back (lag >= 1); only valid while lag <= filled
+    const float* back(int lag) const { return prev[(size_t) (lag - 1)].data(); }
+    void push(const float* col, int rows) {
+        // rotate by copy, not move: prev[0] is written next, and a moved-from vector has no storage.
+        // prev has NCONV-1 slots, so the last shift is from index NCONV-3 into NCONV-2.
+        for (int i = NCONV - 3; i >= 0; --i)
+            std::copy(prev[(size_t) i].begin(), prev[(size_t) i].begin() + rows, prev[(size_t) i + 1].begin());
+        std::copy(col, col + rows, prev[0].begin());
+        if (filled < NCONV - 1) ++filled;
+    }
+};
+
+/// one logical slot's decode state: its KV cache and its four conv histories
+struct SlotState {
+    bool swa = true;
+    int cap = 0;                 ///< ring size (WINDOW) on a local slot; grows with the sequence on a full one
+    int n = 0;                   ///< tokens stored (on a ring this keeps counting past cap: it wrapped)
+    int n0 = 0;                  ///< a batched prefill records from this position on
+    std::vector<float> ck, cv;   ///< [cap][KVROW]
+    Hist hk, hv, hp, hm;         ///< K pre-conv, V pre-conv, attn-out pre-conv, MoE pre-conv
+
+    void init(bool sliding) {
+        swa = sliding;
+        cap = swa ? WINDOW : 0;
+        n = 0;
+        ck.assign((size_t) cap * KVROW, 0.0f);
+        cv.assign((size_t) cap * KVROW, 0.0f);
+        hk.init(KVROW);
+        hv.init(KVROW);
+        hp.init(NE);
+        hm.init(NE);
+    }
+
+    /// make room for the token at `pos` (a local slot already has it: its ring is exactly the window)
+    void reserve(int pos) {
+        if (swa || pos < cap) return;
+        int want = cap ? cap : 256;
+        while (want <= pos) want *= 2;
+        ck.resize((size_t) want * KVROW, 0.0f);
+        cv.resize((size_t) want * KVROW, 0.0f);
+        cap = want;
+    }
+
+    int at(int pos) const { return swa ? (pos % WINDOW) : pos; }
+
+    /// the K/V column of `pos`, as the replay stores them (already clipped and V-normalized)
+    float* kcol(int pos) { return &ck[(size_t) at(pos) * KVROW]; }
+    float* vcol(int pos) { return &cv[(size_t) at(pos) * KVROW]; }
+
+    void clear() {
+        std::fill(ck.begin(), ck.end(), 0.0f);
+        std::fill(cv.begin(), cv.end(), 0.0f);
+        n = 0;
+        hk.init(KVROW);
+        hv.init(KVROW);
+        hp.init(NE);
+        hm.init(NE);
+    }
+};
+
+/// one token of the static short conv, from the current column plus the history (the replay's tap order)
+M conv_static_1(const M& X, const M& w, const Hist& h) {
+    M Y(X.r, 1);
+    for (int i = 0; i < X.r; ++i) {
+        float acc = X(i, 0);
+        for (int k = 0; k < NCONV; ++k) {
+            const int lag = NCONV - 1 - k;                 // k = NCONV-1 is the current token
+            if (lag == 0) acc += w(i, k) * X(i, 0);
+            else if (lag <= h.filled) acc += w(i, k) * h.back(lag)[i];
+        }
+        Y(i, 0) = acc / std::sqrt((float) NCONV + 1.0f);
+    }
+    return Y;
+}
+
+/// one token of the full-attention conv: static taps plus the input-dependent ones, same residual
+M conv_dynamic_1(const M& P, const M& w, const M& dyn, const Hist& h) {
+    M Y(P.r, 1);
+    const int per_head = P.r / NKVH;
+    for (int i = 0; i < P.r; ++i) {
+        float acc = P(i, 0);
+        for (int k = 0; k < NCONV; ++k) {
+            const int lag = NCONV - 1 - k;
+            if (lag == 0) acc += w(i, k) * P(i, 0);
+            else if (lag <= h.filled) acc += w(i, k) * h.back(lag)[i];
+        }
+        const int head = i / per_head;
+        for (int lag = 0; lag < NCONV; ++lag) {
+            if (lag == 0) acc += dyn(lag + NCONV * head, 0) * P(i, 0);
+            else if (lag <= h.filled) acc += dyn(lag + NCONV * head, 0) * h.back(lag)[i];
+        }
+        Y(i, 0) = acc / std::sqrt(2.0f * NCONV + 1.0f);
+    }
+    return Y;
+}
+
+/// attention for one token over the slot's cache: the replay's softmax, with the virtual zero-logit sink and the
+/// double accumulators kept in the same order (j from `lo` up), so the two paths agree bitwise
+M attend_cached(const Block& b, const SlotState& st, int pos, const M& Q, const M& R, const M& sink) {
+    M attn(NHEADS * HD, 1);
+    const int lo = b.swa ? std::max(0, pos - RELEXT + 1) : 0;
+    const int n_k = pos - lo + 1;
+    std::vector<double> sc((size_t) n_k);
+    for (int h = 0; h < NHEADS; ++h) {
+        const int kvh = h / (NHEADS / NKVH);
+        double mx = 0.0;
+        for (int j = lo; j <= pos; ++j) {
+            const float* kc = st.swa ? &st.ck[(size_t) (j % WINDOW) * KVROW] : &st.ck[(size_t) j * KVROW];
+            double dot = 0.0;
+            for (int d = 0; d < HD; ++d) dot += (double) Q(h * HD + d, 0) * (double) kc[kvh * HD + d];
+            const int dist = pos - j;
+            const int row = (dist >= 0 && dist < RELEXT) ? dist : RELEXT;
+            double bias = 0.0;
+            for (int r = 0; r < RELLEN; ++r) bias += (double) b.relbias(row, r) * (double) R(h * RELLEN + r, 0);
+            sc[(size_t) (j - lo)] = dot / std::sqrt((double) HD) + bias - (double) sink(h, 0);
+            mx = std::max(mx, sc[(size_t) (j - lo)]);
+        }
+        double den = std::exp(-mx);                       // the virtual zero-logit sink
+        for (double v : sc) den += std::exp(v - mx);
+        for (int d = 0; d < HD; ++d) {
+            double acc = 0.0;
+            for (int j = lo; j <= pos; ++j) {
+                const float* vc = st.swa ? &st.cv[(size_t) (j % WINDOW) * KVROW] : &st.cv[(size_t) j * KVROW];
+                acc += std::exp(sc[(size_t) (j - lo)] - mx) * (double) vc[kvh * HD + d];
+            }
+            attn(h * HD + d, 0) = (float) (acc / den);
+        }
+    }
+    return attn;
+}
+
+/// one application of a layer; `il` is the cache slot (weights from layer_phys), `ip` the logical index.
+/// `rec` (optional) also records this application's K/V and conv history into a decode slot, which is how a batched
+/// prefill leaves the state exactly where the token path would have left it (the dequantized expert slices are then
+/// reused across the whole prompt instead of thrown away per token).
+M run_layer(Ctx& c, int il, int ip, const M& cur, std::vector<M>& bank, const M* messages, SlotState* rec = nullptr) {
     const int phys = il < NPHYS ? il : CORE0 + (il - NPHYS) % (CORE1 - CORE0);
     const Block& b = c.blocks[(size_t) phys];
     const int nt = cur.c;
@@ -887,7 +1061,8 @@ M run_layer(Ctx& c, int il, int ip, const M& cur, std::vector<M>& bank, const M*
     for (int i = 0; i < attn.r; ++i)
         for (int t = 0; t < nt; ++t) attn(i, t) *= sig_(ag(i, t));
     if (det) g_dump.put(TDump::name(il, "attn"), attn);
-    M post = conv_static(mul(b.out, attn), b.postconv);
+    const M wo = mul(b.out, attn);
+    M post = conv_static(wo, b.postconv);
     if (det) g_dump.put(TDump::name(il, "attn_post"), post);
     const bool group_start = (ip % 6 == 0);
     if (group_start) {
@@ -979,7 +1154,390 @@ M run_layer(Ctx& c, int il, int ip, const M& cur, std::vector<M>& bank, const M*
     for (int i = 0; i < NE; ++i)
         for (int t = 0; t < nt; ++t) res(i, t) = ffn_inp(i, t) + ffn_out(i, t);
     if (g_dump.live) g_dump.put(TDump::name(il, "l_out"), res);
+    if (rec) {
+        // the same state the token path stores, for the whole prompt at once: each position's K/V into the ring (or
+        // the growable full-attention cache), and the four conv histories left holding the last NCONV-1 columns
+        const int nt = res.c;
+        rec->reserve((int) rec->n0 + nt - 1);
+        std::vector<float> col((size_t) std::max(KVROW, NE));
+        for (int t = 0; t < nt; ++t) {
+            const int pos = (int) rec->n0 + t;
+            for (int i = 0; i < KVROW; ++i) col[(size_t) i] = K(i, t);
+            std::memcpy(rec->kcol(pos), col.data(), sizeof(float) * (size_t) KVROW);
+            for (int i = 0; i < KVROW; ++i) col[(size_t) i] = V(i, t);
+            std::memcpy(rec->vcol(pos), col.data(), sizeof(float) * (size_t) KVROW);
+        }
+        rec->n = (int) rec->n0 + nt;
+        // the histories must end as if the last NCONV-1 tokens had been pushed through the token path
+        auto keep = [&](Hist& h, const M& src, int rows) {
+            const int n = std::min(NCONV - 1, nt);
+            for (int t = nt - n; t < nt; ++t) {
+                for (int i = 0; i < rows; ++i) col[(size_t) i] = src(i, t);
+                h.push(col.data(), rows);
+            }
+        };
+        keep(rec->hk, Pk, KVROW);
+        keep(rec->hv, Pv, KVROW);
+        keep(rec->hp, wo, NE);
+        keep(rec->hm, moe, NE);
+    }
     return res;
+}
+
+/// One token of one application, with state.  This is `run_layer` column by column: the same order of operations, the
+/// same double accumulators, the same tap order, so the result is bitwise the replay's.  `pos` is the token's absolute
+/// position (the replay's column index); `st` is this slot's cache and conv history.  The depth bank is appended
+/// here exactly where the replay appends it (`ip % 6 == 0`).
+M run_layer_1(Ctx& c, int il, int ip, int pos, const M& cur, std::vector<M>& bank, const M* messages,
+              SlotState& st) {
+    const int phys = il < NPHYS ? il : CORE0 + (il - NPHYS) % (CORE1 - CORE0);
+    const Block& b = c.blocks[(size_t) phys];
+    const M inpSA = cur;
+    const bool det = g_dump.want(il);
+    if (g_dump.live) g_dump.put(TDump::name(il, "l_in"), inpSA);
+    c.src.clear_experts();
+
+    M inputs[3] = {cur, cur, cur};
+    if (ip > 0) {
+        const int nq = b.swa ? 1 : 3;
+        const M mixed = mix_states(bank, cur, b.resq, nq);
+        for (int j = 0; j < 3; ++j) {
+            M part(NE, 1);
+            const int row = b.swa ? 0 : j;
+            for (int i = 0; i < NE; ++i) part(i, 0) = mixed(row * NE + i, 0);
+            inputs[j] = std::move(part);
+        }
+        if (det) {
+            M pre(3 * NE, 1);
+            for (int j = 0; j < 3; ++j)
+                for (int i = 0; i < NE; ++i) pre(j * NE + i, 0) = inputs[j](i, 0);
+            g_dump.put(TDump::name(il, "mix_attn"), pre);
+        }
+    }
+    if (messages) {
+        if (det) {
+            g_dump.put(TDump::name(il, "messages"), *messages);
+            M post(3 * NE, 1);
+            for (int j = 0; j < 3; ++j) {
+                M msg(NE, 1);
+                for (int i = 0; i < NE; ++i) msg(i, 0) = (*messages)(j * NE + i, 0);
+                const M ctl = control(inputs[j], msg, b.ctrl_down[j], b.ctrl_gain[j], b.ctrl_forget[j]);
+                for (int i = 0; i < NE; ++i) post(j * NE + i, 0) = ctl(i, 0);
+            }
+            g_dump.put(TDump::name(il, "ctrl_attn"), post);
+        }
+        for (int j = 0; j < 3; ++j) {
+            M msg(NE, 1);
+            for (int i = 0; i < NE; ++i) msg(i, 0) = (*messages)(j * NE + i, 0);
+            inputs[j] = control(inputs[j], msg, b.ctrl_down[j], b.ctrl_gain[j], b.ctrl_forget[j]);
+        }
+    }
+
+    M xi[3];
+    if (b.swa) {
+        if (messages) {
+            for (int j = 0; j < 3; ++j) xi[j] = rmsnorm(inputs[j], b.attn_norm);
+        } else {
+            xi[0] = rmsnorm(inputs[0], b.attn_norm);
+            xi[1] = xi[0];
+            xi[2] = xi[0];
+        }
+    } else {
+        xi[0] = rmsnorm(inputs[0], b.qn);
+        xi[1] = rmsnorm(inputs[1], b.kn);
+        xi[2] = rmsnorm(inputs[2], b.vn);
+    }
+
+    M Q = mul(b.q, xi[0]);
+    l2clip_rows(Q, HD, &b.qclip, QKCLIP);
+    if (det) g_dump.put(TDump::name(il, "Q"), Q);
+    const M Pk = mul(b.k, xi[1]), Pv = mul(b.v, xi[2]);
+    M K, V;
+    if (b.swa) {
+        K = conv_static_1(Pk, b.kconv, st.hk);
+        V = conv_static_1(Pv, b.vconv, st.hv);
+    } else {
+        const M dk = mul(b.kconvp, xi[1]), dv = mul(b.vconvp, xi[2]);
+        K = conv_dynamic_1(Pk, b.kconv, dk, st.hk);
+        V = conv_dynamic_1(Pv, b.vconv, dv, st.hv);
+    }
+    l2clip_rows(K, HD, nullptr, QKCLIP);
+    if (det) g_dump.put(TDump::name(il, "K"), K);
+    for (int h = 0; h < NKVH; ++h) {
+        float ss = 0.0f;
+        for (int d = 0; d < HD; ++d) ss += V(h * HD + d, 0) * V(h * HD + d, 0);
+        const float inv = 1.0f / std::sqrt(ss / (float) HD + EPS);
+        for (int d = 0; d < HD; ++d) V(h * HD + d, 0) *= inv;
+    }
+    if (det) g_dump.put(TDump::name(il, "V"), V);
+    M R = mul(b.rel, xi[0]);
+    l2clip_rows(R, RELLEN, &b.relclip, RELCLIP);
+    if (det) g_dump.put(TDump::name(il, "R"), R);
+
+    // this token's K/V into the slot's cache, at the position it belongs to (a local slot's ring overwrites the
+    // token 1,024 positions back, which is exactly the one that leaves the window)
+    st.reserve(pos);
+    std::memcpy(st.kcol(pos), K.a.data(), sizeof(float) * (size_t) KVROW);
+    std::memcpy(st.vcol(pos), V.a.data(), sizeof(float) * (size_t) KVROW);
+    st.n = std::max(st.n, pos + 1);
+
+    const M sink = mul(b.sink, xi[0]);
+    M attn = attend_cached(b, st, pos, Q, R, sink);
+
+    const M ag = mul(b.gate, xi[0]);
+    for (int i = 0; i < attn.r; ++i) attn(i, 0) *= sig_(ag(i, 0));
+    if (det) g_dump.put(TDump::name(il, "attn"), attn);
+    const M wo = mul(b.out, attn);
+    M post = conv_static_1(wo, b.postconv, st.hp);
+    if (det) g_dump.put(TDump::name(il, "attn_post"), post);
+    const bool group_start = (ip % 6 == 0);
+    if (group_start) {
+        bank.push_back(inpSA);
+    } else {
+        for (int i = 0; i < NE; ++i) post(i, 0) += inpSA(i, 0);
+    }
+    const M ffn_inp = post;
+
+    M cur2 = mix_states(bank, ffn_inp, b.ffnresq, 1);
+    if (messages) {
+        M msg(NE, 1);
+        for (int i = 0; i < NE; ++i) msg(i, 0) = (*messages)(3 * NE + i, 0);
+        cur2 = control(cur2, msg, b.ctrl_down[3], b.ctrl_gain[3], b.ctrl_forget[3]);
+    }
+    cur2 = rmsnorm(cur2, b.ffnnorm);
+
+    const std::string p = "blk." + std::to_string(phys) + ".";
+    const M logits = mul(b.router, cur2);
+    if (det) g_dump.put(TDump::name(il, "router"), logits);
+    const std::vector<float>& bias = c.src.V(p + "exp_probs_b.bias");
+    const bool has_gu_s = c.src.has(p + "ffn_gate_up_exps.scale");
+    const bool has_dn_s = c.src.has(p + "ffn_down_exps.scale");
+    const M* gu_s = has_gu_s ? &c.src.W(p + "ffn_gate_up_exps.scale") : nullptr;
+    const M* dn_s = has_dn_s ? &c.src.W(p + "ffn_down_exps.scale") : nullptr;
+
+    M moe(NE, 1);
+    std::vector<int> order((size_t) NEXP);
+    std::vector<int> d_ids;
+    std::vector<float> d_w;
+    if (det) { d_ids.assign((size_t) TOPK, 0); d_w.assign((size_t) TOPK, 0.0f); }
+    {
+        std::vector<float> pr((size_t) NEXP), pb((size_t) NEXP);
+        for (int e = 0; e < NEXP; ++e) {
+            pr[(size_t) e] = sig_(logits(e, 0));
+            pb[(size_t) e] = pr[(size_t) e] + bias[(size_t) e];
+        }
+        for (int e = 0; e < NEXP; ++e) order[(size_t) e] = e;
+        std::partial_sort(order.begin(), order.begin() + TOPK, order.end(),
+                          [&](int x, int y) { return pb[(size_t) x] > pb[(size_t) y]; });
+        float sum = 0.0f;
+        for (int r = 0; r < TOPK; ++r) sum += pr[(size_t) order[(size_t) r]];
+        const float denom = std::max(sum, 1e-20f);
+
+        std::vector<double> acc((size_t) NE, 0.0);
+        for (int r = 0; r < TOPK; ++r) {
+            const int e = order[(size_t) r];
+            const float w = pr[(size_t) e] / denom * WSCALE;
+            if (det) { d_ids[(size_t) r] = e; d_w[(size_t) r] = w; }
+            const M& gu = c.src.E(p + "ffn_gate_up_exps.weight", e);
+            std::vector<float> g((size_t) gu.r, 0.0f);
+            for (int o = 0; o < gu.r; ++o) {
+                double d2 = 0.0;
+                const float* row = &gu.a[(size_t) o * gu.c];
+                for (int k = 0; k < gu.c; ++k) d2 += (double) row[k] * (double) cur2(k, 0);
+                g[(size_t) o] = (float) d2;
+            }
+            if (gu_s) for (int o = 0; o < gu.r; ++o) g[(size_t) o] *= (*gu_s)(0, e);
+            std::vector<float> act((size_t) NFF);
+            for (int o = 0; o < NFF; ++o) {
+                const float gv = g[(size_t) o], uv = g[(size_t) (NFF + o)];
+                act[(size_t) o] = SITU_BETA * std::tanh(gv / SITU_BETA) * sig_(gv)
+                                * (SITU_LB * std::tanh(uv / SITU_LB));
+            }
+            const M& dn = c.src.E(p + "ffn_down_exps.weight", e);
+            for (int o = 0; o < dn.r; ++o) {
+                double d2 = 0.0;
+                const float* row = &dn.a[(size_t) o * dn.c];
+                for (int k = 0; k < dn.c; ++k) d2 += (double) row[k] * (double) act[(size_t) k];
+                float v = (float) d2;
+                if (dn_s) v *= (*dn_s)(0, e);
+                acc[(size_t) o] += (double) v * (double) w;
+            }
+        }
+        for (int i = 0; i < NE; ++i) moe(i, 0) = (float) acc[(size_t) i];
+    }
+
+    if (det) {
+        g_dump.puti(TDump::name(il, "topk"), TOPK, 1, d_ids.data());
+        g_dump.putf(TDump::name(il, "weights"), TOPK, 1, d_w.data());
+        g_dump.put(TDump::name(il, "moe"), moe);
+        g_dump.put(TDump::name(il, "ffn_inp"), ffn_inp);
+    }
+    const M ffn_out = conv_static_1(moe, b.ffnpostconv, st.hm);
+    if (det) g_dump.put(TDump::name(il, "ffn_out"), ffn_out);
+    M res(NE, 1);
+    for (int i = 0; i < NE; ++i) res(i, 0) = ffn_inp(i, 0) + ffn_out(i, 0);
+    if (g_dump.live) g_dump.put(TDump::name(il, "l_out"), res);
+
+    // push the four histories after the layer has consumed them: the replay's convs read x[t-k] of these same
+    // columns, so the next token sees exactly what it would have seen in a whole-sequence forward
+    st.hk.push(Pk.a.data(), KVROW);
+    st.hv.push(Pv.a.data(), KVROW);
+    st.hp.push(wo.a.data(), NE);
+    st.hm.push(moe.a.data(), NE);
+    return res;
+}
+
+void head_rows(Ctx& c, const M& normed, int cols, std::vector<float>& out);   // defined below
+
+/// A session's whole decode state: the 48 slot states, plus the previous pass's output (the `bank_out` the next pass
+/// mixes its messages against).  Nothing else survives a token: the depth banks and the cross-pass messages are built
+/// from the current token's own streams, which is what makes this the whole state.
+struct State {
+    SlotState slots[NLOG];
+    M pass_out;                    ///< the last pass's final stream (empty before the first pass of a sequence)
+    int64_t pos = 0;               ///< tokens in this state
+
+    void init() {
+        for (int il = 0; il < NLOG; ++il) {
+            const int phys = il < NPHYS ? il : CORE0 + (il - NPHYS) % (CORE1 - CORE0);
+            slots[(size_t) il].init(!(phys == 5 || phys == 11 || phys == 17 || phys == 23));
+        }
+        pos = 0;
+        reset_seq();
+    }
+
+    /// what a fresh sequence clears: the caches, the conv histories, the pass output.  The weights stay.
+    void reset_seq() {
+        for (auto& s : slots) s.clear();
+        pass_out = M();
+        pos = 0;
+    }
+};
+
+/// One token through the whole model with state: the replay's order (prelude, three loop passes, post-loop blocks,
+/// output mix, norm, head), one column at a time.  Appends to `st`.  Returns the softcapped logit row.
+void forward_one_token(Ctx& c, State& st, int tok, std::vector<float>& logits) {
+    const int pos = (int) st.pos;
+    g_dump.open_env();
+    if (pos == 0) {
+        std::vector<int> ids{(int) tok};
+        g_dump.begin(ids, 0);
+    }
+
+    M cur(NE, 1);
+    std::vector<float> row((size_t) NE);
+    c.src.emb_row(c.path_emb, tok, row.data());
+    for (int i = 0; i < NE; ++i) cur(i, 0) = row[(size_t) i];
+    if (g_dump.live) g_dump.put("emb", cur);
+    cur = rmsnorm(cur, c.tok_norm);
+    if (g_dump.live) g_dump.put("tok_norm", cur);
+
+    std::vector<M> bank;
+    for (int il = 0; il < CORE0; ++il) {
+        cur = run_layer_1(c, il, il, pos, cur, bank, nullptr, st.slots[(size_t) il]);
+    }
+
+    const M prelude = cur;
+    // the prelude's bank is what every later pass resets to: the streams pushed at ip 0 and ip 6 (slot 0 is the
+    // token-norm push at ip 0; ip 6 and ip 12 are the two after it).  run_layer pushes at ip % 6 == 0.
+    const std::vector<M> prelude_bank = bank;
+
+    for (int pass = 0; pass < NPASS; ++pass) {
+        std::vector<M> bank_prev;
+        M bank_out;
+        if (pass > 0) {
+            bank_prev.assign(bank.begin() + (long) prelude_bank.size() + 1, bank.end());
+            bank_out = st.pass_out;
+            cur = prelude;
+            bank = prelude_bank;
+        }
+        for (int ip = CORE0; ip < CORE1; ++ip) {
+            const int il = pass == 0 ? ip : NPHYS + (pass - 1) * (CORE1 - CORE0) + (ip - CORE0);
+            M messages;
+            const M* msg = nullptr;
+            if (pass > 0) {
+                // bank_prev is the earlier pass's blocks after the first core block (`l_in 6`, `l_in 12`), exactly what
+                // the replay's `bank_prev.assign(bank.begin() + prelude_bank.size() + 1, bank.end())` captures
+                messages = mix_states(bank_prev, bank_out, c.msg_query(ip), 4);
+                msg = &messages;
+            }
+            cur = run_layer_1(c, il, ip, pos, cur, bank, msg, st.slots[(size_t) il]);
+        }
+        // the next pass mixes its messages against this pass's final stream (`bank_out` in the replay)
+        st.pass_out = cur;
+    }
+
+    // the post-loop blocks run on the bank the loop left (the replay's order), then the output mix reads it
+    for (int il = CORE1; il < NPHYS; ++il) cur = run_layer_1(c, il, il, pos, cur, bank, nullptr, st.slots[(size_t) il]);
+
+    const M mixed = mix_states(bank, cur, c.out_res_q, 1);
+    if (g_dump.live) g_dump.put("out_mixed", mixed);
+    const M normed = rmsnorm(mixed, c.out_norm);
+    if (g_dump.live) g_dump.put("out_normed", normed);
+    head_rows(c, normed, 1, logits);
+    if (g_dump.live) {
+        std::vector<float> tr((size_t) N_VOCAB_UNPADDED, 0.0f);
+        for (int o = 0; o < N_VOCAB_UNPADDED; ++o) tr[(size_t) o] = logits[(size_t) o];
+        g_dump.putf("logits", N_VOCAB_UNPADDED, 1, tr.data());
+        g_dump.end();
+    }
+    ++st.pos;
+}
+
+/// Batched prefill with state recording: `forward_ctx`'s loop, plus each application leaving its K/V and conv
+/// history in `st`.  The prompt then costs the replay's price (the expert slices are dequantized once per layer for
+/// the whole chunk) and the session can go on token by token.
+void forward_prompt(Ctx& c, State& st, const std::vector<int>& ids, std::vector<float>& logits) {
+    const int nt = (int) ids.size();
+    const int base = (int) st.pos;
+    g_dump.open_env();
+    g_dump.begin(ids, 0);
+
+    M cur(NE, nt);
+    std::vector<float> row((size_t) NE);
+    for (int t = 0; t < nt; ++t) {
+        c.src.emb_row(c.path_emb, ids[(size_t) t], row.data());
+        for (int i = 0; i < NE; ++i) cur(i, t) = row[(size_t) i];
+    }
+    cur = rmsnorm(cur, c.tok_norm);
+
+    // every slot records starting at this prompt's first position
+    for (auto& s : st.slots) s.n0 = base;
+
+    std::vector<M> bank;
+    for (int il = 0; il < CORE0; ++il)
+        cur = run_layer(c, il, il, cur, bank, nullptr, &st.slots[(size_t) il]);
+
+    const M prelude = cur;
+    const std::vector<M> prelude_bank = bank;
+    M bank_out;
+    std::vector<M> bank_prev;
+    for (int pass = 0; pass < NPASS; ++pass) {
+        if (pass > 0) {
+            bank_prev.assign(bank.begin() + (long) prelude_bank.size() + 1, bank.end());
+            bank_out = cur;
+            cur = prelude;
+            bank = prelude_bank;
+        }
+        for (int ip = CORE0; ip < CORE1; ++ip) {
+            const int il = pass == 0 ? ip : NPHYS + (pass - 1) * (CORE1 - CORE0) + (ip - CORE0);
+            M messages;
+            const M* msg = nullptr;
+            if (pass > 0) {
+                messages = mix_states(bank_prev, bank_out, c.msg_query(ip), 4);
+                msg = &messages;
+            }
+            cur = run_layer(c, il, ip, cur, bank, msg, &st.slots[(size_t) il]);
+        }
+    }
+    for (int il = CORE1; il < NPHYS; ++il)
+        cur = run_layer(c, il, il, cur, bank, nullptr, &st.slots[(size_t) il]);
+
+    const M mixed = mix_states(bank, cur, c.out_res_q, 1);
+    const M normed = rmsnorm(mixed, c.out_norm);
+    head_rows(c, normed, 1, logits);
+    st.pos = base + nt;
+    g_dump.end();
 }
 
 /// the output head over the last `cols` columns of `normed`, ascending column order, softcapped: appends
@@ -1095,6 +1653,21 @@ int run_from_env(const strata::GgufModel& gm) {
         p = (*end == ',') ? end + 1 : end;
     }
     if (ids.empty()) return 0;
+    // MR-6's oracle: one whole-sequence forward over the given ids, every column dumped ([vocab][tokens], column j is
+    // the logits after consuming tokens 0..j - the forward is causal).  A gate over a 16-step decode then costs one
+    // forward instead of one per step, and each column is exactly what a re-forward of that prefix would produce.
+    if (const char* cols = std::getenv("STRATA_INK2_COLS")) {
+        Ctx c(gm);
+        c.load();
+        const std::vector<float> all = forward_ctx(c, ids, (int) ids.size());
+        FILE* f = std::fopen(cols, "wb");
+        if (!f) { std::fprintf(stderr, "ink2: cannot write %s\n", cols); return 1; }
+        const size_t n = std::fwrite(all.data(), sizeof(float), all.size(), f);
+        std::fclose(f);
+        std::fprintf(stderr, "ink2: %d tokens, %zu of %zu floats written to %s\n", (int) ids.size(), n, all.size(),
+                     cols);
+        return 0;
+    }
     if (const char* d = std::getenv("STRATA_INK2_DUMP")) {
         const std::vector<float> lg = forward(gm, ids);
         dump_bin(d, lg);
@@ -1139,14 +1712,20 @@ public:
 
 class InkSession final : public strata::runtime::Session {
 public:
-    explicit InkSession(std::shared_ptr<const strata::GgufModel> gm) : gm_(std::move(gm)), c_(*gm_) { c_.load(); }
+    /// `replay`: the whole-sequence forward per call (the oracle, `--inkling-replay`).  Otherwise the token-by-token
+    /// stateful path (MR-6): one application pass per token, with the 48 slots' caches and conv histories.
+    InkSession(std::shared_ptr<const strata::GgufModel> gm, bool replay)
+        : gm_(std::move(gm)), c_(*gm_), replay_(replay) {
+        c_.load();
+        if (!replay_) st_.init();
+    }
 
     int slot() const override { return 0; }
     int64_t position() const override { return (int64_t) ids_.size(); }
     std::vector<int32_t>& held() override { return held_; }
     std::vector<strata::runtime::PictureRef>& held_pictures() override { return imgs_; }
-    /// The replay holds a whole token sequence and nothing cached: what a further token costs is the sequence's own
-    /// maximum, which the host forward takes as its input length.
+    /// The stateful path holds one token's K/V per slot, so the ceiling is the model's own (1M) and the sliding
+    /// window is what makes it fit; the replay's cost grows with the whole sequence.
     int64_t capacity() const override { return kMaxTokens; }
     bool busy() const override { return false; }
     uint64_t stamp() const override { return ++stamp_; }
@@ -1154,13 +1733,20 @@ public:
     bool prefill(const int32_t* ids, int64_t n, strata::runtime::ChunkSink& sink) override {
         ids_.reserve(ids_.size() + (size_t) n);
         for (int64_t i = 0; i < n; ++i) ids_.push_back((int) ids[i]);
-        return run() && sink.on_chunk(n);
+        if (replay_) return run() && sink.on_chunk(n);
+        // one batched forward for the whole prompt that also fills the decode state (MR-6), so a prompt costs what the
+        // replay costs while the session comes out ready to step token by token
+        ink2::forward_prompt(c_, st_, ids_, logits_);
+        return sink.on_chunk(n);
     }
 
     bool step(const strata::runtime::Row* rows, int n_rows) override {
         if (n_rows != 1 || rows[0].n < 1) return false;
         for (int k = 0; k < rows[0].n; ++k) ids_.push_back((int) rows[0].tok[k]);
-        return run();
+        if (replay_) return run();
+        for (int k = 0; k < rows[0].n; ++k)
+            if (!token((int) rows[0].tok[k])) return false;
+        return true;
     }
 
     int32_t pick(int) const override {
@@ -1181,18 +1767,27 @@ public:
         logits_.clear();
         held_.clear();
         imgs_.clear();
+        if (!replay_) st_.reset_seq();
     }
 
 private:
-    static constexpr int64_t kMaxTokens = 1 << 20;   // (the replay's ceiling; MR-6 gives the session real state)
+    static constexpr int64_t kMaxTokens = 1 << 20;
 
     bool run() {
         logits_ = ink2::forward_ctx(c_, ids_);
         return !logits_.empty();
     }
 
+    /// one stateful token: the whole model for this token only, state carried in st_
+    bool token(int tok) {
+        ink2::forward_one_token(c_, st_, tok, logits_);
+        return !logits_.empty();
+    }
+
     std::shared_ptr<const strata::GgufModel> gm_;
     ink2::Ctx c_;
+    ink2::State st_;
+    bool replay_ = false;
     std::vector<int> ids_;
     std::vector<float> logits_;
     std::vector<int32_t> held_;
@@ -1202,7 +1797,7 @@ private:
 
 class InkBackend final : public strata::runtime::ModelBackend {
 public:
-    explicit InkBackend(std::shared_ptr<const strata::GgufModel> gm) : gm_(std::move(gm)) {}
+    InkBackend(std::shared_ptr<const strata::GgufModel> gm, bool replay) : gm_(std::move(gm)), replay_(replay) {}
 
     const strata::runtime::BackendInfo& info() const override {
         static const strata::runtime::BackendInfo i{"inkling2", "Inkling 2 Mini"};
@@ -1214,7 +1809,7 @@ public:
 
     strata::runtime::Session* session(int slot) override {
         if (slot != 0) return nullptr;
-        if (!s_) s_ = std::make_unique<InkSession>(gm_);
+        if (!s_) s_ = std::make_unique<InkSession>(gm_, replay_);
         return s_.get();
     }
     void reset_all() override {
@@ -1223,6 +1818,7 @@ public:
 
 private:
     std::shared_ptr<const strata::GgufModel> gm_;
+    bool replay_ = false;
     std::unique_ptr<InkSession> s_;
 };
 
@@ -1245,7 +1841,8 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
             err = "not an inkling2 file";
             return nullptr;
         }
-        return std::make_unique<InkBackend>(std::move(gm));
+        const bool replay = strata::runtime::has_flag(req.argc, req.argv, "--inkling-replay");
+        return std::make_unique<InkBackend>(std::move(gm), replay);
     } catch (const std::exception& e) {
         err = e.what();
         return nullptr;

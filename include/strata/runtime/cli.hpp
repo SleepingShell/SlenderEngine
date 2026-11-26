@@ -22,6 +22,8 @@ struct EngineOpts {
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1;
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
+    /// MR-6: run Inkling's whole-sequence replay per call instead of the stateful token step (the internal oracle).
+    bool inkling_replay = false;
 };
 
 /// 0 = parsed, 2 = usage (printed).  `--tokens @file` reads the ids from the file.

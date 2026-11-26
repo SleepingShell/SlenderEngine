@@ -57,6 +57,9 @@ int parse_engine_args(int argc, char** argv, EngineOpts& o) {
         else if (a == "--cpu-threads") o.cpu_threads = std::atoi(next().c_str());
         else if (a == "--expert-slots") o.expert_slots = std::atoi(next().c_str());
         else if (a == "--hybrid-rows") o.hybrid_rows = std::atoi(next().c_str());
+        // MR-6: Inkling's whole-sequence replay, kept as the internal oracle the stateful decode is gated against.
+        // No other family has this path, so it is parsed here and simply unused by them.
+        else if (a == "--inkling-replay") o.inkling_replay = true;
         else if (o.serve_mode && a.rfind("--", 0) == 0) {
             // serve passes the config's args plus a few of its own: one this engine does not have is said and skipped
             // (with its value), not fatal
