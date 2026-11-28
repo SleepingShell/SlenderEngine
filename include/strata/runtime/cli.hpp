@@ -24,6 +24,9 @@ struct EngineOpts {
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
     /// MR-6: run Inkling's whole-sequence replay per call instead of the stateful token step (the internal oracle).
     bool inkling_replay = false;
+    /// MR-7a: run Inkling's host (CPU) forward instead of the GPU one.  The host forward is the oracle the GPU path is
+    /// gated against, so this is also how a gate's reference is reproduced.
+    bool inkling_cpu = false;
 };
 
 /// 0 = parsed, 2 = usage (printed).  `--tokens @file` reads the ids from the file.

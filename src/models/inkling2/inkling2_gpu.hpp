@@ -1,0 +1,58 @@
+// src/models/inkling2/inkling2_gpu.hpp - Inkling 2 Mini's device forward (MR-7a).
+//
+// The host forward in inkling2.cu is the oracle: a whole-sequence forward, correct and slow, that MR-6 made
+// incremental on the host.  This is the same forward on the GPU, with the same 48 logical applications and the same
+// arithmetic, so a session can be driven from either and the logits compared - which is what `--inkling-cpu` (and
+// `STRATA_INK2_CPU=1`) exist for, and what gate 4 measures.
+//
+// The interface is deliberately as small as the contract needs: open (load the dense weights, place what fits),
+// prefill a prompt chunk, step one token, read the last logit row, reset.  Everything about placement, streams and
+// kernels stays inside.
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace strata {
+class GgufModel;
+}
+
+namespace strata::ink2gpu {
+
+/// A device model plus one sequence's state.  One instance owns one session's KV caches and conv histories; `reset`
+/// returns it to a fresh sequence without reloading the weights.
+class GpuModel {
+public:
+    /// Load the dense weights from `gm` and allocate the 48 slots' state.  `err` gets a sentence on failure.
+    static std::unique_ptr<GpuModel> open(const strata::GgufModel& gm, std::string& err);
+
+    ~GpuModel();
+    GpuModel(const GpuModel&) = delete;
+    GpuModel& operator=(const GpuModel&) = delete;
+
+    /// Run the prompt chunk `ids` (positions already held by this model's state onward) and leave the last token's
+    /// softcapped logit row in `logits` (N_VOCAB_UNPADDED values).  Chunks are taken at up to 8 columns.
+    bool prefill(const std::vector<int>& ids, std::vector<float>& logits);
+    /// Run one token at the state's next position; its logit row goes to `logits`.
+    bool step(int token, std::vector<float>& logits);
+    /// The next free position.
+    int64_t position() const;
+    /// Back to a fresh sequence: caches, histories and the pass output cleared.  The weights stay.
+    void reset();
+
+    /// Bytes of VRAM this model holds: the dense weights, one layer's expert window, and the 48 slots' state.
+    void vram(size_t& dense, size_t& expert_window, size_t& state) const;
+    /// The largest expert pair the per-layer window stages, for the report.
+    size_t expert_window_bytes() const;
+
+private:
+    struct Impl;
+    explicit GpuModel(std::unique_ptr<Impl> impl);
+    std::unique_ptr<Impl> impl_;
+
+    friend struct GpuRunner;
+};
+
+}  // namespace strata::ink2gpu

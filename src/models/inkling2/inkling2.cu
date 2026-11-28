@@ -14,6 +14,7 @@
 #include <exception>
 #include <memory>
 #include <string>
+#include <map>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -35,6 +36,7 @@
 #include "strata/runtime/driver.hpp"      // runtime::has_flag
 #include "memory/detail.hpp"              // CK
 #include "models/inkling2/inkling2.hpp"
+#include "models/inkling2/inkling2_gpu.hpp"
 #include "models/model_types.hpp"
 
 namespace ink2 {
@@ -1628,6 +1630,85 @@ std::vector<float> forward(const strata::GgufModel& gm, const std::vector<int>& 
     return forward_ctx(c, ids);
 }
 
+// ---- the dump's shared entry points (ink2_dump.hpp): the host forward calls these, and so does the device one ------
+// `dump_enabled` answers "may the dump still be written": the switch is set and this forward has not been flushed.
+// The device path runs a prompt one token at a time, so the flag has to stay up for every token of the prompt; the
+// host path writes each tensor whole and flushes at once.
+bool dump_enabled() {
+    g_dump.open_env();
+    return g_dump.on && !g_dump.done;
+}
+
+bool dump_wants(int il) { return g_dump.want(il); }
+
+void dump_begin(int64_t base, const std::vector<int>& ids) {
+    g_dump.open_env();
+    if (!g_dump.on || g_dump.done) return;
+    g_dump.begin(ids, base);
+}
+
+void dump_end() { g_dump.end(); }
+
+void dump_put(const char* name, int rows, int cols, const float* host) { g_dump.putf(name, rows, cols, host); }
+
+void dump_puti(const char* name, int rows, int cols, const int32_t* host) {
+    g_dump.puti(name, rows, cols, (const int*) host);
+}
+
+// ---- the column-accumulating form, for the device forward's token-by-token prefill -------------------------------
+//
+// The device path produces one token at a time, so each tensor arrives one column per call.  These buffer every
+// column (keyed by name) and `dump_flush` writes each tensor once with all `nt` columns, which is the layout the
+// comparator and the NumPy reference use.  Floats and int32 live in separate maps so a name can be either.
+namespace {
+struct ColBuf {
+    int rows = 0, cols = 0;
+    std::vector<float> f;
+    std::vector<int32_t> i;
+    bool is_int = false;
+};
+std::map<std::string, ColBuf>& dump_cols() {
+    static std::map<std::string, ColBuf> m;
+    return m;
+}
+}  // namespace
+
+void dump_put_col(const char* name, int rows, int col, const float* host) {
+    if (!g_dump.on || g_dump.done || rows <= 0 || col < 0 || col >= g_dump.nt) return;
+    ColBuf& b = dump_cols()[name];
+    if (b.rows == 0) {
+        b.rows = rows;
+        b.cols = g_dump.nt;
+        b.f.assign((size_t) rows * (size_t) b.cols, 0.0f);
+    }
+    if (b.rows != rows) return;
+    for (int i = 0; i < rows; ++i) b.f[(size_t) i * (size_t) b.cols + (size_t) col] = host[i];
+}
+
+void dump_puti_col(const char* name, int rows, int col, const int32_t* host) {
+    if (!g_dump.on || g_dump.done || rows <= 0 || col < 0 || col >= g_dump.nt) return;
+    ColBuf& b = dump_cols()[name];
+    if (b.rows == 0) {
+        b.rows = rows;
+        b.cols = g_dump.nt;
+        b.i.assign((size_t) rows * (size_t) b.cols, 0);
+        b.is_int = true;
+    }
+    if (b.rows != rows || !b.is_int) return;
+    for (int i = 0; i < rows; ++i) b.i[(size_t) i * (size_t) b.cols + (size_t) col] = host[i];
+}
+
+void dump_flush() {
+    if (!g_dump.on) return;
+    for (auto& kv : dump_cols()) {
+        if (kv.second.is_int)
+            g_dump.puti(kv.first.c_str(), kv.second.rows, kv.second.cols, kv.second.i.data());
+        else
+            g_dump.putf(kv.first.c_str(), kv.second.rows, kv.second.cols, kv.second.f.data());
+    }
+    dump_cols().clear();
+}
+
 void dump_bin(const std::string& path, const std::vector<float>& v) {
     FILE* f = std::fopen(path.c_str(), "wb");
     if (!f) {
@@ -1712,12 +1793,13 @@ public:
 
 class InkSession final : public strata::runtime::Session {
 public:
-    /// `replay`: the whole-sequence forward per call (the oracle, `--inkling-replay`).  Otherwise the token-by-token
-    /// stateful path (MR-6): one application pass per token, with the 48 slots' caches and conv histories.
-    InkSession(std::shared_ptr<const strata::GgufModel> gm, bool replay)
-        : gm_(std::move(gm)), c_(*gm_), replay_(replay) {
+    /// `replay`: the whole-sequence forward per call (the oracle, `--inkling-replay`).  `cpu`: the stateful host path
+    /// (MR-6) instead of the GPU one - the oracle for MR-7a's gates, `--inkling-cpu` or STRATA_INK2_CPU=1.
+    InkSession(std::shared_ptr<const strata::GgufModel> gm, bool replay, bool cpu)
+        : gm_(std::move(gm)), c_(*gm_), replay_(replay), cpu_(cpu) {
         c_.load();
-        if (!replay_) st_.init();
+        if (!replay_ && cpu_) st_.init();
+        if (!replay_ && !cpu_) open_gpu();
     }
 
     int slot() const override { return 0; }
@@ -1734,6 +1816,13 @@ public:
         ids_.reserve(ids_.size() + (size_t) n);
         for (int64_t i = 0; i < n; ++i) ids_.push_back((int) ids[i]);
         if (replay_) return run() && sink.on_chunk(n);
+        if (gpu_) {
+            if (!gpu_->prefill(ids_, logits_)) return false;
+            if (std::getenv("INK2_HEAD_DEBUG"))
+                std::fprintf(stderr, "ink2: after gpu prefill logits_ size %zu head %g\n", logits_.size(),
+                             logits_.empty() ? 0.0f : logits_[0]);
+            return sink.on_chunk(n);
+        }
         // one batched forward for the whole prompt that also fills the decode state (MR-6), so a prompt costs what the
         // replay costs while the session comes out ready to step token by token
         ink2::forward_prompt(c_, st_, ids_, logits_);
@@ -1744,12 +1833,20 @@ public:
         if (n_rows != 1 || rows[0].n < 1) return false;
         for (int k = 0; k < rows[0].n; ++k) ids_.push_back((int) rows[0].tok[k]);
         if (replay_) return run();
+        if (gpu_) {
+            for (int k = 0; k < rows[0].n; ++k)
+                if (!gpu_->step((int) rows[0].tok[k], logits_)) return false;
+            return true;
+        }
         for (int k = 0; k < rows[0].n; ++k)
             if (!token((int) rows[0].tok[k])) return false;
         return true;
     }
 
     int32_t pick(int) const override {
+        if (std::getenv("INK2_HEAD_DEBUG") && !logits_.empty())
+            std::fprintf(stderr, "ink2: session logits_ size %zu head %g %g %g\n", logits_.size(), logits_[0],
+                         logits_[1], logits_[2]);
         int best = 0;
         for (int i = 1; i < (int) logits_.size(); ++i)
             if (logits_[(size_t) i] > logits_[(size_t) best]) best = i;
@@ -1767,11 +1864,33 @@ public:
         logits_.clear();
         held_.clear();
         imgs_.clear();
-        if (!replay_) st_.reset_seq();
+        if (gpu_) gpu_->reset();
+        if (!replay_ && cpu_) st_.reset_seq();
     }
 
 private:
     static constexpr int64_t kMaxTokens = 1 << 20;
+
+    /// MR-7a: the device model.  A failure here is not fatal: the session falls back to the host forward, which is the
+    /// oracle anyway, with a line saying so (a GPU-less box then runs, slowly, instead of refusing).
+    void open_gpu() {
+        std::string err;
+        gpu_ = strata::ink2gpu::GpuModel::open(*gm_, err);
+        if (!gpu_) {
+            std::fprintf(stderr, "strata-q36: inkling2: the GPU path is unavailable (%s); using the host forward\n",
+                         err.c_str());
+            cpu_ = true;
+            st_.init();
+            return;
+        }
+        size_t dense = 0, window = 0, state = 0;
+        gpu_->vram(dense, window, state);
+        std::fprintf(stderr,
+                     "strata-q36: inkling2 on the GPU: dense %.2f GiB + one layer's experts %.2f GiB + 48 slots' "
+                     "state %.3f GiB = %.2f GiB of VRAM\n",
+                     dense / 1073741824.0, window / 1073741824.0, state / 1073741824.0,
+                     (dense + window + state) / 1073741824.0);
+    }
 
     bool run() {
         logits_ = ink2::forward_ctx(c_, ids_);
@@ -1787,7 +1906,9 @@ private:
     std::shared_ptr<const strata::GgufModel> gm_;
     ink2::Ctx c_;
     ink2::State st_;
+    std::unique_ptr<strata::ink2gpu::GpuModel> gpu_;   ///< MR-7a: the device path (null: host, or replay)
     bool replay_ = false;
+    bool cpu_ = false;
     std::vector<int> ids_;
     std::vector<float> logits_;
     std::vector<int32_t> held_;
@@ -1797,7 +1918,8 @@ private:
 
 class InkBackend final : public strata::runtime::ModelBackend {
 public:
-    InkBackend(std::shared_ptr<const strata::GgufModel> gm, bool replay) : gm_(std::move(gm)), replay_(replay) {}
+    InkBackend(std::shared_ptr<const strata::GgufModel> gm, bool replay, bool cpu)
+        : gm_(std::move(gm)), replay_(replay), cpu_(cpu) {}
 
     const strata::runtime::BackendInfo& info() const override {
         static const strata::runtime::BackendInfo i{"inkling2", "Inkling 2 Mini"};
@@ -1809,7 +1931,7 @@ public:
 
     strata::runtime::Session* session(int slot) override {
         if (slot != 0) return nullptr;
-        if (!s_) s_ = std::make_unique<InkSession>(gm_, replay_);
+        if (!s_) s_ = std::make_unique<InkSession>(gm_, replay_, cpu_);
         return s_.get();
     }
     void reset_all() override {
@@ -1819,6 +1941,7 @@ public:
 private:
     std::shared_ptr<const strata::GgufModel> gm_;
     bool replay_ = false;
+    bool cpu_ = false;
     std::unique_ptr<InkSession> s_;
 };
 
@@ -1842,7 +1965,11 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
             return nullptr;
         }
         const bool replay = strata::runtime::has_flag(req.argc, req.argv, "--inkling-replay");
-        return std::make_unique<InkBackend>(std::move(gm), replay);
+        // MR-7a: the host forward as the oracle, from the flag or from the environment (a gate script's switch).
+        const char* cpu_env = std::getenv("STRATA_INK2_CPU");
+        const bool cpu = strata::runtime::has_flag(req.argc, req.argv, "--inkling-cpu") ||
+                         (cpu_env && *cpu_env && std::strcmp(cpu_env, "0") != 0);
+        return std::make_unique<InkBackend>(std::move(gm), replay, cpu);
     } catch (const std::exception& e) {
         err = e.what();
         return nullptr;

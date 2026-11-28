@@ -952,12 +952,16 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(strata_memory PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
   target_link_libraries(strata_memory PUBLIC strata_warnings ${_strata_gpu_runtime_target})
-  # MR-5: the Inkling 2 backend - the loader, its host forward and the runtime contract over it.  No CUDA kernels yet
-  # (MR-7): the forward is host code that reuses the GGUF reader and the artifact dequantizers.
-  add_library(strata_inkling2 STATIC src/models/inkling2/inkling2.cu)
+  # MR-5: the Inkling 2 backend - the loader, its host forward and the runtime contract over it.  MR-7a adds the CUDA
+  # path beside the host one: ink2_kernels.cu holds the kernels, inkling2_gpu.cu the device model that drives them.
+  add_library(strata_inkling2 STATIC src/models/inkling2/inkling2.cu src/models/inkling2/ink2_kernels.cu
+                                    src/models/inkling2/inkling2_gpu.cu)
   target_include_directories(strata_inkling2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
   target_link_libraries(strata_inkling2 PUBLIC strata_runtime strata_artifact strata_warnings ${_strata_gpu_runtime_target})
+  # MR-7a: the kernels keep the host forward's arithmetic, so they are built WITHOUT --use_fast_math (that flag changes
+  # expf/tanhf and would move the logits away from the host path every gate compares against).
+  set_source_files_properties(src/models/inkling2/ink2_kernels.cu PROPERTIES COMPILE_OPTIONS "")
   # Q36-T TP2: the fused SwiGLU + q8_1 kernel reproduces kernels built with --use_fast_math, so it is built the same way
   set_source_files_properties(src/models/qwen36/q36_swq.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
   target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
