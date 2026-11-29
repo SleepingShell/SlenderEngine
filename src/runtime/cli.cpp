@@ -63,6 +63,10 @@ int parse_engine_args(int argc, char** argv, EngineOpts& o) {
         // MR-7a: the host forward, kept as the oracle the GPU path is gated against (STRATA_INK2_CPU=1 is the same
         // switch from the environment, which is how a gate script reaches it without editing a command line).
         else if (a == "--inkling-cpu") o.inkling_cpu = true;
+        // MR-7b: the KV storage and the accumulator width (both also settable from the environment, which is how
+        // a gate script pins them; the flag is the more specific request, so it wins).
+        else if (a == "--inkling-kv" && i + 1 < argc) o.inkling_kv = argv[++i];
+        else if (a == "--inkling-acc" && i + 1 < argc) o.inkling_acc = argv[++i];
         else if (o.serve_mode && a.rfind("--", 0) == 0) {
             // serve passes the config's args plus a few of its own: one this engine does not have is said and skipped
             // (with its value), not fatal

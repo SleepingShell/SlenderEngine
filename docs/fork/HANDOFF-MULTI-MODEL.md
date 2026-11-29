@@ -257,7 +257,24 @@ CMake/Ninja jobserver need an approved escalation; the model files are in `C:\Us
 | **MR-6** | Inkling state: per-application KV + conv state, the depth bank and cross-pass messages in the session; incremental decode; the replay becomes `--inkling-replay` | `src/models/inkling2/inkling2.cu` (+ the flag in `cli.{hpp,cpp}`) | **done (2026-11-27)**: 40 × 1,024-token rings + 8 append-only full caches + 48 × 4 conv histories, batched prefill that fills the state; **8/8 prompts × 16 steps bitwise vs the causal oracle** (all 128 rows max\|d\| 0.000000, top-10 10/10), isolation/reset byte-identical, ring proven over 2,048 writes, Qwen 5/5 bitwise, ctest 4/4. Wall clock not yet faster: expert dequantization dominates (MR-7) |
 | **MR-7a (landed 2026-11-28)** | Inkling on the GPU: software NVFP4 + K-quant GEMV, Situ MoE, SWA/full attention, convs, cross-pass control, depth mix, softcap head; `--inkling-cpu` keeps the host oracle | `src/models/inkling2/` | **All gates pass:** 3x p1 runs byte-identical (max\|d\| 0.000000, argmax 68014 x3); p1..p8 x 16 steps 8/8 argmax, top-10 10/10, worst max\|d\| 1.50e-04; 1,050-token wrap 7.479e-03 / rms 1.665e-03, argmax exact; isolation/reset bitwise 0.0; dump gate 190/190 + 7/7 top-k both prompts; build + ctest 4/4 + Qwen R0 5/5 bitwise. VRAM 1.90 GiB. GPU prefill 81.0 s vs CPU 51.7 s (sequential; MR-7b), 16 steps 74.9 s vs 111.8 s. Detail: WORKLOG "MR-7a: landed" |
 | **MR-9 (R9)** | Flash-Next on the contract: `ExpertSource` behind a `memory::Residency` provider, `QsaState` behind its `Session`, `generate.cpp` reduced to the registry; **the refactor is not complete before this is validated** | `src/core/*`, `src/program/generate.cpp`, `src/models/qwen4exp/` | Flash-Next's identity gates + Q-STD; daily launcher files untouched |
-| MR-7b+ | Resume Inkling decoding/GPU work on the new backend (the original INK-7/8 rows) | — | the INK queue rows |
+| - **MR-7b is in (2026-11-29).** Inkling parity is clean (**argmax 68014, zero NaNs, logits max|d| 2.55e-05**) and the
+  path is fast in both phases: **decode 62.4 ms/step = 16.0 tok/s** (q8_0; 17.9 on q4_0), falling to 14.7 / 14.3 / 3.3
+  tok/s at 4K / 8K / 32K, and prefill **17.9 / 16.8 / 16.5 / 13.6 tok/s** at 1K / 4K / 8K / 32K - the 1,050-token prefill
+  went **5,341 s -> 58.9 s (91x)**. Three structural bugs were fixed for parity: the pinned down-projection read out of
+  the gate/up region (`L.host` instead of `+ L.gu_bytes`, the source of the L20/L21 NaN), the staging region sized for
+  one token but written with a sub-batch (which zeroed whole tokens' columns), and the control `cat` layout
+  (`[2][ncols][NE]` vs the GEMV's `[ncols][2*NE]`, exact only at ncols=1). `mix_states` is parallel now (PASS-NUMERICAL,
+  1.68e-04 -> 1.26e-04). Spilled-expert service was chosen by measurement, not preference: **staging 2.002 ms/token vs
+  UVA-direct 5.925 ms vs H2D ceiling 0.996 ms** for eight experts (`ink2_spill_bench`), so UVA stays an opt-in loser.
+  **Gates:** build 288/288, ctest **4/4**, p1..p8 x 16 **128/128 argmax** (f32; 126/128 q8_0, one rank1/rank2 tie
+  0.0076 apart), wrap argmax exact + top-10 10/10, tau >8,192 pass, 3x determinism **byte-identical**, isolation
+  **bitwise**, Qwen R0 **3/3 bitwise** (517/517/541 slots), paging **0.000 GB/h**. VRAM **9.35 GiB** (dense 1.57 +
+  resident experts 7.06 + staging 0.56 + state 0.153) and **6.01 GiB pinned** in host RAM; placement 13 resident
+  (6-17 + 22) and 11 pinned (0-5, 18-21, 23), arena 6,156 MiB. **Open for MR-7c:** the 1,050-token wrap is max|d| 1.33
+  against `mr6/wrap-inc.bin` where MR-7a had 7.48e-03 - bitwise chunk-invariant and 7.3e-05 at 128 tokens, so it is a
+  length-accumulated difference (most likely attention f32 vs the host's double); and prefill's dense projections are
+  still GEMV, not BF16 + cuBLAS Tensor Cores. Detail: WORKLOG "MR-7b".
+MR-7b+ | Resume Inkling decoding/GPU work on the new backend (the original INK-7/8 rows) | — | the INK queue rows |
 
 Also open, smaller: `gemma4` registration when MM2b-3 resumes (its loader is `load_gemma4` in the q36 TU); a
 `--families` listing driven by the registry; `src/q35`'s old name in paths vs the family name.

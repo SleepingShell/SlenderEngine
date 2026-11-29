@@ -27,6 +27,12 @@ struct EngineOpts {
     /// MR-7a: run Inkling's host (CPU) forward instead of the GPU one.  The host forward is the oracle the GPU path is
     /// gated against, so this is also how a gate's reference is reproduced.
     bool inkling_cpu = false;
+    /// MR-7b: Inkling's KV cache storage: "q8_0" (default), "q4_0" or "f32".  Empty means the environment's
+    /// (STRATA_INK2_KV) or q8_0.
+    std::string inkling_kv;
+    /// MR-7b: Inkling's accumulator width: "float" (default) or "double" (the host forward's, the oracle).  Empty means
+    /// the environment's (STRATA_INK2_ACC_DOUBLE) or float.
+    std::string inkling_acc;
 };
 
 /// 0 = parsed, 2 = usage (printed).  `--tokens @file` reads the ids from the file.

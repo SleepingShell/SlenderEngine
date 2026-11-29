@@ -195,6 +195,14 @@ constexpr int NE = 2304, NHEADS = 24, NKVH = 8, HD = 128, NCONV = 4;
 constexpr int NPHYS = 24, CORE0 = 6, CORE1 = 18, NPASS = 3;
 constexpr int NEXP = 128, TOPK = 8, NFF = 1152, RELLEN = 16, RELEXT = 1024;
 constexpr int N_VOCAB_UNPADDED = 200058;
+/// the full-attention layers' log-scaled position factor (llama.cpp inkling2.cpp:258-261, and ink2_forward.py's
+/// `positions_tau`): 1 below the floor, so a prompt of 8,192 tokens or fewer takes exactly the old numbers.
+constexpr int TAU_FLOOR = 8192;
+constexpr float TAU_ALPHA = 0.1f;
+inline float tau_at(int pos) {
+    const double x = (double) (pos + 1) / (double) TAU_FLOOR;
+    return (float) (1.0 + (double) TAU_ALPHA * std::log(x > 1.0 ? x : 1.0));
+}
 /// logical applications of a token: the prelude, the loop core three times, then the post-loop blocks.  A logical
 /// slot owns its own attention/conv state; the weights are the 24 physical blocks' (MR-6).
 constexpr int NLOG = NPHYS + (NPASS - 1) * (CORE1 - CORE0);
@@ -1028,6 +1036,17 @@ M run_layer(Ctx& c, int il, int ip, const M& cur, std::vector<M>& bank, const M*
     if (det) g_dump.put(TDump::name(il, "V"), V);
     M R = mul(b.rel, xi[0]);
     l2clip_rows(R, RELLEN, &b.relclip, RELCLIP);
+    // MR-7b: the full-attention layers' log-scaled positions, on Q and R after their clips and on nothing else
+    if (!b.swa) {
+        for (int t = 0; t < nt; ++t) {
+            // `run_layer` is the whole-sequence forward: its column index is the absolute position
+            const float tau = tau_at(t);
+            if (tau != 1.0f) {
+                for (int i = 0; i < Q.r; ++i) Q(i, t) *= tau;
+                for (int i = 0; i < R.r; ++i) R(i, t) *= tau;
+            }
+        }
+    }
     if (det) g_dump.put(TDump::name(il, "R"), R);
 
     const M sink = mul(b.sink, xi[0]);
@@ -1274,6 +1293,14 @@ M run_layer_1(Ctx& c, int il, int ip, int pos, const M& cur, std::vector<M>& ban
     if (det) g_dump.put(TDump::name(il, "V"), V);
     M R = mul(b.rel, xi[0]);
     l2clip_rows(R, RELLEN, &b.relclip, RELCLIP);
+    // MR-7b: the full-attention layers' log-scaled positions (1 below the floor, so a short prompt is unchanged)
+    if (!b.swa) {
+        const float tau = tau_at(pos);
+        if (tau != 1.0f) {
+            for (int i = 0; i < Q.r; ++i) Q(i, 0) *= tau;
+            for (int i = 0; i < R.r; ++i) R(i, 0) *= tau;
+        }
+    }
     if (det) g_dump.put(TDump::name(il, "R"), R);
 
     // this token's K/V into the slot's cache, at the position it belongs to (a local slot's ring overwrites the
@@ -1673,16 +1700,25 @@ std::map<std::string, ColBuf>& dump_cols() {
 }
 }  // namespace
 
-void dump_put_col(const char* name, int rows, int col, const float* host) {
+/// `row0`: where this slice starts in the tensor's row axis (a block-stacked tensor writes one block a call).  `total`
+/// is the tensor's full row count - 0 for a plain tensor (`rows`), the stacked height for a block-stacked one.
+void dump_put_col_at(const char* name, int rows, int row0, int col, const float* host) {
     if (!g_dump.on || g_dump.done || rows <= 0 || col < 0 || col >= g_dump.nt) return;
     ColBuf& b = dump_cols()[name];
-    if (b.rows == 0) {
-        b.rows = rows;
-        b.cols = g_dump.nt;
-        b.f.assign((size_t) rows * (size_t) b.cols, 0.0f);
+    const int want = row0 + rows;
+    if (b.rows < want) {
+        // grow to hold this block: the buffer is the whole tensor, `cols` columns of it
+        const int old = b.rows;
+        b.f.resize((size_t) want * (size_t) g_dump.nt, 0.0f);
+        b.rows = want;
+        (void) old;
     }
-    if (b.rows != rows) return;
-    for (int i = 0; i < rows; ++i) b.f[(size_t) i * (size_t) b.cols + (size_t) col] = host[i];
+    b.cols = g_dump.nt;
+    for (int i = 0; i < rows; ++i) b.f[(size_t) (row0 + i) * (size_t) b.cols + (size_t) col] = host[i];
+}
+
+void dump_put_col(const char* name, int rows, int col, const float* host) {
+    dump_put_col_at(name, rows, 0, col, host);
 }
 
 void dump_puti_col(const char* name, int rows, int col, const int32_t* host) {
@@ -1883,13 +1919,17 @@ private:
             st_.init();
             return;
         }
-        size_t dense = 0, window = 0, state = 0;
-        gpu_->vram(dense, window, state);
+        size_t dense = 0, experts = 0, state = 0, staging = 0;
+        gpu_->vram(dense, experts, state, staging);
+        std::string note;
+        gpu_->residency(note);
         std::fprintf(stderr,
-                     "strata-q36: inkling2 on the GPU: dense %.2f GiB + one layer's experts %.2f GiB + 48 slots' "
-                     "state %.3f GiB = %.2f GiB of VRAM\n",
-                     dense / 1073741824.0, window / 1073741824.0, state / 1073741824.0,
-                     (dense + window + state) / 1073741824.0);
+                     "strata-q36: inkling2 on the GPU: dense %.2f GiB + resident experts %.2f GiB + staging %.2f GiB + "
+                     "48 slots' state %.3f GiB = %.2f GiB of VRAM; %.2f GiB of experts pinned in host RAM\n",
+                     dense / 1073741824.0, experts / 1073741824.0, staging / 1073741824.0, state / 1073741824.0,
+                     (dense + experts + staging + state) / 1073741824.0,
+                     (double) gpu_->pinned_experts() / 1073741824.0);
+        std::fprintf(stderr, "strata-q36: %s\n", note.c_str());
     }
 
     bool run() {
@@ -1969,6 +2009,37 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
         const char* cpu_env = std::getenv("STRATA_INK2_CPU");
         const bool cpu = strata::runtime::has_flag(req.argc, req.argv, "--inkling-cpu") ||
                          (cpu_env && *cpu_env && std::strcmp(cpu_env, "0") != 0);
+        // MR-7b: --inkling-kv / --inkling-acc, with the environment as the fallback.  The device model reads the same
+        // two variables at open, so a flag is applied by putting it where that one read looks - one decision site.
+        auto arg_of = [&](const char* name) -> std::string {
+            for (int i = 1; i + 1 < req.argc; ++i)
+                if (std::strcmp(req.argv[i], name) == 0) return req.argv[i + 1];
+            return {};
+        };
+        const std::string kv = arg_of("--inkling-kv");
+        if (!kv.empty()) {
+            if (kv != "q8_0" && kv != "q4_0" && kv != "f32") {
+                err = "--inkling-kv takes q8_0, q4_0 or f32 (got " + kv + ")";
+                return nullptr;
+            }
+#if defined(_WIN32)
+            _putenv_s("STRATA_INK2_KV", kv.c_str());
+#else
+            setenv("STRATA_INK2_KV", kv.c_str(), 1);
+#endif
+        }
+        const std::string acc = arg_of("--inkling-acc");
+        if (!acc.empty()) {
+            if (acc != "float" && acc != "double") {
+                err = "--inkling-acc takes float or double (got " + acc + ")";
+                return nullptr;
+            }
+#if defined(_WIN32)
+            _putenv_s("STRATA_INK2_ACC_DOUBLE", acc == "double" ? "1" : "0");
+#else
+            setenv("STRATA_INK2_ACC_DOUBLE", acc == "double" ? "1" : "0", 1);
+#endif
+        }
         return std::make_unique<InkBackend>(std::move(gm), replay, cpu);
     } catch (const std::exception& e) {
         err = e.what();

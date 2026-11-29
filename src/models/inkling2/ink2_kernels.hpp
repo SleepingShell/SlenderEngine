@@ -1,20 +1,30 @@
-// src/models/inkling2/ink2_kernels.hpp - the Inkling 2 CUDA kernel surface (MR-7a).
+// src/models/inkling2/ink2_kernels.hpp - the Inkling 2 CUDA kernel surface (MR-7a, extended by MR-7b).
 //
 // Every entry point here is one launch on the caller's stream; none allocates, and none waits.  Pointers are device
-// pointers.  The arithmetic is deliberately the host forward's (`namespace ink2` in inkling2.cu), because that forward
-// is the verified reference - so each kernel carries the same convention notes the host code does:
+// pointers unless a parameter's name says otherwise.  The arithmetic is the host forward's (`namespace ink2` in
+// inkling2.cu), because that forward is the verified reference - so each kernel carries the conventions the host code
+// documents:
 //
 //   * **Weights** are the GGUF bytes, untouched: a row of `n_in` values in `W[out][in]` order, `n_in` contiguous.
 //     NVFP4 (type 40) is 64 values per 36-byte block: four UE4M3 sub-block scales, then 32 bytes of E2M1 codes (8 low
-//     nibbles, then 8 high).  The decoder is the host's `dequant_nvfp4`, value for value - the E2M1 table doubled and
-//     the UE4M3 scale carrying a further 0.5, which is the ggml convention (`gguf-py`'s quants.NVFP4).
-//   * **Activations** are FP32 columns, `X[in][token]` (column-per-token, like the host `M`).  A GEMV reads one column;
-//     the prefill path reads up to 8.
+//     nibbles, then 8 high).  The decoder is the host's `dequant_nvfp4`, value for value.
+//   * **Activations** are FP32 columns, `X[in][token]` (column-per-token, like the host `M`).
 //   * **The routed experts' per-expert scale** (`*_exps.scale`, FP32, one value per expert) is applied *after* the
-//     GEMV and before the activation, exactly where the host applies it.  Layers 20..23 carry no scale tensor at all,
-//     so the pointer is null there.
+//     GEMV and before the activation, exactly where the host applies it.  Layers 20..23 carry no scale tensor.
 //   * **Situ** is `beta * tanh(g / beta) * sigmoid(g) * (lb * tanh(u / lb))` with beta 4, lb 25 (`act=2` in the native
-//     expert kernels' vocabulary).  It is NOT SwiGLU: the gate half is a tanh-scaled sigmoid.
+//     expert kernels' vocabulary).  It is NOT SwiGLU.
+//
+// MR-7b changes no arithmetic and adds:
+//   * **KV modes** (`KvMode`): f32, Q8_0, Q4_0.  The score and the weighted sum dequantize on read, so one attention
+//     kernel runs for every mode; only the storage rounding differs.
+//   * **Accumulator width** (`set_acc_double`): the host's `double` (the oracle) or FP32 (the default; AD104 runs FP64
+//     at 1/64 of FP32, which is what made MR-7a's step 4.7 s).
+//   * **Tiled attention**: above `kAttnSinglePass` keys the single-pass shared-memory softmax does not fit, so
+//     `attention_n` switches to a tiled online softmax with the same sink convention.  At or below it the MR-7a kernel
+//     runs, so every existing gate stays bit-identical.
+//   * **Grouped expert jobs**: `moe_experts_jobs` takes any number of (token, expert) jobs in one launch, and
+//     `moe_build_jobs` builds them from the router on the device (no host round trip in a step).
+//   * **Prefill widths**: the GEMV, the MoE and the elementwise kernels take `ncols` up to 4,096.
 #pragma once
 
 #include <cstddef>
@@ -48,124 +58,131 @@ constexpr float SITU_BETA = 4.0f;
 constexpr float SITU_LB = 25.0f;
 constexpr float SOFTCAP = 30.0f;
 constexpr float EPS = 1e-6f;
+/// the full-attention layers' log-scaled positions (the GGUF's log_scale_floor / log_scale_alpha)
+constexpr int TAU_FLOOR = 8192;
+constexpr float TAU_ALPHA = 0.1f;
 
-/// ggml type ids this module decodes
+/// ggml type ids
 bool type_supported(int ggml_type) noexcept;
-/// bytes of one row of `n` values; 0 when the type is unsupported or `n` is not a whole number of blocks
 size_t row_bytes(int ggml_type, int64_t n) noexcept;
-/// the element count of one block of `ggml_type` (32, 64 or 256), or 0
 int block_elems(int ggml_type) noexcept;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Process-wide switches, set once at open before any launch.
+// ---------------------------------------------------------------------------------------------------------------
+/// false (default): FP32 accumulators.  true: the host forward's `double` ones (the oracle).
+void set_acc_double(bool on);
+bool acc_double();
+
+constexpr int KV_MODE_F32 = 0, KV_MODE_Q8 = 1, KV_MODE_Q4 = 2;
+/// "f32" / "q8_0" / "q4_0" -> the mode, or -1
+int kv_mode_from_name(const char* name);
+/// bytes of one cache row (one position) of `rows` values in `mode`
+size_t kv_row_bytes(int mode, int rows) noexcept;
+/// bytes of a whole cache of `cap` rows
+size_t kv_bytes(int mode, int rows, int cap) noexcept;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Elementwise
 // ---------------------------------------------------------------------------------------------------------------
-
-/// y = x / sqrt(mean(x^2) over ne0 + eps), per token column, then `* w` when `w` is non-null.  [ne0][ncols].
 void rmsnorm(const float* x, const float* w, float* y, int ne0, int ncols, void* stream);
-/// the same without the weight (the depth mix's per-state normalization)
 void rmsplain(const float* x, float* y, int ne0, int ncols, void* stream);
-/// y *= sigmoid(z), n values (the attention gate)
+/// the same into a strided destination: column `c` goes to `y + row0 + c * ystride` (the control's `cat`)
+void rmsplain_into(float* y, int row0, int ystride, const float* x, int ne0, int ncols, void* stream);
 void sigmoid_mul(float* y, const float* z, int n, void* stream);
-/// y = 1 / (1 + exp(-x)), n values
 void sigmoid(const float* x, float* y, int n, void* stream);
-/// y = cap * tanh(y / cap), n values
 void softcap(float* y, int n, float cap, void* stream);
-/// l2-clip each group of `group` rows to at most `threshold`, after the optional per-group per-element scale
 void l2clip(float* x, int rows, int ncols, int group, const float* scale, float threshold, void* stream);
-/// y = a * x + b, n values
 void axpy(float* y, const float* x, float a, float b, int n, void* stream);
-/// y += x, n values (the residual adds)
 void add_inplace(float* y, const float* x, int n, void* stream);
-/// dequantize `n` values of `type` to FP32
 void dequant_f32(int ggml_type, const void* src, float* dst, int64_t n, void* stream);
+/// copy `rows` values of `src` (a column) into `dst` (a column) - the prelude's residual copies
+void copy_cols(float* dst, const float* src, int rows, int ncols, void* stream);
+
+/// MR-7b: `tau = 1 + alpha * log(max(1, (pos+1)/floor))` on Q and R of the full-attention layers (`full` gates it).
+void tau_scale(float* q, float* r, int base, float alpha, int floor, int full, int ncols, void* stream);
+/// the same arithmetic on the host (the unit test and the host forward)
+float tau_value(int64_t pos, float alpha, int floor);
 
 // ---------------------------------------------------------------------------------------------------------------
 // Convolutions over a chunk of `ncols` columns, and the conv history
-//
-// `hist` is [NCONV-1][rows], most recent column first, holding the columns before the chunk; a tap that reaches
-// further back than `filled` contributes nothing (the host's `src >= 0` guard).  The static conv divides by
-// sqrt(NCONV+1), the full-attention one by sqrt(2*NCONV+1).  With ncols == 1 these are the token path.
 // ---------------------------------------------------------------------------------------------------------------
 void conv_static_n(const float* x, const float* w, const float* hist, int filled, int rows, int ncols, float* y,
                    void* stream);
 void conv_dynamic_n(const float* x, const float* w, const float* dyn, const float* hist, int filled, int rows,
                     int ncols, float* y, void* stream);
+/// the same two with the tap count read from a DEVICE int (a captured step's history depth)
+void conv_static_nd(const float* x, const float* w, const float* hist, const int* filled_d, int rows, int ncols,
+                    float* y, void* stream);
+void conv_dynamic_nd(const float* x, const float* w, const float* dyn, const float* hist, const int* filled_d,
+                     int rows, int ncols, float* y, void* stream);
 /// `hist[0] = col`, the older columns shift down, `filled` grows to NCONV-1 (device int)
 void hist_push(float* hist, int* filled, const float* col, int rows, void* stream);
-/// V normalization per KV head: v /= sqrt(mean(v^2) + eps), per token column
+/// the same for the last NCONV-1 of `ncols` columns (`keep_from` is the first column to push)
+void hist_push_n(float* hist, int* filled, const float* cols, int rows, int ncols, int keep_from, void* stream);
 void vnorm(float* v, int ncols, void* stream);
-/// one row of a quantized embedding table into `out` (n_embd floats)
 void embed_row(int ggml_type, const void* table, size_t row_bytes, int row, int n, float* out, void* stream);
+/// `ids[0..n_tok)` rows into out[n_tok][n]
+void embed_rows(int ggml_type, const void* table, size_t row_bytes, const int32_t* ids, int n_tok, int n, float* out,
+                void* stream);
 
 // ---------------------------------------------------------------------------------------------------------------
-// Activation quantization (Q8_1 blocks, llama.cpp's contract) and the dense GEMV
+// Activation quantization and the dense GEMV
 // ---------------------------------------------------------------------------------------------------------------
 size_t q8_1_bytes(int n_in, int ncols);
 void quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, void* stream);
-
-/// y[o][c] = sum_i W[o][i] * x[c][i], x FP32 columns, y [n_out][ncols]; a double accumulator, as the host's `mul`
 void gemv_f32(int ggml_type, const void* w, const float* x, float* y, int n_in, int n_out, int ncols, void* stream);
-/// the Q8_1 form (MR-7a does not ship it: `gemv_q8_supported` is false and the caller stays on f32)
 bool gemv_q8_supported(int ggml_type, int n_in) noexcept;
 void gemv_q8(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 
 // ---------------------------------------------------------------------------------------------------------------
-// The routed experts (MoE): one launch per (token, expert group)
+// The routed experts (MoE)
 // ---------------------------------------------------------------------------------------------------------------
 struct ExpertJob {
     int expert = 0;              ///< the expert (selects the weight slice and the scale entry)
-    int dst = 0;                 ///< the output row in `parts`, 0..TOPK-1
+    int dst = 0;                 ///< the row in `parts` this job writes
+    int tok = 0;                 ///< the activation column (which token)
     float weight = 0.0f;         ///< the router weight (already clamped-renormalized x WSCALE)
 };
 
-/// `gu_w` / `dn_w` are the whole expert tensors' raw blocks, expert-major.  `x` is one FP32 hidden column, `n_embd`
-/// values; `parts` is [TOPK][n_embd], and each job writes row `dst` (the combine applies the weight in double).
-void moe_experts_f32(int gu_type, int dn_type, const void* gu_w, const void* dn_w, const float* s_gu,
-                     const float* s_dn, const ExpertJob* jobs, int n_jobs, const float* x, float* parts,
-                     void* stream);
-void moe_experts_q8(int gu_type, int dn_type, const void* gu_w, const void* dn_w, const float* s_gu,
-                    const float* s_dn, const ExpertJob* jobs, int n_jobs, const void* x_q8_1, float* parts,
+/// `gu_w` / `dn_w` are the whole tensor's raw blocks, expert-major.  `x` is `[n_embd][ncols]`, `parts` is
+/// `[n_jobs][n_embd]`, each job writes its own row.  Jobs may repeat an expert and be in any order.
+/// `gu_stride`/`dn_stride` are the bytes between two experts in `gu_w`/`dn_w` (a whole layer's tensor holds NEXP,
+/// a compact staging copy holds n_jobs).
+void moe_experts_jobs(int gu_type, int dn_type, const void* gu_w, const void* dn_w, size_t gu_stride, size_t dn_stride,
+                      const float* s_gu, const float* s_dn, const ExpertJob* jobs, int n_jobs, const float* x,
+                      int ncols, float* parts, void* stream);
+/// y[o] = sum_r weights[r] * parts[first + r][o] (double, as the host's `acc += (double) v * w`)
+void moe_combine_at(const float* parts, const float* weights, float* y, int n_out, int first, int topk, int wstride,
                     void* stream);
-bool moe_supported(int gu_type, int dn_type) noexcept;
-bool moe_q8_supported(int gu_type, int dn_type) noexcept;
-
-/// y[o] = sum_r weights[r][0] * parts[r][o], in double (`wstride` is the column stride of `weights`)
-void moe_combine(const float* parts, const float* weights, float* y, int n_out, int wstride, int topk, void* stream);
-
+/// the router's ids/weights -> each token's ExpertJob array, on the device
+void moe_build_jobs(const int32_t* ids, const float* weights, int ncols, int topk, ExpertJob* jobs, void* stream);
 /// out = (1 - tanh(forget)) * cur + tanh(gain) * msg, n values
 void control_apply(float* dst, const float* cur, const float* msg, const float* gain, const float* forget, int n,
                    void* stream);
 
-/// this token's K/V columns into the slot's cache: a ring of WINDOW when `swa`, append-only capped by `cap` otherwise
-void kv_store(float* ck, float* cv, const float* k, const float* v, int base, int ncols, int swa, int cap,
-              void* stream);
+/// this chunk's K/V columns into the slot's cache in `mode`.  `k`/`v` are FP32 [KVROW][ncols]; `ck`/`cv` are
+/// `cap * kv_row_bytes(mode)` bytes.  A ring of WINDOW when `swa`, append-only capped by `cap` otherwise.
+void kv_store(int mode, void* ck, void* cv, const float* k, const float* v, int base, const int32_t* pos_d,
+              int ncols, int swa, int cap, void* stream);
 
-// ---------------------------------------------------------------------------------------------------------------
-// Router: sigmoid, + bias, top-k by the biased score, clamped renormalization x WSCALE
-// ---------------------------------------------------------------------------------------------------------------
 void router_topk(const float* logits, const float* bias, int32_t* ids, float* weights, int ncols, int nexp, int topk,
                  void* stream);
 
 // ---------------------------------------------------------------------------------------------------------------
-// Attention.  `q` is [NHEADS*HD][ncols], `r` [NHEADS*RELLEN][ncols], `sink` [NHEADS][ncols] and `attn`
-// [NHEADS*HD][ncols], all column-per-token (a row element is `row + col * rows`).  `ck` / `cv` are the slot's cache:
-// a ring of WINDOW indexed by `pos % WINDOW` when `swa`, append-only indexed by `pos` otherwise.
+// Attention
 // ---------------------------------------------------------------------------------------------------------------
-void attention_n(const float* q, const float* ck, const float* cv, const float* r, const float* sink,
-                 const float* relbias, int base, int ncols, int swa, float* attn, void* stream);
-void attention_1(const float* q, const float* ck, const float* cv, const float* r, const float* sink,
-                 const float* relbias, int pos, int lo, int swa, float* attn, void* stream);
-/// shared-memory bytes one attention launch needs for `n_k` keys
+void attention_n(int mode, const float* q, const void* ck, const void* cv, const float* r, const float* sink,
+                 const float* relbias, int base, const int32_t* pos_d, int ncols, int swa, int cap,
+                 float* attn, void* stream);
 size_t attention_smem(int n_k);
+/// the largest key count the single-pass kernel takes (above it the tiled path runs)
+constexpr int kAttnSinglePass = 4096;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Output head and the depth mix
 // ---------------------------------------------------------------------------------------------------------------
-/// y[o] = softcap * tanh((W row o . x) / softcap) for o in [0, n_out)
 void head_f32(int ggml_type, const void* w, const float* x, float* y, int n_in, int n_out, float cap, void* stream);
-
-/// The host's `mix_states`: `bank` holds the depth bank's state pointers (oldest first, reversed internally),
-/// `cur` is the current stream, `query` is [nq][e].  `res` is [nq][ncols][e].  No virtual zero sink on the depth axis.
 void mix_states(const float* const* bank, int depth_bank, const float* cur, const float* query, float* res, int nq,
                 int e, int ncols, void* stream);
 

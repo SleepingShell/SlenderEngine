@@ -31,6 +31,8 @@ void dump_puti(const char* name, int rows, int cols, const int32_t* host);
 /// into a per-name buffer and writes every tensor once, with all `nt` columns, at `dump_flush`.  `dump_begin` fixes
 /// `nt`, so a name's buffer is allocated on its first column.  Same files and layout as `dump_put`.
 void dump_put_col(const char* name, int rows, int col, const float* host);
+/// the same, with this slice starting at row `row0` of the tensor (block-stacked tensors, one block a call)
+void dump_put_col_at(const char* name, int rows, int row0, int col, const float* host);
 void dump_puti_col(const char* name, int rows, int col, const int32_t* host);
 /// write every accumulated tensor (one file each) and close the index
 void dump_flush();
