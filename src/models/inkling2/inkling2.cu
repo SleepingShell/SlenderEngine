@@ -1972,6 +1972,10 @@ private:
     std::vector<int32_t> held_;
     std::vector<strata::runtime::PictureRef> imgs_;
     mutable uint64_t stamp_ = 0;
+
+public:
+    /// M2: the device model, for the profile's ledger (null on the host/replay paths).
+    strata::ink2gpu::GpuModel* gpu_model() const { return gpu_.get(); }
 };
 
 class InkBackend final : public strata::runtime::ModelBackend {
@@ -1995,6 +1999,11 @@ public:
     void reset_all() override {
         if (s_) s_->reset();
     }
+    /// M2: the decode step ledger, when STRATA_INK2_PROFILE=1 was set at open.  Nothing otherwise, so a default run's
+    /// output is unchanged.
+    void print_profile() override {
+        if (gpu() != nullptr) gpu()->print_profile();
+    }
 
 private:
     std::shared_ptr<const strata::GgufModel> gm_;
@@ -2002,6 +2011,10 @@ private:
     bool cpu_ = false;
     int64_t ctx_ = 0;
     std::unique_ptr<InkSession> s_;
+
+public:
+    /// M2: the session's device model (the profile prints the step ledger from the owner that holds it).
+    strata::ink2gpu::GpuModel* gpu() const { return s_ ? s_->gpu_model() : nullptr; }
 };
 
 }  // namespace

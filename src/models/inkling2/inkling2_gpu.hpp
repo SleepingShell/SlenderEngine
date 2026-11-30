@@ -52,6 +52,10 @@ public:
     /// Bytes of expert weights in the pinned host arena.
     size_t pinned_experts() const;
 
+    /// M2: print the decode step ledger when STRATA_INK2_PROFILE=1 was set at open (a no-op otherwise).  The caller
+    /// prints it once the run's steps are done; the ledger is process-wide and one engine owns the stream.
+    void print_profile() const;
+
 private:
     struct Impl;
     explicit GpuModel(std::unique_ptr<Impl> impl);

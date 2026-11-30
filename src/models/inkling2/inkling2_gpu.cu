@@ -251,6 +251,155 @@ Work split_work(float* base, int c) {
     return w;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// M2: the decode step ledger, behind STRATA_INK2_PROFILE=1.
+//
+// Default off.  When off, every entry point below returns on the first `if (!on)`, so a step issues exactly the same
+// launches, copies and synchronizes with exactly the same arguments as the build before this change - the gate proves
+// it byte for byte (m0-p1.bin vs the default-off p1 dump).
+//
+// When on, the step is bracketed by CUDA events at category granularity: each zone records an event at its start and
+// its end, and the ledger sums `end - start` per category.  The categories are the plan's M2 rows:
+//
+//   dense    the resident dense GEMVs (q, k, v, rel, sink, gate, wo) and the two conv projections
+//   moe_res  the resident (VRAM) MoE: build-jobs, gu/situ/down, and the combines
+//   pin_copy the pinned layers' PCIe staging: the job read-back (a host round trip) and the per-expert H2D copies
+//   pin_comp the pinned layers' GPU work on the staged copies
+//   attn_swa / attn_full  the 40 sliding-window slots and the 8 full-attention slots, kv_store + attention
+//   mix      mix_states and the control block
+//   conv     the short convs and the post-convs
+//   elem     rmsnorm/rmsplain, clips, sigmoid_mul, add_inplace, hist pushes, the D2D copies and the residual adds
+//   head     the output head (its own mix_states, rmsnorm, GEMV, softcap and the logits read-back)
+//
+// Anything the events do not cover is the host gap: launch cost, the driver, and whatever the host does between two
+// kernels.  The ledger prints it as `host`, with the exact launch count and the exact stream-synchronize count a step,
+// so the two disagreeing launch-cost figures in the plan get settled by a measurement rather than by a guess.
+//
+// Event overhead: two event records a zone, ~310 zones a step -> ~620 records, a few hundred ns each.  That is under a
+// millisecond on an 87 ms step and it is disclosed, not subtracted.
+enum ProfCat : int {
+    PC_DENSE = 0, PC_MOE_RES, PC_PIN_COPY, PC_PIN_COMP, PC_ATTN_SWA, PC_ATTN_FULL, PC_MIX, PC_CONV, PC_ELEM,
+    PC_HEAD, PC_COUNT
+};
+
+const char* prof_name(int c) {
+    switch (c) {
+    case PC_DENSE: return "dense_gemv";
+    case PC_MOE_RES: return "moe_resident";
+    case PC_PIN_COPY: return "pinned_pcie";
+    case PC_PIN_COMP: return "pinned_compute";
+    case PC_ATTN_SWA: return "attn_swa40";
+    case PC_ATTN_FULL: return "attn_full8";
+    case PC_MIX: return "mix_states";
+    case PC_CONV: return "convs";
+    case PC_ELEM: return "elementwise";
+    case PC_HEAD: return "head";
+    default: return "?";
+    }
+}
+
+/// The process's one ledger.  One engine, one stream, one step at a time - the same assumption the forward already makes.
+///
+/// Zones nest (the head contains a mix_states; the control block contains three GEMVs), so the stack is LIFO for the
+/// *open* order - but every zone gets its OWN event pair.  Sequential siblings would otherwise reuse the same slot, and
+/// the second zone's start record would overwrite the first zone's end record on the same stream, leaving the first's
+/// start matched to a later end (which is how a first attempt read 0.000 ms for everything).  `zones` is the current
+/// step's stack depth; `next` is the next free slot, never reused inside a step.
+struct Prof {
+    bool on = false;
+    static constexpr int kMaxZones = 1024;
+    cudaEvent_t ev[kMaxZones * 2] = {};
+    int kind[kMaxZones] = {};        ///< the category of slot z, whose events are ev[2z] (start) and ev[2z+1] (end)
+    int zones = 0;                   ///< the current step's stack depth (LIFO)
+    int next = 0;                    ///< the next free event slot in this step (never reused)
+    int created = 0;
+    cudaEvent_t step_a = nullptr, step_b = nullptr;
+    uint64_t launches_prev = 0;
+    uint64_t drains = 0;             ///< cudaStreamSynchronize calls inside the step
+    uint64_t steps = 0;
+    uint64_t zones_total = 0;        ///< zone opens over every step (the printed mean)
+    uint64_t prefill_chunks = 0;     ///< forward() calls that were prompt chunks, not decode steps (reported, not timed)
+    double acc[PC_COUNT] = {};
+    double wall = 0;
+    uint64_t launches = 0;
+    int truncated = 0;               ///< zones dropped because the pool ran out (reported, never silently)
+
+    bool ensure() {
+        if (created == 0 && !init()) return false;
+        return true;
+    }
+    bool init();
+    void reset() {
+        zones = 0;
+        next = 0;
+        drains = 0;
+        launches_prev = ink2_launch_count();
+        step_a = ev[0];
+    }
+    int open_zone(int cat) {
+        if (!on) return -1;
+        if (next >= kMaxZones) { ++truncated; return -1; }
+        const int slot = next++;
+        kind[slot] = cat;
+        cudaEventRecord(ev[slot * 2], g_stream);
+        ++zones;
+        ++zones_total;
+        return slot;
+    }
+    void close_zone(int slot) {
+        if (!on || slot < 0 || slot >= next) return;
+        cudaEventRecord(ev[slot * 2 + 1], g_stream);
+        --zones;
+    }
+    void close_step(cudaStream_t s) {
+        if (!on) return;
+        cudaEventRecord(step_b, s);
+        cudaStreamSynchronize(s);
+        const int n = std::min(next, kMaxZones);
+        for (int z = 0; z < n; ++z) {
+            float ms = 0;
+            if (cudaEventElapsedTime(&ms, ev[z * 2], ev[z * 2 + 1]) == cudaSuccess) acc[kind[z]] += ms;
+        }
+        float wms = 0;
+        if (cudaEventElapsedTime(&wms, step_a, step_b) == cudaSuccess) wall += wms;
+        const uint64_t now = ink2_launch_count();
+        launches += now - launches_prev;
+        launches_prev = now;
+        ++steps;
+    }
+};
+
+Prof g_prof;
+
+bool Prof::init() {
+    for (int i = 0; i < kMaxZones * 2; ++i) {
+        if (cudaEventCreate(&ev[i]) != cudaSuccess) return false;
+        ++created;
+    }
+    if (cudaEventCreate(&step_a) != cudaSuccess || cudaEventCreate(&step_b) != cudaSuccess) return false;
+    return true;
+}
+
+/// Does a zone open right now?  Set per chunk in `forward` (a decode step only).  A plain bool, so a prefill chunk
+/// pays one test a zone and no event record.
+bool g_zone = false;
+
+/// One zone, in the sense of the ledger: records its category's span.  A no-op when profiling is off, when the chunk is
+/// a prefill chunk rather than a decode step, and on close if the pool was full when it opened (that step is reported
+/// as truncated).
+struct ProfZone {
+    int slot;
+    explicit ProfZone(int c) : slot(g_zone ? g_prof.open_zone(c) : -1) {}
+    ~ProfZone() { g_prof.close_zone(slot); }
+};
+
+/// The stream synchronize the profile counts.  Every drain inside the step goes through here so the count is exact
+/// rather than estimated; when profiling is off it is the same `cudaStreamSynchronize` it always was.
+void sync_counted(cudaStream_t s) {
+    if (g_prof.on) ++g_prof.drains;
+    CK(cudaStreamSynchronize(s));
+}
+
 /// Read `bytes` back to the host, ordered against the engine's own stream.
 ///
 /// **`cudaMemcpy` is not enough here.**  The engine runs on a NON-BLOCKING stream, and a plain `cudaMemcpy` only
@@ -258,7 +407,7 @@ Work split_work(float* base, int c) {
 /// step's hot path.
 void read_back(void* dst, const void* src, size_t bytes, cudaStream_t s) {
     CK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, s));
-    CK(cudaStreamSynchronize(s));
+    sync_counted(s);   // a drain: counted by the M2 ledger
 }
 
 /// out[i] = scales[idx[i]] for the routed-expert scale gather (see gather_scales)
@@ -878,12 +1027,18 @@ void GpuModel::Impl::moe_apply(const Block& b, int ncols, int base) {
 
 
     if (L.where == Residency::Vram) {
+        ProfZone zr(PC_MOE_RES);   // resident: the three product launches and the combines
         // the pair is resident: the product kernels read it where it lies
         const unsigned char* gu = (const unsigned char*) L.dev;
         const unsigned char* dn = gu + L.gu_bytes;
         moe_experts_jobs(L.gu_type, L.dn_type, gu, dn, gu_e, dn_e, s_gu_d, s_dn_d, d_jobs, n_jobs, work.cur2, ncols,
                          work.parts, stream);
+        for (int t = 0; t < ncols; ++t)
+            moe_combine_at(work.parts, work.weights + (size_t) t, work.moe + (size_t) t * NE, NE, t * TOPK, TOPK, ncols,
+                           stream);
+        return;
     } else if (L.devmap != nullptr && std::getenv("STRATA_INK2_PINNED_DIRECT") != nullptr) {
+        ProfZone zr(PC_MOE_RES);   // read in place through the UVA alias: GPU work only, no host round trip
         // MR-7b: the pinned pair, read in place through the UVA alias.  The kernels already take the bytes between two
         // experts and a device pointer, so an arena the device can address needs no gather at all: the same three
         // launches as a resident layer, no host round trip, no staging copy.
@@ -891,6 +1046,10 @@ void GpuModel::Impl::moe_apply(const Block& b, int ncols, int base) {
         const unsigned char* dn = gu + L.gu_bytes;
         moe_experts_jobs(L.gu_type, L.dn_type, gu, dn, gu_e, dn_e, s_gu_d, s_dn_d, d_jobs, n_jobs, work.cur2, ncols,
                          work.parts, stream);
+        for (int t = 0; t < ncols; ++t)
+            moe_combine_at(work.parts, work.weights + (size_t) t, work.moe + (size_t) t * NE, NE, t * TOPK, TOPK, ncols,
+                           stream);
+        return;
     } else {
         const int sub = std::max(1, std::min(ncols, stage_tokens));
         std::vector<ExpertJob> hj((size_t) sub * TOPK), cj((size_t) sub * TOPK);
@@ -900,6 +1059,8 @@ void GpuModel::Impl::moe_apply(const Block& b, int ncols, int base) {
         for (int t0 = 0; t0 < ncols; t0 += sub) {
             const int nt = std::min(sub, ncols - t0);
             const int nj = nt * TOPK;
+            {
+            ProfZone zcopy(PC_PIN_COPY);   // the job read-back (a full host round trip) and the H2D staging copies
             read_back(hj.data(), d_jobs + (size_t) t0 * TOPK, sizeof(ExpertJob) * (size_t) nj, stream);
             for (int i = 0; i < nj; ++i) {
                 const int e = hj[(size_t) i].expert;
@@ -939,6 +1100,9 @@ void GpuModel::Impl::moe_apply(const Block& b, int ncols, int base) {
                 CK(cudaMemcpyAsync(st_sdn, sd.data(), sizeof(float) * (size_t) nj, cudaMemcpyHostToDevice, stream));
             }
             CK(cudaMemcpyAsync(d_jobs_c, cj.data(), sizeof(ExpertJob) * (size_t) nj, cudaMemcpyHostToDevice, stream));
+            }   // PC_PIN_COPY ends here: everything above is host work, H2D copies and the read-back drain
+            {
+            ProfZone zcomp(PC_PIN_COMP);   // the GPU work on the staged copies
             // The activations of this sub-batch start at token t0, and the staged jobs' `tok` is relative to that
             // base.  `ncols` stays the chunk width because `moe_combine_kernel` strides the weights by it.
             moe_experts_jobs(L.gu_type, L.dn_type, st_gu, st_dn, gu_e, dn_e, st_sgu, st_sdn, d_jobs_c, nj,
@@ -948,6 +1112,7 @@ void GpuModel::Impl::moe_apply(const Block& b, int ncols, int base) {
             for (int t = 0; t < nt; ++t)
                 moe_combine_at(work.parts + (size_t) t0 * TOPK * NE, work.weights + (size_t) (t0 + t),
                                work.moe + (size_t) (t0 + t) * NE, NE, t * TOPK, TOPK, ncols, stream);
+            }
         }
         return;   // the combines are already done
     }
@@ -969,6 +1134,7 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
                            cudaMemcpyDeviceToDevice, stream));
 
     if (ip > 0) {
+        ProfZone zp(PC_MIX);   // the depth-mix of this application
         const int nq = b.swa ? 1 : 3;
         const int nb = bank_n;
         for (int k = 0; k < nq; ++k)
@@ -985,6 +1151,7 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
         dump_tensor_blocks_col("mix_attn", il, w.inputs, NE, 3, c, base - g_dump_base, stream);
 
     if (msg_on) {
+        ProfZone zc(PC_MIX);   // the control block (its three GEMVs and the apply)
         for (int j = 0; j < 3; ++j)
             control_into(w.inputs + (size_t) j * NE * c, w.inputs + (size_t) j * NE * c, w.msg + (size_t) j * NE * c, b,
                          j, c);
@@ -994,6 +1161,8 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
         }
     }
 
+    {
+    ProfZone ze(PC_ELEM);   // the attention norms and their broadcast copies
     if (b.swa) {
         if (msg_on) {
             for (int j = 0; j < 3; ++j)
@@ -1009,7 +1178,10 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
         rmsnorm(w.inputs + (size_t) NE * c, b.kn.f(), w.xi + (size_t) NE * c, NE, c, stream);
         rmsnorm(w.inputs + (size_t) 2 * NE * c, b.vn.f(), w.xi + (size_t) 2 * NE * c, NE, c, stream);
     }
+    }   // PC_ELEM: the attention norms
 
+    {
+    ProfZone zde(PC_DENSE);   // q, k, v and their clips
     // Q with its per-head scale and the L2 clip; then MR-7b's tau on the full-attention layers
     gemv_f32(b.q.type, b.q.p, w.xi, w.proj, NE, 3072, c, stream);
     l2clip(w.proj, 3072, c, HD, b.qclip.f(), QKCLIP, stream);
@@ -1018,6 +1190,9 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
     // K / V projections -> the short conv.  `xk` / `xv` hold the PRE-conv projections (the conv history's input).
     gemv_f32(b.k.type, b.k.p, w.xi + (size_t) NE * c, w.xk, NE, KVROW, c, stream);
     gemv_f32(b.v.type, b.v.p, w.xi + (size_t) 2 * NE * c, w.xv, NE, KVROW, c, stream);
+    }
+    {
+    ProfZone zcv(PC_CONV);    // the short convs on K and V
     if (b.swa) {
         conv_static_nd(w.xk, b.kconv.f(), slot.hk, slot.filled_k, KVROW, c, w.k, stream);
         conv_static_nd(w.xv, b.vconv.f(), slot.hv, slot.filled_v, KVROW, c, w.v, stream);
@@ -1027,24 +1202,40 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
         gemv_f32(b.vconvp.type, b.vconvp.p, w.xi + (size_t) 2 * NE * c, w.dyn, NE, NCONV * NKVH, c, stream);
         conv_dynamic_nd(w.xv, b.vconv.f(), w.dyn, slot.hv, slot.filled_v, KVROW, c, w.v, stream);
     }
+    }
+    {
+    ProfZone ze2(PC_ELEM);    // the K/V clips
     l2clip(w.k, KVROW, c, HD, nullptr, QKCLIP, stream);
     vnorm(w.v, c, stream);
+    }
 
+    {
+    ProfZone zdr(PC_DENSE);   // the relative-position and sink projections
     gemv_f32(b.rel.type, b.rel.p, w.xi, w.proj2, NE, NHEADS * RELLEN, c, stream);
     l2clip(w.proj2, NHEADS * RELLEN, c, RELLEN, b.relclip.f(), RELCLIP, stream);
     if (!b.swa) tau_scale(nullptr, w.proj2, base, TAU_ALPHA, TAU_FLOOR, 1, c, stream);
 
     gemv_f32(b.sink.type, b.sink.p, w.xi, w.sink, NE, NHEADS, c, stream);
+    }
 
+    {
+    ProfZone za(b.swa ? PC_ATTN_SWA : PC_ATTN_FULL);   // the slot's kv_store and attention
     ensure_cap(slot, base + c - 1);
     kv_store(kv_mode, slot.ck, slot.cv, w.k, w.v, base, nullptr, c, b.swa ? 1 : 0, slot.cap, stream);
     attention_n(kv_mode, w.proj, slot.ck, slot.cv, w.proj2, w.sink, b.relbias.f(), base, nullptr, c, b.swa ? 1 : 0,
                 slot.cap, w.attn, stream);
+    }
 
+    {
+    ProfZone zout(PC_DENSE);  // the gate and the output projection
     gemv_f32(b.gate.type, b.gate.p, w.xi, w.gate, NE, NHEADS * HD, c, stream);
     sigmoid_mul(w.attn, w.gate, NHEADS * HD * c, stream);
     gemv_f32(b.out.type, b.out.p, w.attn, w.wo, NHEADS * HD, NE, c, stream);
+    }
+    {
+    ProfZone zpc(PC_CONV);    // the post-conv
     conv_static_nd(w.wo, b.postconv.f(), slot.hp, slot.filled_p, NE, c, w.post, stream);
+    }
 
     if (ip % 6 == 0) {
         if (bank_n >= kMaxBank) {
@@ -1059,6 +1250,8 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
     }
     CK(cudaMemcpyAsync(w.ffn_inp, w.post, sizeof(float) * (size_t) NE * c, cudaMemcpyDeviceToDevice, stream));
 
+    {
+    ProfZone zm(PC_MIX);   // the FFN's depth mix, the control block and its norm
     mix_states((const float* const*) bank_ptrs, bank_n, w.ffn_inp, b.ffnresq.f(), w.cur2, 1, NE, c, stream);
     if (msg_on) {
         CK(cudaMemcpyAsync(w.msg_in, w.msg + (size_t) 3 * NE * c, sizeof(float) * (size_t) NE * c,
@@ -1069,13 +1262,23 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
         rmsnorm(w.cur2, b.ffnnorm.f(), w.tmp, NE, c, stream);
         CK(cudaMemcpyAsync(w.cur2, w.tmp, sizeof(float) * (size_t) NE * c, cudaMemcpyDeviceToDevice, stream));
     }
+    }
 
+    {
+    ProfZone zr(PC_DENSE);   // the router's GEMV and its top-k
     gemv_f32(b.router.type, b.router.p, w.cur2, w.router, NE, NEXP, c, stream);
     router_topk(w.router, b.bias.f(), w.ids, w.weights, c, NEXP, TOPK, stream);
-    moe_apply(b, c, base);
+    }
+
+    moe_apply(b, c, base);   // zones itself: PC_MOE_RES, or PC_PIN_COPY + PC_PIN_COMP
 
 
+    {
+    ProfZone zc2(PC_CONV);   // the FFN post-conv
     conv_static_nd(w.moe, b.ffnpostconv.f(), slot.hm, slot.filled_m, NE, c, w.ffn_out, stream);
+    }
+    {
+    ProfZone ze3(PC_ELEM);   // the residual add and the four history pushes
     CK(cudaMemcpyAsync(w.res, w.ffn_inp, sizeof(float) * (size_t) NE * c, cudaMemcpyDeviceToDevice, stream));
     add_inplace(w.res, w.ffn_out, NE * c, stream);
 
@@ -1085,6 +1288,7 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
     hist_push_n(slot.hv, slot.filled_v, w.xv, KVROW, c, keep_from, stream);
     hist_push_n(slot.hp, slot.filled_p, w.wo, NE, c, keep_from, stream);
     hist_push_n(slot.hm, slot.filled_m, w.moe, NE, c, keep_from, stream);
+    }
 
     if (ink2::dump_enabled()) {
         dump_tensor_col("l_in", il, w.inp_sa, NE, c, base - g_dump_base, stream);
@@ -1127,14 +1331,25 @@ void GpuModel::Impl::forward(const int32_t* ids, int n, float* logits_host) {
     ensure_bank(n);
     Work& w = work;
 
+    // M2: the step's bracket.  A DECODE step is `n == 1`; a prompt is the same forward run over chunks of up to
+    // `max_cols` columns, and a chunk is not a step (a 32K prompt is 64 of them, which would both swamp the mean and
+    // overrun the zone pool).  Prefill chunks are counted separately and reported as such.
+    const bool prof_step = g_prof.on && n == 1;
+    if (g_prof.on && n != 1) ++g_prof.prefill_chunks;
+    g_zone = prof_step;
+    if (prof_step) g_prof.reset();
+
     // the ids arrive on the host: one H2D copy into the model's permanent token buffer (a chunk at most), then the
     // kernel reads them like any other device array
+    {
+    ProfZone ze(PC_ELEM);   // the embedding, its norm and the H2D of the ids
     CK(cudaMemcpyAsync(d_tok, ids, sizeof(int32_t) * (size_t) n, cudaMemcpyHostToDevice, stream));
     embed_rows(emb.type, emb.p, emb.bytes / (size_t) emb.n_out, d_tok, n, NE, w.cur, stream);
     if (ink2::dump_enabled()) dump_tensor_plain("emb", w.cur, NE, n, base - g_dump_base, stream);
     rmsnorm(w.cur, tok_norm.f(), w.tmp, NE, n, stream);
     CK(cudaMemcpyAsync(w.cur, w.tmp, sizeof(float) * (size_t) NE * n, cudaMemcpyDeviceToDevice, stream));
     if (ink2::dump_enabled()) dump_tensor_plain("tok_norm", w.cur, NE, n, base - g_dump_base, stream);
+    }
 
     // the prelude, and what every later pass resets to
     bank_n = 0;
@@ -1193,7 +1408,7 @@ void GpuModel::Impl::forward(const int32_t* ids, int n, float* logits_host) {
         for (int i = 0; i < prev_n; ++i) prev_bank_cols[i] = prev_bank + (size_t) i * nke;
         CK(cudaMemcpyAsync(bank_prev_ptrs, prev_bank_cols, sizeof(float*) * (size_t) std::max(prev_n, 1),
                            cudaMemcpyHostToDevice, stream));
-        CK(cudaStreamSynchronize(stream));
+        sync_counted(stream);   // the pass's drain (counted by the M2 ledger)
     }
     msg_on = false;
     for (int il = CORE1; il < NPHYS; ++il) apply(il, il, n, base);
@@ -1201,13 +1416,18 @@ void GpuModel::Impl::forward(const int32_t* ids, int n, float* logits_host) {
         mix_states((const float* const*) bank_ptrs, bank_n, w.cur, out_res_q.f(), w.tmp, 1, NE, n, stream);
         dump_tensor_plain("out_mixed", w.tmp, NE, n, base - g_dump_base, stream);
     }
+    {
+    ProfZone zh(PC_HEAD);   // the output head, including its logits read-back drain
     head_row(n, logits_host);
+    }
     if (ink2::dump_enabled()) {
         std::vector<float> logits((size_t) N_VOCAB_UNPADDED);
         dump_tensor_plain("out_normed", w.cur2, NE, n, base - g_dump_base, stream);
         std::memcpy(logits.data(), logits_host, sizeof(float) * logits.size());
         ink2::dump_put("logits", N_VOCAB_UNPADDED, 1, logits.data());
     }
+    if (prof_step) g_prof.close_step(stream);
+    g_zone = false;
     pos += n;
 }
 
@@ -1248,6 +1468,21 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t co
     impl->kv_mode = kv_mode_from_name(std::getenv("STRATA_INK2_KV"));
     if (impl->kv_mode < 0) impl->kv_mode = KV_MODE_Q8;
     set_acc_double(env_int("STRATA_INK2_ACC_DOUBLE", 0) != 0);
+    // M2: the decode step ledger, default off.  Both halves read the same switch: the kernel launch counter in
+    // ink2_kernels.cu and the event zones here.
+    {
+        const bool on = env_int("STRATA_INK2_PROFILE", 0) != 0;
+        set_ink2_profile(on);
+        g_prof.on = on;
+        if (on) {
+            if (!g_prof.ensure())
+                std::fprintf(stderr, "ink2gpu: STRATA_INK2_PROFILE=1 but the CUDA events could not be created; the "
+                                     "ledger is off\n");
+            else
+                std::fprintf(stderr, "ink2gpu: STRATA_INK2_PROFILE=1: the step ledger is on (CUDA events, %d zones, "
+                                     "counted launches and drains)\n", Prof::kMaxZones);
+        }
+    }
     impl->max_cols = std::max(1, std::min(kMaxColsCeiling, env_int("STRATA_INK2_COLS", kMaxColsDefault)));
     impl->load_dense();
     impl->place_experts();
@@ -1293,13 +1528,48 @@ bool GpuModel::step(int token, std::vector<float>& logits) {
     logits.resize((size_t) N_VOCAB_UNPADDED);
     const int32_t tok = token;
     impl_->forward(&tok, 1, logits.data());
-    CK(cudaStreamSynchronize(impl_->stream));
+    sync_counted(impl_->stream);   // the step's drain (counted by the M2 ledger)
     return true;
+}
+
+/// M2: the step ledger, printed when the run ends and STRATA_INK2_PROFILE=1 was set.  One line a category with the mean
+/// milliseconds a step, the share, and - for the exactness the plan asks for - the counted kernel launches and stream
+/// drains a step, plus the host gap (the wall step time the events do not cover: launch cost, the driver, and the host
+/// between two kernels).
+static void print_step_ledger() {
+    const Prof& p = g_prof;
+    if (!p.on || p.steps == 0) return;
+    const double n = (double) p.steps;
+    std::fprintf(stderr,
+                 "ink2gpu PROFILE: %llu steps, wall %.3f ms/step (CUDA events, %.3f ms of it in the zones)\n",
+                 (unsigned long long) p.steps, p.wall / n, [&] {
+                     double s = 0;
+                     for (int c = 0; c < PC_COUNT; ++c) s += p.acc[c];
+                     return s / n;
+                 }());
+    std::fprintf(stderr, "ink2gpu PROFILE: %-14s %10s %8s\n", "category", "ms/step", "share");
+    double zoned = 0;
+    for (int c = 0; c < PC_COUNT; ++c) zoned += p.acc[c];
+    for (int c = 0; c < PC_COUNT; ++c) {
+        const double ms = p.acc[c] / n;
+        std::fprintf(stderr, "ink2gpu PROFILE: %-14s %10.3f %7.1f%%\n", prof_name(c), ms, zoned > 1e-9 ? 100.0 * p.acc[c] / zoned : 0.0);
+    }
+    const double wall = p.wall / n;
+    const double gap = wall - zoned / n;
+    std::fprintf(stderr, "ink2gpu PROFILE: %-14s %10.3f %7.1f%%\n", "host_gap", gap, wall > 1e-9 ? 100.0 * gap / wall : 0.0);
+    std::fprintf(stderr, "ink2gpu PROFILE: launches/step %llu, stream drains/step %llu, zones/step %.1f%s\n",
+                 (unsigned long long) (p.launches / p.steps), (unsigned long long) (p.drains / p.steps),
+                 (double) p.zones_total / n, p.truncated ? " (a step overran the zone pool; that step's tail is in host_gap)" : "");
+    if (p.prefill_chunks)
+        std::fprintf(stderr, "ink2gpu PROFILE: %llu prefill chunks were run and not timed (a chunk is not a decode step)\n",
+                     (unsigned long long) p.prefill_chunks);
 }
 
 int64_t GpuModel::position() const { return impl_->pos; }
 
 void GpuModel::reset() { impl_->reset_state(); }
+
+void GpuModel::print_profile() const { print_step_ledger(); }
 
 void GpuModel::vram(size_t& dense, size_t& experts, size_t& state, size_t& staging) const {
     dense = impl_->dense_bytes;

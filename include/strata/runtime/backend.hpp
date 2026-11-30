@@ -129,6 +129,9 @@ public:
     virtual void sync() {}
     /// The backend's own counters, for the gates (`report(stderr)` before exit).
     virtual void report(std::FILE*) {}
+    /// M2: a backend's decode step ledger, when it was asked for one by its own switch.  Defaulted to nothing, so no
+    /// other family compiles or behaves differently; the plain modes call it once, after the last step.
+    virtual void print_profile() {}
 
     // ---- MR-3c: the optional capabilities the serve loop drives.  Defaulted to nullptr, so a backend without one
     // compiles unchanged and the loop answers the requests that need it with ERR (see serve.hpp).  No model's name

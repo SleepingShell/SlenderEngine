@@ -83,6 +83,22 @@ size_t kv_row_bytes(int mode, int rows) noexcept;
 size_t kv_bytes(int mode, int rows, int cap) noexcept;
 
 // ---------------------------------------------------------------------------------------------------------------
+// M2: the launch counter behind STRATA_INK2_PROFILE=1.
+//
+// The ledger needs the *exact* number of kernel launches a decode step issues, and a hand-kept tally at the call sites
+// would drift the first time someone adds a kernel.  Instead every launcher in ink2_kernels.cu bumps this counter at
+// the top of its own body (one place each), and the profile prints the delta a step.  `ink2_launch()` is a branch on a
+// process-wide bool: when profiling is off it is one predictable test and a not-taken branch, no clock, no allocation,
+// no change to any launch or to any argument - so a default-off run is bit-identical to the build before it.
+// `ink2_launch_count()` is read once a step by the profile only.
+// ---------------------------------------------------------------------------------------------------------------
+void ink2_launch() noexcept;
+uint64_t ink2_launch_count() noexcept;
+/// called once at open from the env (STRATA_INK2_PROFILE); the launchers read the same flag
+void set_ink2_profile(bool on);
+bool ink2_profile() noexcept;
+
+// ---------------------------------------------------------------------------------------------------------------
 // Elementwise
 // ---------------------------------------------------------------------------------------------------------------
 void rmsnorm(const float* x, const float* w, float* y, int ne0, int ncols, void* stream);

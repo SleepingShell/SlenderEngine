@@ -119,6 +119,7 @@ int run_tokens(ModelBackend& be, std::string tokens, std::string force, std::str
     std::fprintf(stderr, "strata-q36: prompt %zu tokens in %.1f ms (%.1f tok/s), %zu generated in %.1f ms (%.1f tok/s)\n",
                  prompt.size(), pp_ms, prompt.size() / (pp_ms / 1000.0), gen.size(), ms_since(t1),
                  gen.size() / (ms_since(t1) / 1000.0));
+    be.print_profile();   // M2: nothing unless the backend was asked for its ledger
     return 0;
 }
 

@@ -250,6 +250,20 @@ bool g_acc_double = false;
 void set_acc_double(bool on) { g_acc_double = on; }
 bool acc_double() { return g_acc_double; }
 
+// M2: the launch counter (see ink2_kernels.hpp).  A plain uint64_t bumped with a relaxed add: the launchers run on one
+// host thread, so no atomic is needed; the profile reads it between steps.
+namespace {
+bool g_profile = false;
+uint64_t g_launches = 0;
+}  // namespace
+
+void set_ink2_profile(bool on) { g_profile = on; }
+bool ink2_profile() noexcept { return g_profile; }
+void ink2_launch() noexcept {
+    if (g_profile) ++g_launches;
+}
+uint64_t ink2_launch_count() noexcept { return g_launches; }
+
 int kv_mode_from_name(const char* name) {
     if (name == nullptr) return -1;
     if (std::strcmp(name, "f32") == 0) return KV_MODE_F32;
@@ -412,38 +426,48 @@ __global__ void tau_kernel(float* q, float* r, int pos0, float alpha, int floor,
 }  // namespace
 
 void rmsnorm(const float* x, const float* w, float* y, int ne0, int ncols, void* stream) {
+    ink2_launch();
     rmsnorm_kernel<<<ncols, 256, 0, (cudaStream_t) stream>>>(x, w, y, ne0, ncols, w != nullptr);
 }
 void rmsplain(const float* x, float* y, int ne0, int ncols, void* stream) { rmsnorm(x, nullptr, y, ne0, ncols, stream); }
 void rmsplain_into(float* y, int row0, int ystride, const float* x, int ne0, int ncols, void* stream) {
+    ink2_launch();
     rmsnorm_into_kernel<<<ncols, 256, 0, (cudaStream_t) stream>>>(x, nullptr, y, ne0, ncols, row0, ystride, 0);
 }
 void sigmoid_mul(float* y, const float* z, int n, void* stream) {
+    ink2_launch();
     sigmoid_mul_kernel<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(y, z, n);
 }
 void sigmoid(const float* x, float* y, int n, void* stream) {
+    ink2_launch();
     sigmoid_kernel<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(x, y, n);
 }
 void softcap(float* y, int n, float cap, void* stream) {
+    ink2_launch();
     softcap_kernel<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(y, n, cap);
 }
 void l2clip(float* x, int rows, int ncols, int group, const float* scale, float threshold, void* stream) {
+    ink2_launch();
     dim3 grid((unsigned) (rows / group), (unsigned) ncols);
     l2clip_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(x, rows, ncols, group, scale, threshold);
 }
 void axpy(float* y, const float* x, float a, float b, int n, void* stream) {
+    ink2_launch();
     axpy_kernel<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(y, x, a, b, n);
 }
 void add_inplace(float* y, const float* x, int n, void* stream) {
+    ink2_launch();
     add_inplace_kernel<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(y, x, n);
 }
 void dequant_f32(int ggml_type, const void* src, float* dst, int64_t n, void* stream) {
+    ink2_launch();
     dequant_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
         ggml_type, (const unsigned char*) src, dst, (long) n);
 }
 void copy_cols(float* dst, const float* src, int rows, int ncols, void* stream) {
     const long n = (long) rows * ncols;
     if (n <= 0) return;
+    ink2_launch();
     copy_cols_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(dst, src, rows, ncols);
 }
 
@@ -458,6 +482,7 @@ void tau_scale(float* q, float* r, int base, float alpha, int floor, int full, i
     const int rows = (q != nullptr ? q_rows : 0) > (r != nullptr ? r_rows : 0) ? (q ? q_rows : r_rows)
                                                                                : (r ? r_rows : q_rows);
     dim3 grid((unsigned) ((rows + 255) / 256), (unsigned) ncols);
+    ink2_launch();
     tau_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(q, r, base, alpha, floor, ncols, q_rows, r_rows);
 }
 
@@ -571,45 +596,55 @@ __global__ void embed_rows_kernel(int type, const unsigned char* __restrict__ ta
 void conv_static_n(const float* x, const float* w, const float* hist, int filled, int rows, int ncols, float* y,
                    void* stream) {
     dim3 grid((unsigned) ((rows + 255) / 256), (unsigned) ncols);
+    ink2_launch();
     conv_static_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(x, w, hist, filled, nullptr, rows, ncols, y);
 }
 
 void conv_static_nd(const float* x, const float* w, const float* hist, const int* filled_d, int rows, int ncols,
                     float* y, void* stream) {
     dim3 grid((unsigned) ((rows + 255) / 256), (unsigned) ncols);
+    ink2_launch();
     conv_static_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(x, w, hist, 0, filled_d, rows, ncols, y);
 }
 
 void conv_dynamic_n(const float* x, const float* w, const float* dyn, const float* hist, int filled, int rows,
                     int ncols, float* y, void* stream) {
     dim3 grid((unsigned) ((rows + 255) / 256), (unsigned) ncols);
+    ink2_launch();
     conv_dynamic_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(x, w, dyn, hist, filled, nullptr, rows, ncols, y);
 }
 
 void conv_dynamic_nd(const float* x, const float* w, const float* dyn, const float* hist, const int* filled_d,
                      int rows, int ncols, float* y, void* stream) {
     dim3 grid((unsigned) ((rows + 255) / 256), (unsigned) ncols);
+    ink2_launch();
     conv_dynamic_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(x, w, dyn, hist, 0, filled_d, rows, ncols, y);
 }
 
 void hist_push(float* hist, int* filled, const float* col, int rows, void* stream) {
+    ink2_launch();
     hist_push_kernel<<<(rows + 255) / 256, 256, 0, (cudaStream_t) stream>>>(hist, col, rows);
+    ink2_launch();
     hist_filled_inc_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(filled);
 }
 
 void hist_push_n(float* hist, int* filled, const float* cols, int rows, int ncols, int keep_from, void* stream) {
     if (keep_from >= ncols) return;
+    ink2_launch();
     hist_push_n_kernel<<<(rows + 255) / 256, 256, 0, (cudaStream_t) stream>>>(hist, cols, rows, keep_from, ncols);
     const int n = ncols - keep_from;
+    ink2_launch();
     hist_filled_set_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(filled, n < NCONV - 1 ? n : NCONV - 1);
 }
 
 void vnorm(float* v, int ncols, void* stream) {
     dim3 grid(NKVH, (unsigned) ncols);
+    ink2_launch();
     vnorm_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(v, ncols);
 }
 
 void embed_row(int ggml_type, const void* table, size_t row_bytes_v, int row, int n, float* out, void* stream) {
+    ink2_launch();
     embed_row_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
         ggml_type, (const unsigned char*) table, row_bytes_v, row, n, out);
 }
@@ -617,6 +652,7 @@ void embed_row(int ggml_type, const void* table, size_t row_bytes_v, int row, in
 void embed_rows(int ggml_type, const void* table, size_t row_bytes_v, const int32_t* ids, int n_tok, int n, float* out,
                 void* stream) {
     if (n_tok <= 0) return;
+    ink2_launch();
     embed_rows_kernel<<<n_tok, 256, 0, (cudaStream_t) stream>>>(
         ggml_type, (const unsigned char*) table, row_bytes_v, ids, n, out);
 }
@@ -666,6 +702,7 @@ __global__ void quantize_q8_1_kernel(const float* __restrict__ x, unsigned char*
 size_t q8_1_bytes(int n_in, int ncols) { return (size_t) (n_in / 32) * 36 * (size_t) ncols; }
 
 void quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, void* stream) {
+    ink2_launch();
     quantize_q8_1_kernel<<<(n_in / 32) * ncols, 32, 0, (cudaStream_t) stream>>>(x, (unsigned char*) x_q8_1, n_in,
                                                                               ncols);
 }
@@ -703,6 +740,7 @@ void gemv_f32(int ggml_type, const void* w, const float* x, float* y, int n_in, 
         std::exit(1);
     }
     const int blocks = (n_out + kRowsPerBlock - 1) / kRowsPerBlock;
+    ink2_launch();
     if (g_acc_double)
         gemv_f32_kernel<double><<<blocks, 32 * kRowsPerBlock, 0, (cudaStream_t) stream>>>(
             ggml_type, (const unsigned char*) w, x, y, n_in, n_out, ncols);
@@ -842,16 +880,21 @@ void moe_experts_jobs(int gu_type, int dn_type, const void* gu_w, const void* dn
     const dim3 gu_grid((2 * NFF + kRowsPerBlock - 1) / kRowsPerBlock, (unsigned) n_jobs);
     const dim3 n_grid((NFF + 255) / 256, (unsigned) n_jobs);
     const dim3 dn_grid((NE + kRowsPerBlock - 1) / kRowsPerBlock, (unsigned) n_jobs);
+    ink2_launch();   // the gu/situ/down trio is three launches, counted one each
     if (g_acc_double) {
         moe_gu_kernel<double><<<gu_grid, 32 * kRowsPerBlock, 0, (cudaStream_t) stream>>>(
             gu_type, (const unsigned char*) gu_w, (int) gu_rb, gu_stride, NE, s_gu, jobs, n_jobs, 2 * NFF, x, g);
+        ink2_launch();
         situ_kernel<<<n_grid, 256, 0, (cudaStream_t) stream>>>(g, act, n_jobs, NFF);
+        ink2_launch();
         moe_down_kernel<double><<<dn_grid, 32 * kRowsPerBlock, 0, (cudaStream_t) stream>>>(
             dn_type, (const unsigned char*) dn_w, (int) dn_rb, dn_stride, NE, s_dn, jobs, n_jobs, NFF, act, parts);
     } else {
         moe_gu_kernel<float><<<gu_grid, 32 * kRowsPerBlock, 0, (cudaStream_t) stream>>>(
             gu_type, (const unsigned char*) gu_w, (int) gu_rb, gu_stride, NE, s_gu, jobs, n_jobs, 2 * NFF, x, g);
+        ink2_launch();
         situ_kernel<<<n_grid, 256, 0, (cudaStream_t) stream>>>(g, act, n_jobs, NFF);
+        ink2_launch();
         moe_down_kernel<float><<<dn_grid, 32 * kRowsPerBlock, 0, (cudaStream_t) stream>>>(
             dn_type, (const unsigned char*) dn_w, (int) dn_rb, dn_stride, NE, s_dn, jobs, n_jobs, NFF, act, parts);
     }
@@ -859,12 +902,14 @@ void moe_experts_jobs(int gu_type, int dn_type, const void* gu_w, const void* dn
 
 void moe_combine_at(const float* parts, const float* weights, float* y, int n_out, int first, int topk, int wstride,
                     void* stream) {
+    ink2_launch();
     moe_combine_kernel<<<(n_out + 255) / 256, 256, 0, (cudaStream_t) stream>>>(parts, weights, y, n_out, first, topk,
                                                                               wstride);
 }
 
 void moe_build_jobs(const int32_t* ids, const float* weights, int ncols, int topk, ExpertJob* jobs, void* stream) {
     const int n = ncols * topk;
+    ink2_launch();
     moe_build_jobs_kernel<<<(n + 127) / 128, 128, 0, (cudaStream_t) stream>>>(ids, weights, ncols, topk, jobs);
 }
 
@@ -877,6 +922,7 @@ __global__ void control_apply_kernel(float* __restrict__ dst, const float* __res
 
 void control_apply(float* dst, const float* cur, const float* msg, const float* gain, const float* forget, int n,
                    void* stream) {
+    ink2_launch();
     control_apply_kernel<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(dst, cur, msg, gain, forget, n);
 }
 
@@ -970,6 +1016,8 @@ void kv_store(int mode, void* ck, void* cv, const float* k, const float* v, int 
     const dim3 grid((unsigned) ((blocks + 127) / 128), (unsigned) ncols);
     unsigned char* kp = (unsigned char*) ck;
     unsigned char* vp = (unsigned char*) cv;
+    ink2_launch();   // K
+    ink2_launch();   // V
     if (mode == KV_MODE_Q8) {
         kv_store_kernel<KV_MODE_Q8><<<grid, 128, 0, (cudaStream_t) stream>>>(kp, k, base, pos_d, ncols, swa, cap, blocks);
         kv_store_kernel<KV_MODE_Q8><<<grid, 128, 0, (cudaStream_t) stream>>>(vp, v, base, pos_d, ncols, swa, cap, blocks);
@@ -1033,6 +1081,7 @@ __global__ void router_topk_kernel(const float* __restrict__ logits, const float
 
 void router_topk(const float* logits, const float* bias, int32_t* ids, float* weights, int ncols, int nexp, int topk,
                  void* stream) {
+    ink2_launch();
     router_topk_kernel<<<ncols, 128, (size_t) nexp * 2 * sizeof(float), (cudaStream_t) stream>>>(
         logits, bias, ids, weights, ncols, nexp, topk);
 }
@@ -1228,6 +1277,7 @@ void attention_launch(const float* q, const void* ck, const void* cv, const floa
         const float* sk = sink + (size_t) c * NHEADS;
         float* ac = attn + (size_t) c * (size_t) (NHEADS * HD);
         const bool dbl = g_acc_double;
+        ink2_launch();   // one attention kernel a column
         if (n_k <= kAttnSinglePass) {
             const size_t smem = attention_smem(n_k);
             if (dbl)
@@ -1343,6 +1393,7 @@ void mix_states(const float* const* bank, int depth_bank, const float* cur, cons
     const int depth = depth_bank + 1;
     const size_t inv_bytes = (size_t) ((depth * (int) sizeof(float) + 7) / 8) * 8;
     const size_t smem = inv_bytes + (size_t) depth * 2 * sizeof(double);
+    ink2_launch();
     mix_states_kernel<<<dim3((unsigned) nq, (unsigned) ncols), 256, smem, (cudaStream_t) stream>>>(
         bank, depth_bank, cur, query, res, nq, e, ncols);
 }
