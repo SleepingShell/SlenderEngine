@@ -1892,6 +1892,27 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(runtime_echo_backend_test PRIVATE include)
   add_test(NAME runtime_echo_backend_test COMMAND runtime_echo_backend_test)
 
+  # MR-7c: two real requests over the serve loop on a pipe - a STOP sent between them (every reply that ends at its stop
+  # token sends one) must not end the next request at its first token.  The report: Turn 2 of an Inkling 2 chat came back
+  # as one token, finish "cancel", read by the server as "length".  CPU only: a scripted backend, no model file.
+  add_executable(runtime_serve_two_turns_test tests/runtime/serve_two_turns_test.cpp src/runtime/serve.cpp
+                 src/runtime/sampling.cpp src/runtime/cli.cpp)
+  target_include_directories(runtime_serve_two_turns_test PRIVATE include)
+  add_test(NAME runtime_serve_two_turns_test COMMAND runtime_serve_two_turns_test)
+
+  # MR-7c: --max-context / --ctx and its default, read by any backend's factory (the Inkling 2 session reported READY
+  # 1,048,576 while the config passed --max-context 32768).  Header + one small TU, CPU.
+  add_executable(runtime_cli_test tests/runtime/cli_test.cpp src/runtime/cli.cpp)
+  target_include_directories(runtime_cli_test PRIVATE include)
+  add_test(NAME runtime_cli_test COMMAND runtime_cli_test)
+
+  # MR-7c: the context boundary, proved on the shared rule both layers use (include/strata/core/ctx_bound.hpp) - a
+  # sequence fills to ctx-1, every row it writes is inside the slot's cap, and the next cell is refused with nothing
+  # written.  Header only, CPU.
+  add_executable(ctx_bound_test tests/core/ctx_bound_test.cpp src/runtime/cli.cpp)
+  target_include_directories(ctx_bound_test PRIVATE include)
+  add_test(NAME ctx_bound_test COMMAND ctx_bound_test)
+
   # The GPU test runs ON THE TARGET PC. `--selftest` allocates
   # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -
   # which is correct: an engine that targets one GPU should not report a pass for having no GPU.

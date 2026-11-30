@@ -104,6 +104,14 @@ std::vector<int32_t> parse_ids(const std::string& s) {
     return out;
 }
 
+int64_t context_from_args(int argc, char** argv, int64_t dflt) {
+    for (int i = 1; i < argc; ++i) {
+        if ((std::strcmp(argv[i], "--max-context") == 0 || std::strcmp(argv[i], "--ctx") == 0) && i + 1 < argc)
+            return std::strtoll(argv[i + 1], nullptr, 10);
+    }
+    return dflt;
+}
+
 std::string model_path(int argc, char** argv) {
     for (int i = 1; i + 1 < argc; ++i)
         if (!std::strcmp(argv[i], "--model") || !std::strcmp(argv[i], "--native")) return argv[i + 1];

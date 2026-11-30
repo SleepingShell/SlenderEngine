@@ -64,6 +64,7 @@ from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, anthro
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
+from serve import inkling  # noqa: E402
 from serve import runconfig  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
@@ -4572,23 +4573,43 @@ class ByteTokenizer:
 
 
 # ------------------------------------------------------------------------------------------------ end tokens
+def one_token_id(tokenizer, text: str) -> int | None:
+    """The id of `text` where the tokenizer makes it ONE token, else None."""
+    got = tokenizer.encode(text, parse_special=True)
+    return int(got[0]) if len(got) == 1 else None
+
+
+def declared_eos_ids(tokenizer) -> set[int]:
+    """The end-of-turn ids the tokenizer itself names, in either spelling.
+
+    A pack this tree writes (tools/dsv41/pack_gguf.py) names them "eos" / "eot" / "bos" / "pad".  A tokenizer exported
+    from a GGUF keeps the GGUF keys instead: Inkling 2 Mini's tokenizer.json says "tokenizer.ggml.eos_token_id": 200006,
+    so a lookup for "eos" alone found nothing, and the reply ran on past <|content_model_end_sampling|> turn after
+    turn until max_tokens."""
+    specials = getattr(tokenizer, "special_ids", None) or {}
+    ids: set[int] = set()
+    for key in ("eos", "eot", "tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"):
+        value = specials.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            ids.add(int(value))
+    return ids
+
+
 def end_token_ids(tokenizer) -> set[int]:
-    """The ids that end a reply for a tokenizer whose family was not named (Service.set_family sets them for DeepSeek).
+    """The ids that end a reply for a tokenizer whose family was not named (Service.set_family sets them for DeepSeek
+    and Inkling 2).
 
     Qwen's <|im_end|> and <|endoftext|> end a reply only where each is ONE token.  A tokenizer without them (DeepSeek-V4.1's
     splits "<|im_end|>" into '<', '|', 'im', '_end', '|', '>') would make every piece of them a stop id: the reply ended in front
     of the first "|", ">", "end", "of", "text" or "im" it wrote, so "Nerazim" came out as "Neraz" (#4576, and a table's first
-    "|" in #4137).  Those ids are left out, and the end token the tokenizer names (special_ids "eos") ends the reply instead."""
+    "|" in #4137).  Those ids are left out.  The end id the tokenizer itself names (special_ids, either spelling - see
+    declared_eos_ids) is always one of them: Inkling 2's own end token is not <|endoftext|> (which it also has, as a pad)."""
     ids: set[int] = set()
     for marker in (IM_END, "<|endoftext|>"):
-        got = tokenizer.encode(marker, parse_special=True)
-        if len(got) == 1:
-            ids.add(int(got[0]))
-    if not ids:
-        eos = (getattr(tokenizer, "special_ids", None) or {}).get("eos")
-        if eos is not None:
-            ids.add(int(eos))
-    return ids
+        got = one_token_id(tokenizer, marker)
+        if got is not None:
+            ids.add(got)
+    return ids | declared_eos_ids(tokenizer)
 
 
 # ------------------------------------------------------------------------------------------------ core
@@ -4876,6 +4897,10 @@ class Service:
         self.restore_after_load = None                    # a session file an image job saved before it unloaded
         self.stop_ids = end_token_ids(tokenizer)
         self.family = None                              # the model family ("deepseek41"): set_family() below
+        # #123 / #1053: what closes a thinking written past its budget or retried.  Inkling 2 closes its blocks with
+        # `<|end_message|>` (serve/inkling.py), so set_family() swaps these for its markers.
+        self.reasoning_close = REASONING_CLOSE
+        self.reasoning_wrap_up = REASONING_WRAP_UP
         self.parser_cls = OutputParser                  # reads the model's output (reasoning, content, tool calls)
         # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
         # same ids as a full encode: tools/strata_tokenizer.py PromptEncoder).  Tokenizers without resume points
@@ -4891,14 +4916,28 @@ class Service:
 
     def set_family(self, family: str | None) -> None:
         """A family whose text differs from the Qwen form this server was written for (DeepSeek-V4.1: its own end
-        token, DSML tool calls, reasoning-effort words).  The others keep the defaults."""
+        token, DSML tool calls, reasoning-effort words; Inkling 2: typed content blocks, its own end token, its own
+        tool-call JSON).  The others keep the defaults."""
         self.family = family
+        self.reasoning_close, self.reasoning_wrap_up = REASONING_CLOSE, REASONING_WRAP_UP
         if family == "deepseek41":
             from serve import dsml
             eos = (getattr(self.tok, "special_ids", None) or {}).get("eos", 1)
             self.stop_ids = {int(eos)}
             self.parser_cls = dsml.DsmlOutputParser
             self._force_text = dsml.to_dsml_force
+        elif family == "inkling2":
+            from serve import inkling
+            # the tokenizer's own end token, in either spelling, and <|content_model_end_sampling|> outright: a pack
+            # whose special_ids are missing must still stop at the token the model ends its turn with
+            stop = end_token_ids(self.tok)
+            marker = one_token_id(self.tok, inkling.CONTENT_END_SAMPLING)
+            if marker is not None:
+                stop.add(marker)
+            self.stop_ids = stop
+            self.parser_cls = inkling.InklingOutputParser
+            self._force_text = inkling.to_inkling_force
+            self.reasoning_close, self.reasoning_wrap_up = inkling.REASONING_CLOSE, inkling.REASONING_WRAP_UP
         import serve.frontend as _frontend
         _frontend.use_family(family)
 
@@ -6611,7 +6650,7 @@ class Service:
                             # #1053: the model wrote its reasoning and stopped before </think>: the client would get
                             # an empty answer.  Close the thinking once and let it answer.
                             close_retried = True
-                            extra = self.tok.encode(REASONING_CLOSE, parse_special=True)
+                            extra = self.tok.encode(self.reasoning_close, parse_special=True)
                             if max_new - n - len(extra) >= 1:
                                 print("[strata] the reply ended inside its thinking with no answer: closing the "
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
@@ -6635,7 +6674,7 @@ class Service:
                         # thinking ended, after the blank line the template puts before a call.
                         if wrap:
                             budget = st["thinking_budget"] = None
-                            text = REASONING_WRAP_UP + (force or "")
+                            text = self.reasoning_wrap_up + (force or "")
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
@@ -9840,7 +9879,11 @@ def check_request_sampling(req) -> None:
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
 FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b",
-                      "deepseek41": "deepseek-v4.1-flash"}
+                      "deepseek41": "deepseek-v4.1-flash", "inkling2": "inkling-2-mini"}
+
+#: The families whose text is not the Qwen form the server was written for: Service.set_family() gives each its own
+#: output parser and end tokens.
+FAMILY_PARSERS = ("deepseek41", "inkling2")
 
 
 # The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the
@@ -9868,10 +9911,16 @@ def arch_from_tokenizer(arch, pre) -> str | None:
     """#4137: the model family a config that names none is served as.  A hand-written config (serve/server.py run on its own, a gateway) often leaves
     "arch" out; for DeepSeek-V4.1 that meant the Qwen defaults: the stop ids of <|im_end|> (the DeepSeek tokenizer splits that into pieces, so a "|" or a
     ">" in the reply ended it: `finish_reason: stop` at token 19 in front of a table), no end token (the raw <｜end▁of▁sentence｜> came out as text)
-    and no DSML tool calls.  The pack's tokenizer says what it is (its pre-tokenizer is "deepseek3"); an arch the config names is never changed."""
+    and no DSML tool calls.  Inkling 2 without it kept the Qwen text form as well, so its control markers were shown and the end of its turn never
+    stopped the reply.  The pack's tokenizer says what it is (its pre-tokenizer is "deepseek3" or "inkling2"); an arch the config names is never changed."""
     if arch:
         return arch
-    return "deepseek41" if str(pre or "").startswith("deepseek") else None
+    pre = str(pre or "")
+    if pre.startswith("deepseek"):
+        return "deepseek41"
+    if pre.startswith("inkling"):
+        return "inkling2"
+    return None
 
 
 def default_model_name(cfg: dict) -> str:
@@ -10296,8 +10345,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None)
     if a.engine == "strata" and not cfg.get("arch") and arch_from_tokenizer(None, tcfg.get("pre")):
         cfg["arch"] = arch_from_tokenizer(None, tcfg.get("pre"))
-        print(f"[strata] the config names no \"arch\" and this tokenizer is DeepSeek's: serving it as {cfg['arch']} (its end token, DSML tool "
-              f"calls and effort words); add \"arch\": \"{cfg['arch']}\" to the config to say it outright", flush=True)
+        said = {"deepseek41": "its end token, DSML tool calls and effort words",
+                "inkling2": "its content blocks, its end token and its tool-call JSON"}.get(cfg["arch"], "its own text format")
+        print(f"[strata] the config names no \"arch\" and this tokenizer is {cfg['arch']}'s: serving it as {cfg['arch']} "
+              f"({said}); add \"arch\": \"{cfg['arch']}\" to the config to say it outright", flush=True)
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     if a.offline and (hub is not None or cfg.get("before_load") or a.before_load):
         ap.error("--offline requires MCP servers and before_load commands to be disabled in this profile")
@@ -10438,7 +10489,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
-        svc.set_family(svc.model_arch if svc.model_arch == "deepseek41" else None)
+        svc.set_family(svc.model_arch if svc.model_arch in FAMILY_PARSERS else None)
         requested = cfg.get("parallel")
         if requested is None:
             args = cfg.get("args", [])

@@ -26,6 +26,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import jinja2
+import jinja2.ext
+import jinja2.nodes
+import jinja2.parser
+import jinja2.runtime
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 LOGGER = logging.getLogger(__name__)
@@ -35,6 +39,48 @@ LOGGER = logging.getLogger(__name__)
 class TemplateRequestError(jinja2.exceptions.TemplateError, ValueError):
     """The template refused the request's messages (e.g. "No user query found in messages."): a ValueError, so the
     client gets a 400 with the template's message instead of a dropped connection (#365)."""
+
+
+class GenerationBlock(jinja2.ext.Extension):
+    """`{% generation %}...{% endgeneration %}`: the block transformers' apply_chat_template reads the assistant's tokens
+    from (return_assistant_tokens_mask), and a passthrough here.
+
+    A template may put it around anything - Inkling 2 Mini's wraps the rendered assistant turn, not one string - and a
+    chat prompt wants that text exactly where the block sits, so the block renders its body and nothing else.  The
+    extension also registers itself, so no import order or extra settings are needed: a template that writes the tag
+    compiles, and the tags of a template that does not are untouched.
+    """
+
+    tags = {"generation"}
+
+    def parse(self, parser: jinja2.parser.Parser) -> jinja2.nodes.CallBlock:
+        lineno = next(parser.stream).lineno
+        body = parser.parse_statements(["name:endgeneration"], drop_needle=True)
+        return jinja2.nodes.CallBlock(self.call_method("_render_body"), [], [], body).set_lineno(lineno)
+
+    def _render_body(self, caller: jinja2.runtime.Macro) -> str:
+        return caller()
+
+
+def chat_template_globals() -> dict:
+    """The helper transformers adds to a chat template's context beyond Jinja's own (chat_template_utils.py), so that
+    a template written against it renders here as it does there.  `namespace`, `dict`, `range` and `cycler` are Jinja's
+    own and `dictsort` is a filter; the sandbox refuses what it refused before."""
+    from datetime import datetime                     # noqa: PLC0415 - only chat templates use it
+
+    def strftime_now(fmt):
+        return datetime.now().strftime(fmt)
+
+    return {"strftime_now": strftime_now}
+
+
+def template_environment(**kwargs) -> ImmutableSandboxedEnvironment:
+    """The environment transformers renders a chat template with: the sandbox, trim_blocks and lstrip_blocks on,
+    loopcontrols and GenerationBlock.  Its caller sets the template's own filters and globals on the result."""
+    env = ImmutableSandboxedEnvironment(**{"trim_blocks": True, "lstrip_blocks": True, **kwargs,
+                                           "extensions": [GenerationBlock, "jinja2.ext.loopcontrols"]})
+    env.globals.update(chat_template_globals())
+    return env
 
 
 class ChatTemplate:
@@ -47,7 +93,7 @@ class ChatTemplate:
         def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
             return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
 
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+        env = template_environment()
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")

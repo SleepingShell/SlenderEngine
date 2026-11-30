@@ -26,9 +26,10 @@ namespace strata::ink2gpu {
 class GpuModel {
 public:
     /// Load the dense weights from `gm`, place the experts (the loop core resident, the outer layers as far as the
-    /// budget allows, the rest in one pinned arena), and allocate the 48 slots' state.  `err` gets a sentence on
-    /// failure.
-    static std::unique_ptr<GpuModel> open(const strata::GgufModel& gm, std::string& err);
+    /// budget allows, the rest in one pinned arena), and allocate the 48 slots' state.  `context` is the run's
+    /// `--max-context`: the most cells the full-attention slots may grow to (the sliding ones are a fixed window);
+    /// <= 0 takes the default.  `err` gets a sentence on failure.
+    static std::unique_ptr<GpuModel> open(const strata::GgufModel& gm, int64_t context, std::string& err);
 
     ~GpuModel();
     GpuModel(const GpuModel&) = delete;

@@ -37,6 +37,7 @@
 #include <cuda_runtime.h>
 
 #include <strata/artifact/gguf_reader.hpp>
+#include <strata/core/ctx_bound.hpp>
 
 #include "ink2_dump.hpp"
 #include "ink2_kernels.hpp"
@@ -59,6 +60,11 @@ constexpr int kMaxBank = 6;   ///< the largest depth bank (the block-start strea
 /// The floor a full-attention slot is allocated with.  It grows by doubling, so it only has to cover what a run
 /// actually reaches; 4,096 lets a 32K context's first growth land without a mid-chunk reallocation.
 constexpr int kFullCapFloor = 4096;
+
+/// The cells a run serves unless the command line says otherwise (--max-context's default).  The full-attention slots
+/// grow with the sequence up to the run's context and no further: a state sized for the model's own ceiling (1M) grew
+/// by doubling past what the run asked for and charged the growth to the VRAM left after the experts were placed.
+constexpr int64_t kDefaultContext = 32768;
 
 /// The engine's stream, for the free functions that have to name it (the dump helpers).  One engine, one stream.
 cudaStream_t g_stream = nullptr;
@@ -413,6 +419,7 @@ struct GpuModel::Impl {
     cudaStream_t stream = nullptr;
     size_t dense_bytes = 0, state_bytes = 0, workspace_bytes = 0;
     int64_t pos = 0;
+    int64_t ctx = kDefaultContext;   ///< the run's --max-context: the growth bound of the full-attention slots
     bool msg_on = false;
     int kv_mode = KV_MODE_Q8;
     int max_cols = kMaxColsDefault;
@@ -813,8 +820,8 @@ void GpuModel::Impl::ensure_bank(int ncols) {
 
 void GpuModel::Impl::ensure_cap(Slot& s, int need) {
     if (s.swa || need < s.cap) return;
-    int want = s.cap > 0 ? s.cap : kFullCapFloor;
-    while (want <= need) want *= 2;
+    const int want = strata::core::ctx_grow_cap(s.cap, kFullCapFloor, need, ctx);
+    if (want <= s.cap) return;   // the cells this run serves are already allocated (or the slot is at the floor)
     void* ck = nullptr;
     void* cv = nullptr;
     CK(cudaMalloc(&ck, kv_bytes(kv_mode, KVROW, want)));
@@ -1225,9 +1232,10 @@ GpuModel::GpuModel(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 GpuModel::~GpuModel() = default;
 
-std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, std::string& err) {
+std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t context, std::string& err) {
     auto impl = std::make_unique<Impl>();
     impl->gm = &gm;
+    impl->ctx = context > 0 ? context : kDefaultContext;
     const cudaError_t e = cudaStreamCreateWithFlags(&impl->stream, cudaStreamNonBlocking);
     if (e != cudaSuccess) {
         err = std::string("ink2gpu: the CUDA stream could not be created: ") + cudaGetErrorString(e);

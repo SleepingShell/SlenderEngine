@@ -44,6 +44,11 @@ int check_engine_args(const EngineOpts& o);
 /// "12,34,56" or "@file" -> ids.  Empty on an empty string.
 std::vector<int32_t> parse_ids(const std::string& s);
 
+/// The value after `--max-context` / `--ctx`: the cells the engine answers READY with, and what a backend allocates its
+/// state for.  `dflt` when the command line names none (the flag is read here, so a backend gets the same number and
+/// the same default as the q36 engine always gave it, without depending on its parser's ordering).
+int64_t context_from_args(int argc, char** argv, int64_t dflt);
+
 /// The value after `--model` (or `--native`), and nothing else: the file the registry's architecture lookup reads.
 /// MR-5: moved here verbatim from the q36 engine's entry path (it was qwen_model_path), because the Inkling 2 backend
 /// asked qwen35::detail for it - a seam between families that had no reason to exist.

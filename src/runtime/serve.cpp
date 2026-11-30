@@ -542,6 +542,13 @@ private:
         bool bad = false;
         for (int32_t t : ids) bad |= t < 0 || t >= (int32_t) be_.vocab();
         if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); std::fflush(stdout); return; }
+        // A STOP that arrived between two requests is stale, and it belongs to the request that is over: the server
+        // sends one whenever a consumer stops early (a stop token ends a reply, so gen.close() STOPs the engine as a
+        // matter of course), and the reader thread stores it with no request to end.  Left set, the next request's
+        // first token ended the answer as "cancel" - one token, finish_reason "length": Inkling 2's Turn 2 after Turn
+        // 1 ended on <|content_model_end_sampling|>.  This is the reset src/program/generate.cpp does before it reads
+        // a request (`stop_req.store(false); // a STOP that arrived between requests is stale`).
+        stop_.store(false);
         // ---- the session: the held state continues when the request extends it (the recurrent state cannot step back)
         const int s = adm ? slot : pick_session(ids, {});
         Session& ss = *sess_[(size_t) s];

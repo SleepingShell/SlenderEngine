@@ -771,6 +771,11 @@ class ArchFromTokenizer(unittest.TestCase):
     def test_an_arch_the_config_names_is_kept(self):
         self.assertEqual(server.arch_from_tokenizer("qwen4exp", "deepseek3"), "qwen4exp")
         self.assertEqual(server.arch_from_tokenizer("deepseek41", "qwen35"), "deepseek41")
+        self.assertEqual(server.arch_from_tokenizer("qwen35moe", "inkling2"), "qwen35moe")
+
+    def test_an_inkling_tokenizer_without_an_arch_is_inkling2(self):
+        self.assertEqual(server.arch_from_tokenizer(None, "inkling2"), "inkling2")
+        self.assertEqual(server.arch_from_tokenizer("", "inkling2"), "inkling2")
 
     def test_a_qwen_tokenizer_names_nothing(self):
         self.assertIsNone(server.arch_from_tokenizer(None, "qwen35"))

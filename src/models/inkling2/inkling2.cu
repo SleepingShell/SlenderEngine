@@ -29,6 +29,7 @@
 
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/ctx_bound.hpp"      // ctx_room / ctx_fits: the --max-context boundary the session refuses on
 #include "strata/models/backends.hpp"     // kNeedsLegacyPath
 #include "strata/models/inkling2.hpp"     // inkling2_open
 #include "strata/runtime/backend.hpp"
@@ -44,6 +45,10 @@ int run_from_env(const strata::GgufModel& gm);   // INK-6, defined below
 }
 
 namespace strata::models {
+
+/// The context a command line that names no --max-context serves: the shared default (EngineOpts::ctx), which is what
+/// this engine reported before it answered READY with the model's own 1M ceiling instead.
+constexpr int64_t kInkDefaultContext = 32768;
 
 /// Inkling 2 Mini (inkling2): 24 physical blocks; the loop core [loop.core_start, loop.core_end) runs num_loops
 /// times, so one token walks 24 + (passes - 1) * core blocks from 24 weight sets. 128 experts, top 8; relative
@@ -1830,9 +1835,10 @@ public:
 class InkSession final : public strata::runtime::Session {
 public:
     /// `replay`: the whole-sequence forward per call (the oracle, `--inkling-replay`).  `cpu`: the stateful host path
-    /// (MR-6) instead of the GPU one - the oracle for MR-7a's gates, `--inkling-cpu` or STRATA_INK2_CPU=1.
-    InkSession(std::shared_ptr<const strata::GgufModel> gm, bool replay, bool cpu)
-        : gm_(std::move(gm)), c_(*gm_), replay_(replay), cpu_(cpu) {
+    /// (MR-6) instead of the GPU one - the oracle for MR-7a's gates, `--inkling-cpu` or STRATA_INK2_CPU=1.  `ctx`: the
+    /// cells this run serves (`--max-context`, read by inkling2_open); 0 keeps the model's own ceiling.
+    InkSession(std::shared_ptr<const strata::GgufModel> gm, bool replay, bool cpu, int64_t ctx)
+        : gm_(std::move(gm)), c_(*gm_), replay_(replay), cpu_(cpu), ctx_(ctx > 0 ? ctx : kMaxTokens) {
         c_.load();
         if (!replay_ && cpu_) st_.init();
         if (!replay_ && !cpu_) open_gpu();
@@ -1842,13 +1848,21 @@ public:
     int64_t position() const override { return (int64_t) ids_.size(); }
     std::vector<int32_t>& held() override { return held_; }
     std::vector<strata::runtime::PictureRef>& held_pictures() override { return imgs_; }
-    /// The stateful path holds one token's K/V per slot, so the ceiling is the model's own (1M) and the sliding
-    /// window is what makes it fit; the replay's cost grows with the whole sequence.
-    int64_t capacity() const override { return kMaxTokens; }
+    /// The cells the serve loop may fill: `--max-context` (the number READY reports, and what the server plans every
+    /// request against).  It used to answer the model's own ceiling (1M) whatever the command line said, so
+    /// `--max-context 32768` printed `READY 1048576` and the server sized requests for a context the run had not
+    /// asked for.  The state itself grows with the sequence (the full-attention slots double, the sliding ones are a
+    /// fixed window), bounded by this.
+    int64_t capacity() const override { return ctx_; }
     bool busy() const override { return false; }
     uint64_t stamp() const override { return ++stamp_; }
 
+    /// How many more tokens this sequence may take before it is out of cells.  A prompt longer than the run's
+    /// context is refused here (as the q36 engine's prefill refuses it), not run until an allocation fails.
+    int64_t room() const { return strata::core::ctx_room(ctx_, (int64_t) ids_.size()); }
+
     bool prefill(const int32_t* ids, int64_t n, strata::runtime::ChunkSink& sink) override {
+        if (!strata::core::ctx_fits(ctx_, (int64_t) ids_.size(), n)) return false;
         ids_.reserve(ids_.size() + (size_t) n);
         for (int64_t i = 0; i < n; ++i) ids_.push_back((int) ids[i]);
         if (replay_) return run() && sink.on_chunk(n);
@@ -1867,6 +1881,9 @@ public:
 
     bool step(const strata::runtime::Row* rows, int n_rows) override {
         if (n_rows != 1 || rows[0].n < 1) return false;
+        // the same bound as prefill: a step that would land one cell past the run's context is refused here, so no
+        // caller (the serve loop, --tokens, a verify window) can write a row the state was never sized for.
+        if (!strata::core::ctx_fits(ctx_, (int64_t) ids_.size(), rows[0].n)) return false;
         for (int k = 0; k < rows[0].n; ++k) ids_.push_back((int) rows[0].tok[k]);
         if (replay_) return run();
         if (gpu_) {
@@ -1906,12 +1923,13 @@ public:
 
 private:
     static constexpr int64_t kMaxTokens = 1 << 20;
+    int64_t ctx_ = kMaxTokens;   ///< the cells this run serves (--max-context); the sequence may not pass it
 
     /// MR-7a: the device model.  A failure here is not fatal: the session falls back to the host forward, which is the
     /// oracle anyway, with a line saying so (a GPU-less box then runs, slowly, instead of refusing).
     void open_gpu() {
         std::string err;
-        gpu_ = strata::ink2gpu::GpuModel::open(*gm_, err);
+        gpu_ = strata::ink2gpu::GpuModel::open(*gm_, ctx_, err);
         if (!gpu_) {
             std::fprintf(stderr, "strata-q36: inkling2: the GPU path is unavailable (%s); using the host forward\n",
                          err.c_str());
@@ -1958,8 +1976,8 @@ private:
 
 class InkBackend final : public strata::runtime::ModelBackend {
 public:
-    InkBackend(std::shared_ptr<const strata::GgufModel> gm, bool replay, bool cpu)
-        : gm_(std::move(gm)), replay_(replay), cpu_(cpu) {}
+    InkBackend(std::shared_ptr<const strata::GgufModel> gm, bool replay, bool cpu, int64_t ctx)
+        : gm_(std::move(gm)), replay_(replay), cpu_(cpu), ctx_(ctx) {}
 
     const strata::runtime::BackendInfo& info() const override {
         static const strata::runtime::BackendInfo i{"inkling2", "Inkling 2 Mini"};
@@ -1971,7 +1989,7 @@ public:
 
     strata::runtime::Session* session(int slot) override {
         if (slot != 0) return nullptr;
-        if (!s_) s_ = std::make_unique<InkSession>(gm_, replay_, cpu_);
+        if (!s_) s_ = std::make_unique<InkSession>(gm_, replay_, cpu_, ctx_);
         return s_.get();
     }
     void reset_all() override {
@@ -1982,6 +2000,7 @@ private:
     std::shared_ptr<const strata::GgufModel> gm_;
     bool replay_ = false;
     bool cpu_ = false;
+    int64_t ctx_ = 0;
     std::unique_ptr<InkSession> s_;
 };
 
@@ -2040,7 +2059,8 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
             setenv("STRATA_INK2_ACC_DOUBLE", acc == "double" ? "1" : "0", 1);
 #endif
         }
-        return std::make_unique<InkBackend>(std::move(gm), replay, cpu);
+        return std::make_unique<InkBackend>(std::move(gm), replay, cpu,
+                                            strata::runtime::context_from_args(req.argc, req.argv, kInkDefaultContext));
     } catch (const std::exception& e) {
         err = e.what();
         return nullptr;
