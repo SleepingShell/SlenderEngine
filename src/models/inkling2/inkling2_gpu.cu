@@ -1658,8 +1658,8 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
         control_into(w.tmp, w.cur2, w.msg_in, b, 3, c);
         rmsnorm(w.tmp, b.ffnnorm.f(), w.cur2, NE, c, stream);
     } else {
-        rmsnorm(w.cur2, b.ffnnorm.f(), w.tmp, NE, c, stream);
-        CK(cudaMemcpyAsync(w.cur2, w.tmp, sizeof(float) * (size_t) NE * c, cudaMemcpyDeviceToDevice, stream));
+        // MR-7b.2 P2: `rmsnorm(cur2 -> tmp); copy(tmp -> cur2)` in one launch
+        rmsnorm_copy_into(w.cur2, b.ffnnorm.f(), NE, c, w.cur2, stream);
     }
     }
 
@@ -1747,8 +1747,8 @@ void GpuModel::Impl::forward(const int32_t* ids, int n, float* logits_host) {
     CK(cudaMemcpyAsync(d_tok, ids, sizeof(int32_t) * (size_t) n, cudaMemcpyHostToDevice, stream));
     embed_rows(emb.type, emb.p, emb.bytes / (size_t) emb.n_out, d_tok, n, NE, w.cur, stream);
     if (ink2::dump_enabled()) dump_tensor_plain("emb", w.cur, NE, n, base - g_dump_base, stream);
-    rmsnorm(w.cur, tok_norm.f(), w.tmp, NE, n, stream);
-    CK(cudaMemcpyAsync(w.cur, w.tmp, sizeof(float) * (size_t) NE * n, cudaMemcpyDeviceToDevice, stream));
+    // MR-7b.2 P2: one launch for `rmsnorm(cur -> tmp); copy(tmp -> cur)`
+    rmsnorm_copy_into(w.cur, tok_norm.f(), NE, n, w.cur, stream);
     if (ink2::dump_enabled()) dump_tensor_plain("tok_norm", w.cur, NE, n, base - g_dump_base, stream);
     }
 
@@ -1838,7 +1838,9 @@ void GpuModel::Impl::forward(const int32_t* ids, int n, float* logits_host) {
 void GpuModel::Impl::head_row(int ncols, float* logits_host) {
     Work& w = work;
     mix_states((const float* const*) bank_ptrs, bank_n, w.cur, out_res_q.f(), w.tmp, 1, NE, ncols, stream);
-    rmsnorm(w.tmp, out_norm.f(), w.cur2, NE, ncols, stream);
+    // MR-7b.2 P2: the same norm into the same destination through the fused entry point (here there was no copy to
+    // save - the pre-P2 code already wrote straight into cur2 - so this is one launch either way)
+    rmsnorm_copy_into(w.cur2, out_norm.f(), NE, ncols, w.tmp, stream);
     // a decode step is one column, so this stays the GEMV; it is written through the same router only so a wide prompt's
     // last column takes whatever the chunk's width earned
     if (!gemm_rows(head.type, head.p, w.cur2 + (size_t) (ncols - 1) * NE, w.logits, NE, N_VOCAB_UNPADDED, 1))
@@ -1876,6 +1878,11 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t co
     impl->kv_mode = kv_mode_from_name(std::getenv("STRATA_INK2_KV"));
     if (impl->kv_mode < 0) impl->kv_mode = KV_MODE_Q8;
     set_acc_double(env_int("STRATA_INK2_ACC_DOUBLE", 0) != 0);
+    // MR-7b.2 P2: the vectorized per-type decode is the default; this keeps the exact scalar `row_at` loop in the
+    // single-token GEMV and the routed-expert kernels as an oracle on the same binary.
+    set_scalar_gemv(env_int("STRATA_INK2_SCALAR_GEMV", 0) != 0);
+    if (scalar_gemv())
+        std::fprintf(stderr, "ink2gpu: STRATA_INK2_SCALAR_GEMV=1: the exact scalar row_at GEMV path (the P2 oracle)\n");
     // M2: the decode step ledger, default off.  Both halves read the same switch: the kernel launch counter in
     // ink2_kernels.cu and the event zones here.
     {

@@ -74,6 +74,14 @@ int block_elems(int ggml_type) noexcept;
 void set_acc_double(bool on);
 bool acc_double();
 
+/// MR-7b.2 P2: `STRATA_INK2_SCALAR_GEMV=1` keeps the exact per-element `row_at` loop in the single-token GEMV and the
+/// routed-expert kernels, i.e. the path before P2 vectorized the decoders.  Default off (the vectorized decoders run).
+/// It exists so a parity gate can compare the two on the same binary, and so a type whose vectorized body is ever
+/// doubted has a reference one env switch away.  The scalar loop remains the fallback for any type without a vector
+/// body either way, so no type is ever left uncovered.
+void set_scalar_gemv(bool on);
+bool scalar_gemv();
+
 constexpr int KV_MODE_F32 = 0, KV_MODE_Q8 = 1, KV_MODE_Q4 = 2;
 /// "f32" / "q8_0" / "q4_0" -> the mode, or -1
 int kv_mode_from_name(const char* name);
@@ -103,6 +111,9 @@ bool ink2_profile() noexcept;
 // ---------------------------------------------------------------------------------------------------------------
 void rmsnorm(const float* x, const float* w, float* y, int ne0, int ncols, void* stream);
 void rmsplain(const float* x, float* y, int ne0, int ncols, void* stream);
+/// MR-7b.2 P2: `rmsnorm` (weighted when `w` is non-null) with the copy that follows it in the step, in ONE launch:
+/// `y[i] = x[i] * inv * w[i]` straight into `y`.  Same arithmetic element for element, one store instead of two.
+void rmsnorm_copy_into(float* y, const float* w, int ne0, int ncols, const float* x, void* stream);
 /// the same into a strided destination: column `c` goes to `y + row0 + c * ystride` (the control's `cat`)
 void rmsplain_into(float* y, int row0, int ystride, const float* x, int ne0, int ncols, void* stream);
 void sigmoid_mul(float* y, const float* z, int n, void* stream);

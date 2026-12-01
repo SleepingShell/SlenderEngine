@@ -238,6 +238,292 @@ __device__ __forceinline__ T block_sum(T v, T* scratch) {
     return scratch[0];
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// MR-7b.2 P2: one lane's dot over a row, specialised per ggml type.
+//
+// The scalar path walked `i = lane; i < n_in; i += 32` and called `row_at` on every element: a switch on the type, an
+// integer divide and a modulo per element, and - for a block type - the block's f16 scale converted from the same two
+// bytes again for every element of that block.  A warp is one row, so the block index and the in-block index are
+// warp-uniform and the scale is loop-invariant: here they are increments, and the scale is one register a block.
+//
+// **The element order is unchanged.**  Each lane still accumulates `i = lane, lane + 32, ...` in that order, so the
+// per-lane chain - and therefore the warp reduction, and therefore the FP32/FP64 dot - is bit-identical to the path
+// this replaces.  That is deliberate: the p1/p2 gate against the MR-6 CPU references last passed at a worst |d| of
+// 1.50e-04, which is the whole budget the gate allows, so the fast path must not move the arithmetic at all.  The
+// order is verified independently by `gates/mr7b2-p2/check_lane_order.py`, which walks every type x shape x lane and
+// compares the scalar sequence against the block sequence.
+//
+// Every type Inkling 2 Mini's GGUF actually carries has a body below (see gates/mr7b2-p2/gguf_types.log: NVFP4 72.9 %
+// of the weight bytes, Q8_0 6.9 %, Q5_K 6.0 %, Q5_0 4.5 %, Q6_K 2.8 %, Q4_K 2.4 %, IQ4_XS 2.3 %, IQ4_NL 1.2 %,
+// F32 0.9 %, BF16).  Anything else - and everything, when STRATA_INK2_SCALAR_GEMV=1 - falls through to the exact
+// scalar `row_at` loop, so no type is ever uncovered.
+//
+// Loads stay coalesced at the warp level: 32 lanes reading the same byte of 32 consecutive blocks is one 32-byte
+// transaction a block, and the same for the activation floats.  Giving a lane four consecutive elements would be a
+// wider load but a different summation order, which is the trade this file does not make.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// the last, partial block of a row.  This model's shapes are all exact multiples of their block size, so this loop
+/// never runs today; it is here so a caller's other shape still decodes through the same scalar path.
+template <class Acc>
+__device__ __forceinline__ Acc dot_tail(int type, const unsigned char* __restrict__ rowp,
+                                        const float* __restrict__ xc, int from, int n_in, int lane) {
+    const int el = dev_block_elems(type), by = block_bytes(type);
+    Acc acc = (Acc) 0;
+    for (int i = from + lane; i < n_in; i += 32) acc += (Acc) row_at(type, rowp, i, el, by) * (Acc) xc[i];
+    return acc;
+}
+
+/// ggml F32 (4 bytes a value): a plain vector of floats
+template <class Acc>
+__device__ __forceinline__ Acc dot_f32(const unsigned char* __restrict__ rowp, const float* __restrict__ xc, int n_in,
+                                       int lane) {
+    const float* f = (const float*) rowp;
+    Acc acc = (Acc) 0;
+    for (int i = lane; i < n_in; i += 32) acc += (Acc) __ldg(f + i) * (Acc) xc[i];
+    return acc;
+}
+
+/// ggml F16 (2 bytes a value)
+template <class Acc>
+__device__ __forceinline__ Acc dot_f16(const unsigned char* __restrict__ rowp, const float* __restrict__ xc, int n_in,
+                                       int lane) {
+    const __half* h = (const __half*) rowp;
+    Acc acc = (Acc) 0;
+    for (int i = lane; i < n_in; i += 32) acc += (Acc) __half2float(__ldg(h + i)) * (Acc) xc[i];
+    return acc;
+}
+
+/// ggml BF16 (2 bytes a value, the high half of an f32 - the same bits `bf16_at` builds)
+template <class Acc>
+__device__ __forceinline__ Acc dot_bf16(const unsigned char* __restrict__ rowp, const float* __restrict__ xc, int n_in,
+                                        int lane) {
+    const unsigned short* u = (const unsigned short*) rowp;
+    Acc acc = (Acc) 0;
+    for (int i = lane; i < n_in; i += 32)
+        acc += (Acc) __uint_as_float((unsigned) __ldg(u + i) << 16) * (Acc) xc[i];
+    return acc;
+}
+
+/// ggml Q8_0: 34 bytes a 32-value block, `[f16 d][32 int8]`.  A lane reads one code byte a block and the block's two
+/// scale bytes are loaded once instead of re-converted per element.
+template <class Acc>
+__device__ __forceinline__ Acc dot_q8_0(const unsigned char* __restrict__ rowp, const float* __restrict__ xc, int n_in,
+                                        int lane) {
+    const int nb = n_in >> 5;
+    Acc acc = (Acc) 0;
+    for (int b = 0; b < nb; ++b) {
+        const unsigned char* blk = rowp + (size_t) b * 34;
+        const float d = f16f(blk);
+        acc += (Acc) ((float) (int) ((const signed char*) blk)[2 + lane] * d) * (Acc) xc[(b << 5) + lane];
+    }
+    if (nb << 5 < n_in) acc += dot_tail<Acc>(8, rowp, xc, nb << 5, n_in, lane);
+    return acc;
+}
+
+/// ggml Q5_0: 22 bytes a 32-value block, `[f16 d][4 bytes qh][16 bytes qs]`.  The high bit a lane needs is the same
+/// bit of `qh` for the whole row, so which half and which bit are hoisted.
+template <class Acc>
+__device__ __forceinline__ Acc dot_q5_0(const unsigned char* __restrict__ rowp, const float* __restrict__ xc, int n_in,
+                                        int lane) {
+    const int nb = n_in >> 5;
+    const bool hi = lane >= 16;
+    const int j = hi ? lane - 16 : lane;
+    const int shift = hi ? j + 16 : j;
+    Acc acc = (Acc) 0;
+    for (int b = 0; b < nb; ++b) {
+        const unsigned char* blk = rowp + (size_t) b * 22;
+        const float d = f16f(blk);
+        const unsigned h = (unsigned) blk[2] | ((unsigned) blk[3] << 8) | ((unsigned) blk[4] << 16) |
+                           ((unsigned) blk[5] << 24);
+        const unsigned char qb = blk[6 + j];
+        const int q = (int) (hi ? (qb >> 4) : (qb & 0x0Fu)) | (int) (((h >> shift) & 1u) << 4);
+        acc += (Acc) ((float) q * d - 16.0f * d) * (Acc) xc[(b << 5) + lane];
+    }
+    if (nb << 5 < n_in) acc += dot_tail<Acc>(6, rowp, xc, nb << 5, n_in, lane);
+    return acc;
+}
+
+/// ggml Q4_K: 144 bytes a 256-value block, `[f16 d][f16 min][12 bytes scales][128 bytes 4-bit]`.  Inside one block a
+/// lane takes `m = 0..7`, i.e. element `32*m + lane`: that is scale index `m` (2*(m/2) + m%2) of sub-block `m/2`, the
+/// low nibble for an even `m` and the high one for an odd `m` - all warp-uniform, so the branch is per block, not per
+/// element.
+template <class Acc>
+__device__ __forceinline__ Acc dot_q4_K(const unsigned char* __restrict__ rowp, const float* __restrict__ xc, int n_in,
+                                        int lane) {
+    const int nb = n_in >> 8;
+    Acc acc = (Acc) 0;
+    for (int b = 0; b < nb; ++b) {
+        const unsigned char* blk = rowp + (size_t) b * 144;
+        const float d = f16f(blk), mn = f16f(blk + 2);
+        const unsigned char* q = blk + 16;
+        const float* xb = xc + (b << 8);
+        for (int m = 0; m < 8; ++m) {
+            unsigned sc, mm;
+            scale_min_k4(m, blk + 4, sc, mm);
+            const int qb = q[(m >> 1) * 32 + lane];
+            const int v = (m & 1) ? (qb >> 4) : (qb & 0x0F);
+            acc += (Acc) (d * (float) sc * (float) v - mn * (float) mm) * (Acc) xb[(m << 5) + lane];
+        }
+    }
+    if (nb << 8 < n_in) acc += dot_tail<Acc>(12, rowp, xc, nb << 8, n_in, lane);
+    return acc;
+}
+
+/// ggml Q5_K: 176 bytes a 256-value block, `[f16 d][f16 min][12 bytes scales][32 bytes qh][128 bytes 4-bit]`.  The
+/// high bit of sub-block `group = m/2` is bit `2*group` (low half) or `2*group + 1` (high half), which is bit `m` of
+/// `qh[lane]` - one bit test a block instead of a branch a element.
+template <class Acc>
+__device__ __forceinline__ Acc dot_q5_K(const unsigned char* __restrict__ rowp, const float* __restrict__ xc, int n_in,
+                                        int lane) {
+    const int nb = n_in >> 8;
+    Acc acc = (Acc) 0;
+    for (int b = 0; b < nb; ++b) {
+        const unsigned char* blk = rowp + (size_t) b * 176;
+        const float d = f16f(blk), mn = f16f(blk + 2);
+        const unsigned char* qh = blk + 16;
+        const unsigned char* ql = blk + 48;
+        const float* xb = xc + (b << 8);
+        const unsigned hb = qh[lane];
+        for (int m = 0; m < 8; ++m) {
+            unsigned sc, mm;
+            scale_min_k4(m, blk + 4, sc, mm);
+            const int qb = ql[(m >> 1) * 32 + lane];
+            const int v = ((m & 1) ? (qb >> 4) : (qb & 0x0F)) + ((hb & (1u << m)) ? 16 : 0);
+            acc += (Acc) (d * (float) sc * (float) v - mn * (float) mm) * (Acc) xb[(m << 5) + lane];
+        }
+    }
+    if (nb << 8 < n_in) acc += dot_tail<Acc>(13, rowp, xc, nb << 8, n_in, lane);
+    return acc;
+}
+
+/// ggml Q6_K: 210 bytes a 256-value block, `[128 bytes ql][64 bytes qh][16 signed scales][f16 d]`.  Inside one block a
+/// lane takes `m = 0..7`, so `half = m/4`, `which = m%4` and the in-block index is the lane - all four `which` bodies
+/// are unrolled and none of them branches.
+template <class Acc>
+__device__ __forceinline__ Acc dot_q6_K(const unsigned char* __restrict__ rowp, const float* __restrict__ xc, int n_in,
+                                        int lane) {
+    const int nb = n_in >> 8;
+    Acc acc = (Acc) 0;
+    for (int b = 0; b < nb; ++b) {
+        const unsigned char* blk = rowp + (size_t) b * 210;
+        const float* xb = xc + (b << 8);
+        const int sel = (lane >> 4) & 1;
+        for (int m = 0; m < 8; ++m) {
+            const int half = m >> 2, which = m & 3;
+            const unsigned char* ql = blk + half * 64;
+            const unsigned char* qh = blk + 128 + half * 32;
+            const signed char* sc = (const signed char*) (blk + 192) + half * 8;
+            const int lo = which & 1;                   // which 0/2 read ql[lane], which 1/3 read ql[lane+32]
+            const int j = lo ? (lane + 32) : lane;
+            const int q4 = (which >= 2) ? (ql[j] >> 4) : (ql[j] & 0x0Fu);   // which 0/1: low nibble, 2/3: high
+            const int q = (q4 | (((qh[lane] >> (2 * which)) & 3u) << 4)) - 32;
+            acc += (Acc) (f16f(blk + 208) * (float) sc[sel + which * 2] * (float) q) * (Acc) xb[(m << 5) + lane];
+        }
+    }
+    if (nb << 8 < n_in) acc += dot_tail<Acc>(14, rowp, xc, nb << 8, n_in, lane);
+    return acc;
+}
+
+/// ggml IQ4_NL: 18 bytes a 32-value block, `[f16 d][16 bytes 4-bit]`.  `kIq4nl` is a __constant__ table, so the code
+/// byte indexes it from constant cache.
+template <class Acc>
+__device__ __forceinline__ Acc dot_iq4_nl(const unsigned char* __restrict__ rowp, const float* __restrict__ xc,
+                                          int n_in, int lane) {
+    const int nb = n_in >> 5;
+    const bool hi = lane >= 16;
+    const int j = hi ? lane - 16 : lane;
+    Acc acc = (Acc) 0;
+    for (int b = 0; b < nb; ++b) {
+        const unsigned char* blk = rowp + (size_t) b * 18;
+        const float d = f16f(blk);
+        const unsigned char qb = blk[2 + j];
+        acc += (Acc) (d * (float) kIq4nl[hi ? (qb >> 4) : (qb & 0x0Fu)]) * (Acc) xc[(b << 5) + lane];
+    }
+    if (nb << 5 < n_in) acc += dot_tail<Acc>(20, rowp, xc, nb << 5, n_in, lane);
+    return acc;
+}
+
+/// ggml IQ4_XS: 136 bytes a 256-value block, `[f16 d][2 bytes scales-hi][4 bytes scales-lo][128 bytes 4-bit]`.  Inside
+/// one block a lane takes `m = 0..7`, so the 5-bit sub-block scale is sub-block `m`'s and the nibble table index is
+/// the lane - the `lane < 16` half test is hoisted.
+template <class Acc>
+__device__ __forceinline__ Acc dot_iq4_xs(const unsigned char* __restrict__ rowp, const float* __restrict__ xc,
+                                         int n_in, int lane) {
+    const int nb = n_in >> 8;
+    Acc acc = (Acc) 0;
+    for (int b = 0; b < nb; ++b) {
+        const unsigned char* blk = rowp + (size_t) b * 136;
+        const float d = f16f(blk);
+        const unsigned h = (unsigned) blk[2] | ((unsigned) blk[3] << 8);
+        const float* xb = xc + (b << 8);
+        const int j = lane;
+        const bool lo_half = j < 16;
+        const int jj = lo_half ? j : j - 16;
+        for (int m = 0; m < 8; ++m) {
+            const int ls = ((blk[4 + (m >> 1)] >> (4 * (m & 1))) & 0x0Fu) | (((h >> (2 * m)) & 3u) << 4);
+            const float dl = d * (float) (ls - 32);
+            const unsigned char g = blk[8 + m * 16 + jj];
+            acc += (Acc) (dl * (float) kIq4nl[lo_half ? (g & 0x0Fu) : (g >> 4)]) * (Acc) xb[(m << 5) + lane];
+        }
+    }
+    if (nb << 8 < n_in) acc += dot_tail<Acc>(23, rowp, xc, nb << 8, n_in, lane);
+    return acc;
+}
+
+/// ggml NVFP4: 36 bytes a 64-value block, `[4 UE4M3 sub-block scales][32 bytes E2M1 codes]` (8 low nibbles then 8 high
+/// nibbles a sub-block).  Inside one block a lane takes `m = 0, 1`, i.e. element `32*m + lane`: sub-block
+/// `2*m + lane/16`, code byte `lane/16*8 + (lane%8)`, and the low nibble when `lane%16 < 8`.  The scale is one
+/// `ue4m3f` a sub-block instead of one an element.
+template <class Acc>
+__device__ __forceinline__ Acc dot_nvfp4(const unsigned char* __restrict__ rowp, const float* __restrict__ xc, int n_in,
+                                         int lane) {
+    const int nb = n_in >> 6;
+    const int sub = lane >> 4;
+    const int j = lane & 15;
+    const bool lo = j < 8;
+    const int byte_in_sub = lo ? j : j - 8;
+    Acc acc = (Acc) 0;
+    for (int b = 0; b < nb; ++b) {
+        const unsigned char* blk = rowp + (size_t) b * 36;
+        const float* xb = xc + (b << 6);
+        for (int m = 0; m < 2; ++m) {
+            const int s = 2 * m + sub;
+            const unsigned char c = blk[4 + s * 8 + byte_in_sub];
+            acc += (Acc) (ue4m3f(blk[s]) * e2m1f(lo ? (c & 0x0Fu) : (c >> 4))) * (Acc) xb[(m << 5) + lane];
+        }
+    }
+    if (nb << 6 < n_in) acc += dot_tail<Acc>(40, rowp, xc, nb << 6, n_in, lane);
+    return acc;
+}
+
+/// One lane's contribution over a row of `type`.  `scalar` is the process-wide STRATA_INK2_SCALAR_GEMV oracle: it
+/// takes the untouched `row_at` loop for every type, so the fast path can be gated against the exact path it replaces.
+template <class Acc>
+__device__ __forceinline__ Acc dot_row(bool scalar, int type, const unsigned char* __restrict__ rowp,
+                                       const float* __restrict__ xc, int n_in, int lane) {
+    if (!scalar) {
+        switch (type) {
+        case 0: return dot_f32<Acc>(rowp, xc, n_in, lane);
+        case 1: return dot_f16<Acc>(rowp, xc, n_in, lane);
+        case 30: return dot_bf16<Acc>(rowp, xc, n_in, lane);
+        case 8: return dot_q8_0<Acc>(rowp, xc, n_in, lane);
+        case 6: return dot_q5_0<Acc>(rowp, xc, n_in, lane);
+        case 12: return dot_q4_K<Acc>(rowp, xc, n_in, lane);
+        case 13: return dot_q5_K<Acc>(rowp, xc, n_in, lane);
+        case 14: return dot_q6_K<Acc>(rowp, xc, n_in, lane);
+        case 20: return dot_iq4_nl<Acc>(rowp, xc, n_in, lane);
+        case 23: return dot_iq4_xs<Acc>(rowp, xc, n_in, lane);
+        case 40: return dot_nvfp4<Acc>(rowp, xc, n_in, lane);
+        default: break;
+        }
+    }
+    const int el = dev_block_elems(type), by = block_bytes(type);
+    Acc acc = (Acc) 0;
+    for (int i = lane; i < n_in; i += 32) acc += (Acc) row_at(type, rowp, i, el, by) * (Acc) xc[i];
+    return acc;
+}
+
 }  // namespace
 
 
@@ -246,10 +532,13 @@ __device__ __forceinline__ T block_sum(T v, T* scratch) {
 // ---------------------------------------------------------------------------------------------------------------
 namespace {
 bool g_acc_double = false;
+bool g_scalar_gemv = false;   ///< MR-7b.2 P2: STRATA_INK2_SCALAR_GEMV=1 keeps the exact scalar row_at loop (the oracle)
 }  // namespace
 
 void set_acc_double(bool on) { g_acc_double = on; }
 bool acc_double() { return g_acc_double; }
+void set_scalar_gemv(bool on) { g_scalar_gemv = on; }
+bool scalar_gemv() { return g_scalar_gemv; }
 
 // M2: the launch counter (see ink2_kernels.hpp).  A plain uint64_t bumped with a relaxed add: the launchers run on one
 // host thread, so no atomic is needed; the profile reads it between steps.
@@ -352,6 +641,30 @@ __global__ void rmsnorm_into_kernel(const float* __restrict__ x, const float* __
     }
 }
 
+/// MR-7b.2 P2: a rmsnorm and the plain copy that follows it in the step, in one launch.  The host's step does
+/// `rmsnorm(x -> tmp); copy(tmp -> y)` at the embedding and again after each FFN's norm; the arithmetic is the same two
+/// operations element for element (`y[i] = x[i] * inv * w[i]`), only the intermediate store/load of `tmp` is gone.
+__global__ void rmsnorm_copy_kernel(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y,
+                                    int ne0, int ncols) {
+    const int col = blockIdx.x;
+    if (col >= ncols) return;
+    const float* xc = x + (size_t) col * ne0;
+    float* yc = y + (size_t) col * ne0;
+    __shared__ float scratch[32];
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < ne0; i += blockDim.x) ss += xc[i] * xc[i];
+    ss = block_sum(ss, scratch);
+    __shared__ float sinv;
+    if (threadIdx.x == 0) sinv = 1.0f / sqrtf(ss / (float) ne0 + EPS);
+    __syncthreads();
+    const float inv = sinv;
+    if (w != nullptr) {
+        for (int i = threadIdx.x; i < ne0; i += blockDim.x) yc[i] = xc[i] * inv * w[i];
+    } else {
+        for (int i = threadIdx.x; i < ne0; i += blockDim.x) yc[i] = xc[i] * inv;
+    }
+}
+
 __global__ void sigmoid_mul_kernel(float* y, const float* z, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] *= 1.0f / (1.0f + expf(-z[i]));
@@ -431,6 +744,10 @@ void rmsnorm(const float* x, const float* w, float* y, int ne0, int ncols, void*
     rmsnorm_kernel<<<ncols, 256, 0, (cudaStream_t) stream>>>(x, w, y, ne0, ncols, w != nullptr);
 }
 void rmsplain(const float* x, float* y, int ne0, int ncols, void* stream) { rmsnorm(x, nullptr, y, ne0, ncols, stream); }
+void rmsnorm_copy_into(float* y, const float* w, int ne0, int ncols, const float* x, void* stream) {
+    ink2_launch();
+    rmsnorm_copy_kernel<<<ncols, 256, 0, (cudaStream_t) stream>>>(x, w, y, ne0, ncols);
+}
 void rmsplain_into(float* y, int row0, int ystride, const float* x, int ne0, int ncols, void* stream) {
     ink2_launch();
     rmsnorm_into_kernel<<<ncols, 256, 0, (cudaStream_t) stream>>>(x, nullptr, y, ne0, ncols, row0, ystride, 0);
@@ -543,15 +860,47 @@ __global__ void hist_push_kernel(float* hist, const float* __restrict__ col, int
     hist[i] = col[i];
 }
 
+/// MR-7b.2 P2: a decode step's push - `NCONV-1 == 3` rows of `rows` values, each row a whole-tensor shift by one.  Read
+/// in float4 when both ends are 16-byte aligned (they are: rows is 1024 or 2304 and every buffer is `cudaMalloc`ed), so
+/// the three dependent non-coalesced reads below become three coalesced vector loads.  The destination of each value is
+/// unchanged - this is the same rotate, element for element.
+__global__ void hist_push_vec_kernel(float* __restrict__ hist, const float* __restrict__ col, int rows) {
+    const bool vec = ((rows & 3) == 0) && (((uintptr_t) hist | (uintptr_t) col) & 15u) == 0;
+    if (vec) {
+        const int n4 = rows >> 2;
+        float4* h4 = (float4*) hist;
+        const float4* c4 = (const float4*) col;
+        for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < n4; j += blockDim.x * gridDim.x) {
+            h4[2 * n4 + j] = h4[n4 + j];
+            h4[n4 + j] = h4[j];
+            h4[j] = c4[j];
+        }
+        return;
+    }
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows) return;
+    for (int k = NCONV - 2; k >= 1; --k) hist[(size_t) k * rows + i] = hist[(size_t) (k - 1) * rows + i];
+    hist[i] = col[i];
+}
+
 __global__ void hist_filled_inc_kernel(int* filled) {
     if (*filled < NCONV - 1) ++*filled;
 }
 
 /// MR-7b prefill: keep the last NCONV-1 of the chunk's `ncols` columns.  One thread a row, the columns pushed oldest
 /// first so `hist[0]` ends as the chunk's last column - exactly what `ncols` single push calls leave.
+///
+/// MR-7b.2 P2: a chunk that lands exactly on the history keeps just the last `NCONV-1` columns, so the shifts cancel
+/// and the result is those columns in reverse (`hist[0]` = column `ncols-1`).  That is the decode-shaped tail of every
+/// prompt, and it becomes one copy a row instead of `ncols` dependent rotates.
 __global__ void hist_push_n_kernel(float* hist, const float* __restrict__ cols, int rows, int keep_from, int ncols) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows) return;
+    if (keep_from == ncols - (NCONV - 1)) {
+        for (int k = 0; k < NCONV - 1; ++k)
+            hist[(size_t) k * rows + i] = cols[(size_t) (ncols - 1 - k) * rows + i];
+        return;
+    }
     for (int t = keep_from; t < ncols; ++t) {
         for (int k = NCONV - 2; k >= 1; --k) hist[(size_t) k * rows + i] = hist[(size_t) (k - 1) * rows + i];
         hist[i] = cols[(size_t) t * rows + i];
@@ -624,7 +973,8 @@ void conv_dynamic_nd(const float* x, const float* w, const float* dyn, const flo
 
 void hist_push(float* hist, int* filled, const float* col, int rows, void* stream) {
     ink2_launch();
-    hist_push_kernel<<<(rows + 255) / 256, 256, 0, (cudaStream_t) stream>>>(hist, col, rows);
+    const int n4 = (rows + 3) / 4;
+    hist_push_vec_kernel<<<(n4 + 255) / 256, 256, 0, (cudaStream_t) stream>>>(hist, col, rows);
     ink2_launch();
     hist_filled_inc_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(filled);
 }
@@ -632,7 +982,8 @@ void hist_push(float* hist, int* filled, const float* col, int rows, void* strea
 void hist_push_n(float* hist, int* filled, const float* cols, int rows, int ncols, int keep_from, void* stream) {
     if (keep_from >= ncols) return;
     ink2_launch();
-    hist_push_n_kernel<<<(rows + 255) / 256, 256, 0, (cudaStream_t) stream>>>(hist, cols, rows, keep_from, ncols);
+    const int blocks = std::max(1, std::min(1024, (rows + 255) / 256));
+    hist_push_n_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(hist, cols, rows, keep_from, ncols);
     const int n = ncols - keep_from;
     ink2_launch();
     hist_filled_set_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(filled, n < NCONV - 1 ? n : NCONV - 1);
@@ -711,6 +1062,10 @@ void quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, void* stre
 // ---------------------------------------------------------------------------------------------------------------
 // Dense GEMV: y[o][col] = sum_i W[o][i] * x[col][i].  One warp a row, eight rows a block.  Lane `l` takes elements
 // l, l+32, ... of the row; the order is the same for both widths, so `set_acc_double` only decides the width.
+//
+// MR-7b.2 P2: the per-element `row_at` call is now `dot_row`, which picks a decoder specialised for the row's type
+// (see the block decoders above).  The index order is unchanged, so every path here stays bit-identical to the scalar
+// one; STRATA_INK2_SCALAR_GEMV=1 restores the scalar loop for use as an oracle.
 // ---------------------------------------------------------------------------------------------------------------
 namespace {
 
@@ -718,16 +1073,15 @@ constexpr int kRowsPerBlock = 8;
 
 template <class Acc>
 __global__ void gemv_f32_kernel(int type, const unsigned char* __restrict__ w, const float* __restrict__ x,
-                                float* __restrict__ y, int n_in, int n_out, int ncols) {
+                                float* __restrict__ y, int n_in, int n_out, int ncols, int scalar) {
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int row = blockIdx.x * kRowsPerBlock + warp;
     if (row >= n_out) return;
-    const int el = dev_block_elems(type), by = block_bytes(type);
-    const unsigned char* rowp = w + (size_t) row * ((size_t) (n_in / el) * by);
+    const size_t row_bytes_ = (size_t) (n_in / dev_block_elems(type)) * (size_t) block_bytes(type);
+    const unsigned char* rowp = w + (size_t) row * row_bytes_;
     for (int c = 0; c < ncols; ++c) {
         const float* xc = x + (size_t) c * n_in;
-        Acc acc = (Acc) 0;
-        for (int i = lane; i < n_in; i += 32) acc += (Acc) row_at(type, rowp, i, el, by) * (Acc) xc[i];
+        Acc acc = dot_row<Acc>(scalar != 0, type, rowp, xc, n_in, lane);
         acc = warp_sum(acc);
         if (lane == 0) y[(size_t) c * n_out + row] = (float) acc;
     }
@@ -741,13 +1095,14 @@ void gemv_f32(int ggml_type, const void* w, const float* x, float* y, int n_in, 
         std::exit(1);
     }
     const int blocks = (n_out + kRowsPerBlock - 1) / kRowsPerBlock;
+    const int scalar = g_scalar_gemv ? 1 : 0;
     ink2_launch();
     if (g_acc_double)
         gemv_f32_kernel<double><<<blocks, 32 * kRowsPerBlock, 0, (cudaStream_t) stream>>>(
-            ggml_type, (const unsigned char*) w, x, y, n_in, n_out, ncols);
+            ggml_type, (const unsigned char*) w, x, y, n_in, n_out, ncols, scalar);
     else
         gemv_f32_kernel<float><<<blocks, 32 * kRowsPerBlock, 0, (cudaStream_t) stream>>>(
-            ggml_type, (const unsigned char*) w, x, y, n_in, n_out, ncols);
+            ggml_type, (const unsigned char*) w, x, y, n_in, n_out, ncols, scalar);
 }
 
 bool gemv_q8_supported(int, int) noexcept { return false; }   // MR-7a: the gated path is the f32 one
@@ -786,18 +1141,16 @@ float* moe_scratch(size_t* cap, size_t need) {
 template <class Acc>
 __global__ void moe_gu_kernel(int type, const unsigned char* __restrict__ gu, int row_bytes_gu, size_t expert_stride,
                               int n_in, const float* __restrict__ s_gu, const ExpertJob* __restrict__ jobs,
-                              int n_jobs, int n_out, const float* __restrict__ x, float* __restrict__ g) {
+                              int n_jobs, int n_out, const float* __restrict__ x, float* __restrict__ g, int scalar) {
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int jb = blockIdx.y;
     if (jb >= n_jobs) return;
     const int row = blockIdx.x * kRowsPerBlock + warp;
     if (row >= n_out) return;
     const ExpertJob job = jobs[jb];
-    const int el = dev_block_elems(type), by = block_bytes(type);
     const unsigned char* src = gu + (size_t) job.expert * expert_stride + (size_t) row * row_bytes_gu;
     const float* xc = x + (size_t) job.tok * n_in;
-    Acc acc = (Acc) 0;
-    for (int i = lane; i < n_in; i += 32) acc += (Acc) row_at(type, src, i, el, by) * (Acc) xc[i];
+    Acc acc = dot_row<Acc>(scalar != 0, type, src, xc, n_in, lane);
     acc = warp_sum(acc);
     if (lane == 0) {
         float v = (float) acc;
@@ -821,18 +1174,17 @@ __global__ void situ_kernel(const float* __restrict__ g, float* __restrict__ act
 template <class Acc>
 __global__ void moe_down_kernel(int type, const unsigned char* __restrict__ dn, int row_bytes_dn, size_t expert_stride,
                                 int n_out, const float* __restrict__ s_dn, const ExpertJob* __restrict__ jobs,
-                                int n_jobs, int n_in, const float* __restrict__ act, float* __restrict__ parts) {
+                                int n_jobs, int n_in, const float* __restrict__ act, float* __restrict__ parts,
+                                int scalar) {
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int jb = blockIdx.y;
     if (jb >= n_jobs) return;
     const int row = blockIdx.x * kRowsPerBlock + warp;
     if (row >= n_out) return;
     const ExpertJob job = jobs[jb];
-    const int el = dev_block_elems(type), by = block_bytes(type);
     const float* a = act + (size_t) jb * n_in;
     const unsigned char* src = dn + (size_t) job.expert * expert_stride + (size_t) row * row_bytes_dn;
-    Acc acc = (Acc) 0;
-    for (int i = lane; i < n_in; i += 32) acc += (Acc) row_at(type, src, i, el, by) * (Acc) a[i];
+    Acc acc = dot_row<Acc>(scalar != 0, type, src, a, n_in, lane);
     acc = warp_sum(acc);
     if (lane == 0) {
         float v = (float) acc;
@@ -882,22 +1234,27 @@ void moe_experts_jobs(int gu_type, int dn_type, const void* gu_w, const void* dn
     const dim3 n_grid((NFF + 255) / 256, (unsigned) n_jobs);
     const dim3 dn_grid((NE + kRowsPerBlock - 1) / kRowsPerBlock, (unsigned) n_jobs);
     ink2_launch();   // the gu/situ/down trio is three launches, counted one each
+    const int scalar = g_scalar_gemv ? 1 : 0;
     if (g_acc_double) {
         moe_gu_kernel<double><<<gu_grid, 32 * kRowsPerBlock, 0, (cudaStream_t) stream>>>(
-            gu_type, (const unsigned char*) gu_w, (int) gu_rb, gu_stride, NE, s_gu, jobs, n_jobs, 2 * NFF, x, g);
+            gu_type, (const unsigned char*) gu_w, (int) gu_rb, gu_stride, NE, s_gu, jobs, n_jobs, 2 * NFF, x, g,
+            scalar);
         ink2_launch();
         situ_kernel<<<n_grid, 256, 0, (cudaStream_t) stream>>>(g, act, n_jobs, NFF);
         ink2_launch();
         moe_down_kernel<double><<<dn_grid, 32 * kRowsPerBlock, 0, (cudaStream_t) stream>>>(
-            dn_type, (const unsigned char*) dn_w, (int) dn_rb, dn_stride, NE, s_dn, jobs, n_jobs, NFF, act, parts);
+            dn_type, (const unsigned char*) dn_w, (int) dn_rb, dn_stride, NE, s_dn, jobs, n_jobs, NFF, act, parts,
+            scalar);
     } else {
         moe_gu_kernel<float><<<gu_grid, 32 * kRowsPerBlock, 0, (cudaStream_t) stream>>>(
-            gu_type, (const unsigned char*) gu_w, (int) gu_rb, gu_stride, NE, s_gu, jobs, n_jobs, 2 * NFF, x, g);
+            gu_type, (const unsigned char*) gu_w, (int) gu_rb, gu_stride, NE, s_gu, jobs, n_jobs, 2 * NFF, x, g,
+            scalar);
         ink2_launch();
         situ_kernel<<<n_grid, 256, 0, (cudaStream_t) stream>>>(g, act, n_jobs, NFF);
         ink2_launch();
         moe_down_kernel<float><<<dn_grid, 32 * kRowsPerBlock, 0, (cudaStream_t) stream>>>(
-            dn_type, (const unsigned char*) dn_w, (int) dn_rb, dn_stride, NE, s_dn, jobs, n_jobs, NFF, act, parts);
+            dn_type, (const unsigned char*) dn_w, (int) dn_rb, dn_stride, NE, s_dn, jobs, n_jobs, NFF, act, parts,
+            scalar);
     }
 }
 
@@ -1326,8 +1683,23 @@ void head_f32(int ggml_type, const void* w, const float* x, float* y, int n_in, 
 
 namespace {
 
-/// the deepest bank `mix_states` is ever called with (the block-start streams of one pass)
+/// the deepest bank `mix_states` is ever called with (the block-start streams of one pass; `kMaxBank` in the GPU model)
 constexpr int kMixDepthMax = 8;
+
+// MR-7b.2 P2 tried two things here and BOTH ARE NOT IN THIS BUILD, because neither was measured faster:
+//
+//   1. Reading each depth entry as float4 in the forward pass.  Two A/B runs on one binary (STRATA_INK2_MIX_LEGACY)
+//      put the float4 version at 14.803 and 13.544 ms/step against the scalar one's 13.509 and 10.693 ms/step on the
+//      same box in the same session - no win, and possibly a loss.  The reason is in the numbers: a mix block is only
+//      24 x 2304 values, so it is a launch of a few hundred small blocks, not a bandwidth problem, and the depth axis
+//      has `depth` <= 6 terms.  Widening the loads does not touch what dominates it.
+//   2. A templated depth (`D` a compile-time count) so the pointer/weight chain unrolls into registers.  It cut the
+//      kernel to 13.1-14.5 ms/step in the runs that had it - inside the drift band, and again not a win.
+//
+// What this kernel needs is fewer launches, not wider loads: `apply` issues one mix_states per attention mix (up to
+// three), one for the FFN mix, and the head issues two more, 48 slots deep.  Folding those per-slot mixes into the
+// slot's own chain is a launch-shape change, i.e. part of the CUDA-graph/step-fusion work that P3 owns - so it is left
+// there deliberately rather than half-done here.  Depth mix still has NO virtual zero sink: `den` starts at 0.0.
 
 __global__ void mix_states_kernel(const float* const* bank, int depth_bank, const float* __restrict__ cur,
                                   const float* __restrict__ query, float* __restrict__ res, int nq, int e, int ncols) {
