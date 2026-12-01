@@ -216,4 +216,31 @@ void dequant_bf16_mat(int ggml_type, const void* w, int n_out, int n_in, const f
 /// `n` contiguous fp32 -> BF16.
 void cast_f32_to_bf16(const float* src, uint16_t* dst, int64_t n, void* stream);
 
+// ---------------------------------------------------------------------------------------------------------------
+// MR-7b.2 P1b: the grouped Top-8 Situ MoE's three per-expert helpers.
+//
+// One routed expert of a prompt chunk is a small dense FFN: `m` tokens (every token that picked this expert) go in,
+// and the result is scattered back into the layer's MoE output.  The three steps the GEMV path does per (token,
+// expert) job are these, over the expert's own token bucket:
+//
+//   1. `gather_rows_f32_to_bf16`: the bucket's activation columns -> one row-major BF16 [m][K] tile (the GEMM's X).
+//   2. `situ_f32_to_bf16` (after the gate/up GEMM): the exact Situ over the 2*NFF product, with the expert's scale
+//      folded into g and u, -> BF16 [m][NFF] (the down GEMM's X).
+//   3. `scatter_add_weighted_f32` (after the down GEMM): `dst[tok][j] += y[k][j] * s * w[k]`.  A token's eight experts
+//      are distinct, so two buckets never write the same row and a plain `+=` needs no atomics.
+//
+// The per-expert scale (`*_exps.scale` is ONE float an expert) arrives as a DEVICE pointer to that one float, or null
+// for the layers without one; the kernels read it on the device, so no caller ever dereferences it on the host and it
+// is never passed to `dequant_bf16_mat` (whose `scale` is a per-ROW array of up to 3,072 entries).
+// ---------------------------------------------------------------------------------------------------------------
+/// `dst[k][i] = src[tok_idx[k]][i]`, `src` column-per-token, `dst` row-major BF16 [m][K].
+void gather_rows_f32_to_bf16(const float* src, const int32_t* tok_idx, uint16_t* dst_bf16, int m, int K, void* stream);
+/// the exact Situ of ink2_kernels.cu's `situ_kernel` (beta 4, lb 25) over `y_gu_f32` [m][2*n_ff], both halves times
+/// `*s_gu_dev_scalar` (1.0 when null), -> BF16 [m][n_ff].
+void situ_f32_to_bf16(const float* y_gu_f32, const float* s_gu_dev_scalar, uint16_t* h_bf16, int m, int n_ff,
+                      void* stream);
+/// `dst_moe[tok_idx[k]*n_embd + j] += y_dn_f32[k*n_embd + j] * *s_dn_dev_scalar * tok_w[k]`, scale 1.0 when null.
+void scatter_add_weighted_f32(const float* y_dn_f32, const float* s_dn_dev_scalar, const int32_t* tok_idx,
+                              const float* tok_w, float* dst_moe_f32, int m, int n_embd, void* stream);
+
 }  // namespace strata::ink2gpu

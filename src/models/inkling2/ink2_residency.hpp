@@ -76,6 +76,8 @@ public:
     /// The two staging buffers (each `staging_pair_bytes`; nullptr when the budget did not allow them).
     uint8_t* stage(int i) const { return stage_[i]; }
     size_t staging_bytes() const { return vram_staging_; }
+    /// The bytes of ONE buffer (the pair is two of these): what a single staged sub-batch has to fit in.
+    size_t staging_pair_bytes() const { return vram_staging_ / 2; }
     bool staging() const { return stage_[0] != nullptr; }
 
     /// Copy a pinned layer's pair into a staging buffer (prefill).

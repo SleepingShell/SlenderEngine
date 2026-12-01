@@ -1457,4 +1457,84 @@ void cast_f32_to_bf16(const float* src, uint16_t* dst, int64_t n, void* stream) 
         src, (__nv_bfloat16*) dst, (long) n);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// MR-7b.2 P1b: one routed expert's bucket, three steps (see ink2_kernels.hpp).
+//
+// The source activations are column-per-token (`x[token*n_embd + i]`, the layout every other kernel here uses) and the
+// GEMM wants row-major `X[m][K]`, so step 1 is a strided read and a contiguous write: no transpose buffer, no pitch.
+// The per-expert scale is a single float the kernel loads from the device - the caller passes its address and never
+// reads it, which is what keeps a device read off the host.
+// ---------------------------------------------------------------------------------------------------------------
+namespace {
+
+constexpr int kPfThreads = 256;
+
+/// one token a block (its `K` values across the threads): `dst[k][i] = src[tok_idx[k]*K + i]`
+__global__ void gather_rows_bf16_kernel(const float* __restrict__ src, const int32_t* __restrict__ tok_idx,
+                                        __nv_bfloat16* __restrict__ dst, int m, int K) {
+    const int k = blockIdx.y;
+    if (k >= m) return;
+    const float* s = src + (size_t) tok_idx[k] * (size_t) K;
+    __nv_bfloat16* d = dst + (size_t) k * (size_t) K;
+    for (int i = blockIdx.x * kPfThreads + threadIdx.x; i < K; i += blockDim.x * gridDim.x) d[i] = __float2bfloat16(s[i]);
+}
+
+/// the exact Situ of `situ_kernel`, over the bucket's [m][2*n_ff] product, both halves scaled by `*s` first
+__global__ void situ_bf16_kernel(const float* __restrict__ y, const float* __restrict__ s_dev, __nv_bfloat16* __restrict__ h,
+                                 int m, int n_ff) {
+    const int k = blockIdx.y;
+    if (k >= m) return;
+    const float s = s_dev ? *s_dev : 1.0f;
+    const float* g2 = y + (size_t) k * (size_t) 2 * (size_t) n_ff;
+    __nv_bfloat16* out = h + (size_t) k * (size_t) n_ff;
+    for (int o = blockIdx.x * blockDim.x + threadIdx.x; o < n_ff; o += blockDim.x * gridDim.x) {
+        const float gv = g2[o] * s;
+        const float uv = g2[n_ff + o] * s;
+        out[o] = __float2bfloat16(SITU_BETA * tanhf(gv / SITU_BETA) * (1.0f / (1.0f + expf(-gv))) *
+                                  (SITU_LB * tanhf(uv / SITU_LB)));
+    }
+}
+
+/// `dst[tok_idx[k]][j] += y[k][j] * *s * tok_w[k]`: a row a block, so no two blocks meet (a token's experts are distinct)
+__global__ void scatter_add_kernel(const float* __restrict__ y, const float* __restrict__ s_dev,
+                                   const int32_t* __restrict__ tok_idx, const float* __restrict__ tok_w,
+                                   float* __restrict__ dst, int m, int n_embd) {
+    const int k = blockIdx.y;
+    if (k >= m) return;
+    const float s = s_dev ? *s_dev : 1.0f;
+    const float a = s * tok_w[k];
+    const float* src = y + (size_t) k * (size_t) n_embd;
+    float* d = dst + (size_t) tok_idx[k] * (size_t) n_embd;
+    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < n_embd; j += blockDim.x * gridDim.x) d[j] += src[j] * a;
+}
+
+}  // namespace
+
+void gather_rows_f32_to_bf16(const float* src, const int32_t* tok_idx, uint16_t* dst_bf16, int m, int K, void* stream) {
+    if (m <= 0 || K <= 0) return;
+    // 4 blocks of 256 a row: a 2,304-value row is one wave of 9
+    const int bx = std::max(1, std::min(4, (K + kPfThreads - 1) / kPfThreads));
+    ink2_launch();
+    gather_rows_bf16_kernel<<<dim3((unsigned) bx, (unsigned) m), kPfThreads, 0, (cudaStream_t) stream>>>(
+        src, tok_idx, (__nv_bfloat16*) dst_bf16, m, K);
+}
+
+void situ_f32_to_bf16(const float* y_gu_f32, const float* s_gu_dev_scalar, uint16_t* h_bf16, int m, int n_ff,
+                      void* stream) {
+    if (m <= 0 || n_ff <= 0) return;
+    const int bx = std::max(1, std::min(8, (n_ff + kPfThreads - 1) / kPfThreads));
+    ink2_launch();
+    situ_bf16_kernel<<<dim3((unsigned) bx, (unsigned) m), kPfThreads, 0, (cudaStream_t) stream>>>(
+        y_gu_f32, s_gu_dev_scalar, (__nv_bfloat16*) h_bf16, m, n_ff);
+}
+
+void scatter_add_weighted_f32(const float* y_dn_f32, const float* s_dn_dev_scalar, const int32_t* tok_idx,
+                              const float* tok_w, float* dst_moe_f32, int m, int n_embd, void* stream) {
+    if (m <= 0 || n_embd <= 0) return;
+    const int bx = std::max(1, std::min(9, (n_embd + kPfThreads - 1) / kPfThreads));
+    ink2_launch();
+    scatter_add_kernel<<<dim3((unsigned) bx, (unsigned) m), kPfThreads, 0, (cudaStream_t) stream>>>(
+        y_dn_f32, s_dn_dev_scalar, tok_idx, tok_w, dst_moe_f32, m, n_embd);
+}
+
 }  // namespace strata::ink2gpu

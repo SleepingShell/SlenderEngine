@@ -58,7 +58,19 @@ constexpr int kPfMaxK = 2 * NE;
 constexpr int kPfMaxRows = 3072;
 constexpr int64_t kPfWElems = (int64_t) 3072 * NE;
 /// The width at which the batched GEMM beats the GEMV: below it a chunk is a decode-shaped problem and the GEMV wins.
-constexpr int kPfGemmCols = 8;
+///
+/// MR-7b.2 P1b raised this from 8 to 32.  P1a measured the GEMM path LOSING at 10-13 columns (935-1,046 ms against the
+/// oracle's 662-934 ms) because a chunk dequantizes every dense weight it sends, and that fixed cost is not repaid until
+/// the chunk is wide; 32 is the first bucket of the 32-column chunking the prompt loop then uses, and every width below
+/// it keeps the uninterrupted `gemv_f32` that P1a gated byte for byte.
+constexpr int kPfGemmCols = 32;
+/// MR-7b.2 P1b: the width at which the GROUPED Top-8 Situ MoE takes over from the per-job path.  A routed expert is a
+/// dense `m x 2304 x 2304` FFN per bucket, so at 16 columns the smallest bucket (one token) is already a 16-row GEMM -
+/// the tensor-core shape the grouped path exists for.  Below 16 columns (and under the GEMV oracle) the per-job path
+/// stays, bit for bit.
+constexpr int kPfMoeCols = 16;
+/// The most experts one staging batch may hold (the plan's sub-batch ceiling), whatever the buffer could fit.
+constexpr int kPfMaxBatch = 48;
 constexpr int64_t kPfWsBytes = 32ll << 20;   ///< the cuBLAS workspace Gemm::init_external requires
 
 int env_int(const char* name, int dflt) {
@@ -66,13 +78,15 @@ int env_int(const char* name, int dflt) {
     return (v && *v) ? std::atoi(v) : dflt;
 }
 
-/// The prompt path's tile bytes: the BF16 weight tile, the BF16 activation tile, the FP32 product, the workspace.
-/// At the default 512-column chunk that is 14.2 + 4.7 + 6.3 + 32 = 57.2 MiB, and it is held out of the expert budget.
+/// The prompt path's tile bytes: the BF16 weight tile, the BF16 activation tile, the FP32 product, the grouped MoE's
+/// BF16 Situ tile, the workspace.  At the default 512-column chunk that is 14.2 + 4.7 + 6.3 + 1.1 + 32 = 58.3 MiB, and
+/// it is held out of the expert budget.
 int64_t prefill_tile_bytes(int max_cols) {
     const int64_t c = std::max(1, max_cols);
     return kPfWElems * 2                       // pf_w
            + c * kPfMaxK * 2                   // pf_x
            + c * kPfMaxRows * 4                // pf_y
+           + c * NFF * 2                       // pf_h
            + kPfWsBytes;
 }
 
@@ -630,6 +644,30 @@ struct GpuModel::Impl {
     int64_t pf_bytes = 0;       ///< the whole tile + workspace reservation
     bool gemv_prefill = false;  ///< STRATA_INK2_GEMV_PREFILL=1: every width takes the exact GEMV path (the oracle)
     bool gemm_failed = false;   ///< a Gemm call failed once: every later projection takes the GEMV path
+    // MR-7b.2 P1b: the grouped Top-8 Situ MoE's tail (the down product's BF16 [m][NFF] tile) and its host bucket arrays.
+    // `pf_h` is the ONE tile the whole prompt path reuses - 512 x 1,152 BF16 = 1.125 MiB, inside `pf_y`'s page budget
+    // algebra (the tiles' worst case is 14.2 + 4.7 + 6.3 MiB, and the placement held those back).
+    uint16_t* pf_h = nullptr;   ///< [max_cols][NFF] BF16: the Situ output, the down GEMM's X
+    /// The router's picks, bucket-sorted, uploaded once a layer (one round trip): `tok_idx` a token, `tok_w` its weight.
+    int32_t* pf_tok = nullptr;     ///< [max_cols * TOPK] device: the bucket's token, expert-major
+    float* pf_tokw = nullptr;      ///< [max_cols * TOPK] device: the same token's router weight
+    std::vector<int32_t> pf_tok_h;   ///< the host bucket arrays (resized at open, never inside a chunk)
+    std::vector<float> pf_tokw_h;
+    std::vector<int32_t> pf_ids_h;   ///< the router read-back, `ids[r*ncols + t]`
+    std::vector<float> pf_wts_h;     ///< the router read-back, `weights[r*ncols + t]`
+    std::vector<int> pf_counts;      ///< [NEXP] tokens a expert in the current layer
+    std::vector<int> pf_off;         ///< [NEXP] the first bucket slot of an expert
+    std::vector<int> pf_fill;        ///< [NEXP] the next free slot of an expert, while bucketing
+    std::vector<int> pf_active;      ///< [NEXP] the experts with at least one token, ascending
+    /// MR-7b.2 P1b: the pinned layers' staging - ONE copy stream, two events a buffer.  `pf_armed[b]` is the host mirror
+    /// of "ev_done[b] has been recorded and not yet waited on", because waiting on a never-recorded event orders
+    /// nothing and crossing a layer's teardown on a stale event would be a bug, not a wait.
+    cudaStream_t copy_stream = nullptr;
+    cudaEvent_t ev_copied[2] = {nullptr, nullptr};
+    cudaEvent_t ev_done[2] = {nullptr, nullptr};
+    bool pf_armed[2] = {false, false};
+    bool grouped_ok = false;    ///< the grouped path's buffers exist (the per-job path otherwise)
+    bool moe_grouped_on = true;  ///< STRATA_INK2_MOE_NOGROUP=1: the per-job MoE path only (the grouped path's oracle)
     // MR-7b.2 P1a: the full-attention layers' tau, from the GGUF's own log_scale_floor / log_scale_alpha (the model
     // loader reads them, defaulting to 8192 / 0.1 only when the file carries neither).  Set once before any launch.
     int tau_floor = 8192;
@@ -665,6 +703,15 @@ struct GpuModel::Impl {
     /// through to the uninterrupted `gemv_f32` the decode path has always used.
     bool gemm_rows(int ggml_type, const void* w, const float* x, float* y, int n_in, int n_out, int ncols);
     bool prefill_tiles_ok() const { return pf_w != nullptr && pf_x != nullptr && pf_y != nullptr; }
+
+    /// MR-7b.2 P1b: the grouped Top-8 Situ MoE.  One expert's bucket walked as a dense FFN on BF16 tensor cores.
+    bool moe_grouped(const Block& b, int ncols);
+    /// One expert's bucket, the exact seven steps (gather, gu dequant, GEMM, Situ, dn dequant, GEMM, scatter).
+    void moe_expert_rows(int gu_type, int dn_type, const unsigned char* gu, const unsigned char* dn, int m,
+                         const int32_t* tok_idx, const float* tok_w, const float* s_gu_dev, const float* s_dn_dev,
+                         float* dst_moe);
+    /// The grouped path's persistent buffers, its copy stream and its four events, once at open.
+    bool moe_grouped_alloc();
 };
 
 
@@ -748,10 +795,29 @@ void GpuModel::Impl::release_all() {
     if (d_tok) cudaFree(d_tok);
     d_tok = nullptr;
     // MR-7b.2 P1a: the prompt tiles (the Gemm holds only pointers into pf_x/pf_ws, no allocation of its own)
-    for (void** p : {(void**) &pf_w, (void**) &pf_x, (void**) &pf_y, &pf_ws}) {
+    for (void** p : {(void**) &pf_w, (void**) &pf_x, (void**) &pf_y, (void**) &pf_h, &pf_ws}) {
         if (*p) cudaFree(*p);
         *p = nullptr;
     }
+    // MR-7b.2 P1b: the grouped MoE's device bucket arrays and its copy stream
+    if (pf_tok) cudaFree(pf_tok);
+    pf_tok = nullptr;
+    if (pf_tokw) cudaFree(pf_tokw);
+    pf_tokw = nullptr;
+    for (int i = 0; i < 2; ++i) {
+        if (ev_copied[i]) cudaEventDestroy(ev_copied[i]);
+        ev_copied[i] = nullptr;
+        if (ev_done[i]) cudaEventDestroy(ev_done[i]);
+        ev_done[i] = nullptr;
+        pf_armed[i] = false;
+    }
+    if (copy_stream) {
+        // the staging copies are all consumed by a compute batch that `stream` has already finished; the drain is
+        // belt-and-braces so no H2D into the residency's buffers can be in flight when `res.close` frees them
+        cudaStreamSynchronize(copy_stream);
+        cudaStreamDestroy(copy_stream);
+    }
+    copy_stream = nullptr;
     if (stream) cudaStreamDestroy(stream);
     stream = nullptr;
 }
@@ -993,9 +1059,11 @@ bool GpuModel::Impl::prefill_tiles_alloc() {
     const size_t w_bytes = (size_t) kPfWElems * 2;
     const size_t x_bytes = (size_t) max_cols * (size_t) kPfMaxK * 2;
     const size_t y_bytes = (size_t) max_cols * (size_t) kPfMaxRows * 4;
+    const size_t h_bytes = (size_t) max_cols * (size_t) NFF * 2;
     cudaError_t e = cudaMalloc((void**) &pf_w, w_bytes);
     if (e == cudaSuccess) e = cudaMalloc((void**) &pf_x, x_bytes);
     if (e == cudaSuccess) e = cudaMalloc((void**) &pf_y, y_bytes);
+    if (e == cudaSuccess) e = cudaMalloc((void**) &pf_h, h_bytes);
     if (e == cudaSuccess) e = cudaMalloc(&pf_ws, pf_ws_bytes);
     if (e != cudaSuccess) {
         std::fprintf(stderr,
@@ -1127,6 +1195,207 @@ void GpuModel::Impl::control_into(float* dst, const float* cur, const float* msg
     control_apply(dst, cur, msg, work.gain, work.forget, NE * ncols, stream);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// MR-7b.2 P1b: the grouped Top-8 Situ MoE of a prompt chunk.
+//
+// A chunk's routed work is `ncols * 8` (token, expert) jobs, and the per-job path runs each as a whole GEMV: a 16-token
+// chunk is 128 jobs, each a 2,304-row gate/up product against one activation column.  That is the tensor cores' worst
+// case and it is why P1a's dense speedup did not carry over.
+//
+// The grouped path turns the same jobs into at most 128 dense FFNs, one a bucket: every token that picked expert `e`
+// forms a `m_e`-row problem, and `m_e` is 2-5 at a 16-64 column chunk because the router spreads the picks.  For each
+// bucket the seven steps are exactly the per-job arithmetic - the same `row_at` decode, the same Situ expression, the
+// same double-precision combine - run as BF16 GEMMs:
+//
+//   1. gather_rows_f32_to_bf16   `work.cur2` -> `pf_x` [m][NE]
+//   2. dequant_bf16_mat(gu)      the expert's gate/up -> `pf_w` [2*NFF][NE], scale nullptr (one expert, one float)
+//   3. gemm.bf16                 `pf_x` . `pf_w`^T -> `pf_y` [m][2*NFF]
+//   4. situ_f32_to_bf16          `pf_y` -> `pf_h` [m][NFF], the expert's s_gu read on the DEVICE
+//   5. dequant_bf16_mat(dn)      the expert's down -> `pf_w` [NE][NFF], scale nullptr
+//   6. gemm.bf16                 `pf_h` . `pf_w`^T -> `pf_y` [m][NE]
+//   7. scatter_add_weighted_f32  `pf_y` -> `work.moe`, weighted, the expert's s_dn read on the DEVICE
+//
+// **The per-expert scales never touch the host.**  `b.gu_scale.f()` / `b.dn_scale.f()` are device pointers to 128
+// floats (one an expert) and dereferencing one on the CPU is an access violation; passing one as `dequant_bf16_mat`'s
+// `scale` would index it per ROW, up to 2,304 entries past the allocation.  Both are therefore passed as `nullptr` to
+// the dequantizer, and the address `s_dev + e` is handed to the two kernels that read `*s_dev` on the device.
+//
+// The float scratch is P1a's, with no extra VRAM: `pf_w` (14.2 MiB) is the weight tile, `pf_x` (4.7 MiB) the bucket's
+// activations, `pf_y` (6.3 MiB) the product, and `pf_h` (1.1 MiB) the Situ output.  A bucket is at most `ncols` rows,
+// so the largest product is [ncols][NE], which `pf_y`'s [ncols][kPfMaxRows] slice already covers.
+//
+// **The combine.**  Scattering a bucket's weighted rows straight into `work.moe` is the combine: a token's eight
+// experts are distinct, so no two buckets write the same row and a plain `+=` is race-free.  The only difference from
+// the per-job path is that the per-job path accumulates the eight products in `double` (`moe_combine_kernel`) and this
+// one adds them in FP32 in bucket order - which the gate measures rather than assumes.
+// ---------------------------------------------------------------------------------------------------------------
+void GpuModel::Impl::moe_expert_rows(int gu_type, int dn_type, const unsigned char* gu, const unsigned char* dn, int m,
+                                     const int32_t* tok_idx, const float* tok_w, const float* s_gu_dev,
+                                     const float* s_dn_dev, float* dst_moe) {
+    // (1) the bucket's activation rows, column-per-token -> BF16 row-major ([m][NE])
+    gather_rows_f32_to_bf16(work.cur2, tok_idx, pf_x, m, NE, stream);
+    // (2) the expert's gate/up, dequantized once for this bucket, then [m][NE] . [2*NFF][NE]^T
+    dequant_bf16_mat(gu_type, gu, 2 * NFF, NE, nullptr, pf_w, stream);
+    gemm.bf16(pf_x, pf_w, pf_y, m, 2 * NFF, NE);
+    // (3) the exact Situ with the per-expert scale folded in on the device, into BF16 ([m][NFF])
+    situ_f32_to_bf16(pf_y, s_gu_dev, pf_h, m, NFF, stream);
+    // (4) the expert's down rows, then [m][NFF] . [NE][NFF]^T
+    dequant_bf16_mat(dn_type, dn, NE, NFF, nullptr, pf_w, stream);
+    gemm.bf16(pf_h, pf_w, pf_y, m, NE, NFF);
+    // (5) weighted scatter into the layer's MoE output (distinct token rows, so a plain += is race-free)
+    scatter_add_weighted_f32(pf_y, s_dn_dev, tok_idx, tok_w, dst_moe, m, NE, stream);
+}
+
+bool GpuModel::Impl::moe_grouped(const Block& b, int ncols) {
+    if (!grouped_ok || !moe_grouped_on || gemv_prefill || ncols < kPfMoeCols || !prefill_tiles_ok()) return false;
+    if (std::getenv("STRATA_INK2_PINNED_DIRECT") != nullptr) return false;   // the MR-7b UVA opt-in keeps its path
+    const LayerExperts& L = b.ex;
+    if (L.where == Residency::Missing) return false;
+    const int n_jobs = ncols * TOPK;
+    if (n_jobs > stage_jobs) return false;
+    // The scale vectors are DEVICE pointers (or absent).  They are handed to the two kernels that read `*s_dev` on the
+    // device; nothing here reads through them on the host.
+    const float* s_gu_d = b.gu_scale.present() ? b.gu_scale.f() : nullptr;
+    const float* s_dn_d = b.dn_scale.present() ? b.dn_scale.f() : nullptr;
+    const size_t gu_e = L.gu_bytes / (size_t) NEXP, dn_e = L.dn_bytes / (size_t) NEXP;
+    // A pinned layer needs room for at least one expert in one staging buffer; decide that before doing any work.
+    const size_t one = res.staging_bytes() / 2;
+    const bool resident = L.where == Residency::Vram;
+    if (!resident && (res.stage(0) == nullptr || res.stage(1) == nullptr || gu_e + dn_e == 0 ||
+                      gu_e + dn_e > one))
+        return false;   // no room to stage: the per-job path
+
+    // ---- the router's picks, ONE round trip a layer ----
+    // ids/weights are rank-major (`ids[r*ncols + col]`, what router_topk writes), so a bucket entry is
+    // ids[col + r*ncols] / weights[col + r*ncols]; the read-back is two buffers and two drains.
+    read_back(pf_ids_h.data(), work.ids, sizeof(int32_t) * (size_t) n_jobs, stream);
+    read_back(pf_wts_h.data(), work.weights, sizeof(float) * (size_t) n_jobs, stream);
+
+    // ---- host bucketing: expert-major runs, each keeping the router's own rank order ----
+    std::fill(pf_counts.begin(), pf_counts.end(), 0);
+    for (int t = 0; t < ncols; ++t)
+        for (int r = 0; r < TOPK; ++r) {
+            const int e = pf_ids_h[(size_t) r * ncols + t];
+            if (e < 0 || e >= NEXP) return false;
+            ++pf_counts[(size_t) e];
+        }
+    int at = 0;
+    for (int e = 0; e < NEXP; ++e) {
+        pf_off[(size_t) e] = at;
+        at += pf_counts[(size_t) e];
+        pf_fill[(size_t) e] = 0;
+    }
+    for (int t = 0; t < ncols; ++t)
+        for (int r = 0; r < TOPK; ++r) {
+            const int e = pf_ids_h[(size_t) r * ncols + t];
+            const int slot = pf_off[(size_t) e] + pf_fill[(size_t) e]++;
+            pf_tok_h[(size_t) slot] = t;
+            pf_tokw_h[(size_t) slot] = pf_wts_h[(size_t) r * ncols + t];
+        }
+    pf_active.clear();
+    for (int e = 0; e < NEXP; ++e)
+        if (pf_counts[(size_t) e] > 0) pf_active.push_back(e);
+    CK(cudaMemcpyAsync(pf_tok, pf_tok_h.data(), sizeof(int32_t) * (size_t) n_jobs, cudaMemcpyHostToDevice, stream));
+    CK(cudaMemcpyAsync(pf_tokw, pf_tokw_h.data(), sizeof(float) * (size_t) n_jobs, cudaMemcpyHostToDevice, stream));
+    // the combine is an accumulation, so the layer's output starts at zero
+    CK(cudaMemsetAsync(work.moe, 0, sizeof(float) * (size_t) NE * (size_t) ncols, stream));
+
+    if (resident) {
+        ProfZone zr(PC_MOE_RES);
+        const unsigned char* gu0 = (const unsigned char*) L.dev;
+        const unsigned char* dn0 = gu0 + L.gu_bytes;
+        for (int e : pf_active) {
+            moe_expert_rows(L.gu_type, L.dn_type, gu0 + (size_t) e * gu_e, dn0 + (size_t) e * dn_e,
+                            pf_counts[(size_t) e], pf_tok + pf_off[(size_t) e], pf_tokw + pf_off[(size_t) e],
+                            s_gu_d ? s_gu_d + e : nullptr, s_dn_d ? s_dn_d + e : nullptr, work.moe);
+        }
+        return true;
+    }
+
+    // ---- pinned: stage the active experts into two buffers on a second stream, ping-ponged, while the compute
+    // stream runs the batch before.  One H2D an expert a batch (not per job), and the copy of batch b+1 overlaps the
+    // compute of batch b.
+    const int by_cap = (int) std::min<size_t>((size_t) kPfMaxBatch,
+                                             res.staging_pair_bytes() / (gu_e + dn_e));
+    if (by_cap <= 0) return false;
+    const int n_active = (int) pf_active.size();
+    const uint8_t* dn_host = L.host + L.gu_bytes;
+
+    // Fill one buffer with a batch: every gu slice, then every dn slice, so the runs are contiguous.
+    auto fill_buf = [&](int buf, int base, int n_batch, size_t* span_out) {
+        if (pf_armed[buf]) CK(cudaStreamWaitEvent(copy_stream, ev_done[buf], 0));
+        size_t at = 0;
+        for (int i = 0; i < n_batch; ++i) {
+            const int e = pf_active[(size_t) (base + i)];
+            CK(cudaMemcpyAsync(res.stage(buf) + at, L.host + (size_t) e * gu_e, gu_e, cudaMemcpyHostToDevice,
+                               copy_stream));
+            at += gu_e;
+        }
+        const size_t span = at;
+        for (int i = 0; i < n_batch; ++i) {
+            const int e = pf_active[(size_t) (base + i)];
+            CK(cudaMemcpyAsync(res.stage(buf) + span + (size_t) i * dn_e, dn_host + (size_t) e * dn_e, dn_e,
+                               cudaMemcpyHostToDevice, copy_stream));
+        }
+        CK(cudaEventRecord(ev_copied[buf], copy_stream));
+        *span_out = span;
+    };
+    auto run_buf = [&](int buf, int base, int n_batch, size_t span) {
+        CK(cudaStreamWaitEvent(stream, ev_copied[buf], 0));
+        {
+            ProfZone zc(PC_PIN_COMP);
+            for (int i = 0; i < n_batch; ++i) {
+                const int e = pf_active[(size_t) (base + i)];
+                moe_expert_rows(L.gu_type, L.dn_type, res.stage(buf) + (size_t) i * gu_e,
+                                res.stage(buf) + span + (size_t) i * dn_e, pf_counts[(size_t) e],
+                                pf_tok + pf_off[(size_t) e], pf_tokw + pf_off[(size_t) e],
+                                s_gu_d ? s_gu_d + e : nullptr, s_dn_d ? s_dn_d + e : nullptr, work.moe);
+            }
+        }
+        CK(cudaEventRecord(ev_done[buf], stream));
+        pf_armed[buf] = true;
+    };
+
+    int base = 0, buf = 0;
+    int nb = std::min(by_cap, n_active);
+    size_t span = 0;
+    fill_buf(0, 0, nb, &span);   // the first batch's H2D starts now; nothing to prefetch behind yet
+    int next_base = nb;
+    while (next_base < n_active) {
+        const int nb2 = std::min(by_cap, n_active - next_base);
+        size_t span2 = 0;
+        fill_buf(buf ^ 1, next_base, nb2, &span2);   // the next batch flies while this one computes
+        run_buf(buf, base, nb, span);
+        base = next_base;
+        nb = nb2;
+        span = span2;
+        next_base += nb2;
+        buf ^= 1;
+    }
+    run_buf(buf, base, nb, span);
+    return true;
+}
+
+bool GpuModel::Impl::moe_grouped_alloc() {
+    pf_tok_h.resize((size_t) stage_jobs);
+    pf_tokw_h.resize((size_t) stage_jobs);
+    pf_ids_h.resize((size_t) stage_jobs);
+    pf_wts_h.resize((size_t) stage_jobs);
+    pf_counts.assign((size_t) NEXP, 0);
+    pf_off.assign((size_t) NEXP, 0);
+    pf_fill.assign((size_t) NEXP, 0);
+    pf_active.reserve((size_t) NEXP);
+    if (cudaMalloc((void**) &pf_tok, sizeof(int32_t) * (size_t) stage_jobs) != cudaSuccess) return false;
+    if (cudaMalloc((void**) &pf_tokw, sizeof(float) * (size_t) stage_jobs) != cudaSuccess) return false;
+    if (cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking) != cudaSuccess) return false;
+    for (int i = 0; i < 2; ++i) {
+        if (cudaEventCreateWithFlags(&ev_copied[i], cudaEventDisableTiming) != cudaSuccess) return false;
+        if (cudaEventCreateWithFlags(&ev_done[i], cudaEventDisableTiming) != cudaSuccess) return false;
+        pf_armed[i] = false;
+    }
+    return true;
+}
+
 /// MR-7b: one layer's routed experts.  A resident layer's kernels read the pair where it lies.  A pinned layer's
 /// routed experts are gathered into the permanent per-token staging (TOPK experts, not the 546 MiB pair) by one
 /// kernel, and the scales are copied with them, so the arithmetic afterwards is identical.
@@ -1141,6 +1410,10 @@ void GpuModel::Impl::moe_apply(const Block& b, int ncols, int base) {
     const float* s_gu_d = b.gu_scale.present() ? b.gu_scale.f() : nullptr;
     const float* s_dn_d = b.dn_scale.present() ? b.dn_scale.f() : nullptr;
     const size_t gu_e = L.gu_bytes / (size_t) NEXP, dn_e = L.dn_bytes / (size_t) NEXP;
+
+    // MR-7b.2 P1b: a wide chunk takes the grouped bucket path (it does its own router read-back and combine); every
+    // narrower chunk, and the STRATA_INK2_GEMV_PREFILL=1 oracle, keeps the per-job path below bit for bit.
+    if (moe_grouped(b, ncols)) return;
 
     moe_build_jobs(work.ids, work.weights, ncols, TOPK, d_jobs, stream);
 
@@ -1625,6 +1898,12 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t co
         const char* e = std::getenv("STRATA_INK2_GEMV_PREFILL");
         return e != nullptr && e[0] == '1';
     }();
+    // MR-7b.2 P1b: an A/B oracle for the grouped MoE ALONE - the dense GEMM path stays on, only the routed experts go
+    // back to the per-job kernels, so a difference between the two runs is the grouped arithmetic and nothing else.
+    impl->moe_grouped_on = [] {
+        const char* e = std::getenv("STRATA_INK2_MOE_NOGROUP");
+        return !(e != nullptr && e[0] == '1');
+    }();
     impl->load_dense();
     impl->place_experts();
     impl->init_slots();
@@ -1637,9 +1916,16 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t co
                              "oracle; no prompt tiles allocated)\n");
     else if (!tiles)
         std::fprintf(stderr, "ink2gpu: the prompt GEMM path is off; every chunk takes the exact GEMV path\n");
-    else
-        std::fprintf(stderr, "ink2gpu: prompt GEMM path on: BF16 tiles + cuBLAS workspace %.1f MiB, chunks of %d+ columns\n",
-                     impl->pf_bytes / 1048576.0, kPfGemmCols);
+    else {
+        // MR-7b.2 P1b: the grouped MoE's bucket arrays and its copy stream.  Their size is `stage_jobs` (TOPK * the
+        // widest chunk), the same bound the per-job path already allocates for `d_ids`/`d_weights`, so this adds two
+        // buffers of at most 128 bytes a column - 2 MiB each at the 4,096-column ceiling and 32 KiB at the default.
+        impl->grouped_ok = impl->moe_grouped_alloc();
+        std::fprintf(stderr, "ink2gpu: prompt GEMM path on: BF16 tiles + cuBLAS workspace %.1f MiB, chunks of %d+ columns"
+                             "%s\n", impl->pf_bytes / 1048576.0, kPfGemmCols,
+                     impl->grouped_ok ? "; grouped Top-8 Situ MoE from 16 columns (staged, double-buffered)" :
+                                       "; the grouped MoE is off (the per-job path)");
+    }
 
     const cudaError_t sync = cudaDeviceSynchronize();
     if (sync != cudaSuccess) {
