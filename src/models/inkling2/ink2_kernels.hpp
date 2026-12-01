@@ -304,4 +304,20 @@ void situ_f32_to_bf16(const float* y_gu_f32, const float* s_gu_dev_scalar, uint1
 void scatter_add_weighted_f32(const float* y_dn_f32, const float* s_dn_dev_scalar, const int32_t* tok_idx,
                               const float* tok_w, float* dst_moe_f32, int m, int n_embd, void* stream);
 
+// ---------------------------------------------------------------------------------------------------------------
+// MR-7b.2 P3b: the pinned layers' CPU doorbell (see ink2_cpu_moe.hpp for the other half).
+//
+// ONE launch replaces a pinned layer's routed experts: it packs the layer's FFN input, the router's picks and their
+// weights into host-mapped memory, publishes a request number, waits for the CPU pool's answer and unpacks it into
+// `dst_moe`.  No host read-back, no H2D staging, and no host state: the request number is incremented in the mapped
+// block, so a captured decode graph replays it without a recapture.  The caller must only pass a layer whose
+// `CpuMoeLayer` the pool reported `ok`, and a width `m <= kCpuMoeCols`.
+//
+// `x` / `dst_moe` are column-per-token FP32 [NE][ncols]; `ids` / `weights` are rank-major [TOPK][ncols] (the layout
+// `router_topk` writes).  `io` is the mapped block (its HOST pointer; the kernel gets the device alias from CUDA's UVA,
+// so both sides name the same memory).
+// ---------------------------------------------------------------------------------------------------------------
+void cpu_moe_apply(void* io, const float* x, const int32_t* ids, const float* weights, float* dst_moe, int layer,
+                   int m, int ncols, void* stream);
+
 }  // namespace strata::ink2gpu

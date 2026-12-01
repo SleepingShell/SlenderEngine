@@ -1,4 +1,4 @@
-﻿// src/models/inkling2/ink2_kernels.cu - the Inkling 2 CUDA kernels (MR-7a, extended by MR-7b).
+// src/models/inkling2/ink2_kernels.cu - the Inkling 2 CUDA kernels (MR-7a, extended by MR-7b).
 //
 // One rule decides every arithmetic choice: **the numbers must be the host forward's**.  So a kernel here is the host
 // function (`namespace ink2` in inkling2.cu) written for the GPU, operation for operation, and where the host uses a
@@ -25,6 +25,8 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+
+#include "ink2_cpu_moe.hpp"
 
 namespace strata::ink2gpu {
 namespace {
@@ -1990,6 +1992,88 @@ void scatter_add_weighted_f32(const float* y_dn_f32, const float* s_dn_dev_scala
     ink2_launch();
     scatter_add_kernel<<<dim3((unsigned) bx, (unsigned) m), kPfThreads, 0, (cudaStream_t) stream>>>(
         y_dn_f32, s_dn_dev_scalar, tok_idx, tok_w, dst_moe_f32, m, n_embd);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// MR-7b.2 P3b: the pinned layers' CPU doorbell.
+//
+// A pinned layer's routed experts live in the host arena, which the CPU can read and the GPU cannot usefully multiply:
+// P3a staged 8 x (gate/up, down) slices over PCIe and launched three kernels, and the job read-back was a host round
+// trip - 451 eager launches a step and 19.2 ms of staging.  This ONE kernel replaces all of it and, because it never
+// asks the host anything, it can be recorded into the step's graph:
+//
+//   pack   `cur2` (column-per-token), the router's ids and weights into the mapped block
+//   ring   thread 0 publishes `req_seq` (a `__threadfence_system` after the payload) and polls `done_seq`, sleeping
+//          with `__nanosleep`; the CPU pool answers by writing `out` and release-storing `done_seq`
+//   unpack `out` back into `work.moe`, column-per-token
+//
+// **No host state.**  The request number is the block's own `req_seq` plus one, read on the device.  A graph bakes its
+// kernel ARGUMENTS, so a sequence number passed from the host would be frozen at capture time; incrementing the mapped
+// word itself makes a replay issue a fresh request with no host involvement (the same trick `k_ho_epoch` plays for
+// qwen36's handoff).
+//
+// **Two fences, both load-bearing.**  Every thread fences before `__syncthreads()`, and thread 0 fences again before
+// the store of `req_seq`: without them a PCIe write of the payload can overtake the store of the word that says it is
+// there, and the CPU answers a half-written request.  On the way back, thread 0's `__threadfence_system()` after the
+// poll orders the reads of `out` that follow the `__syncthreads()`.
+// ---------------------------------------------------------------------------------------------------------------
+namespace {
+
+/// the sequence number's word as the device sees it (`volatile` so every load reaches host memory)
+__device__ __forceinline__ unsigned cm_seq_load(const unsigned* p) { return *(volatile const unsigned*) p; }
+
+__global__ void cpu_moe_doorbell_kernel(CpuMoeIo* io, const float* __restrict__ x, const int32_t* __restrict__ ids,
+                                        const float* __restrict__ w, float* __restrict__ out, int layer, int m,
+                                        int ncols) {
+    const int tid = threadIdx.x;
+    const int nthr = blockDim.x;
+    // ---- pack: x is [NE][ncols] column-per-token, the block's x is [m][NE] token-major ----
+    const int nt = m < kCpuMoeCols ? m : kCpuMoeCols;
+    for (int i = tid; i < nt * NE; i += nthr) {
+        const int t = i / NE, k = i % NE;
+        io->x[t][k] = x[(size_t) k * ncols + t];
+    }
+    // the router's picks are rank-major (`ids[r*ncols + t]`, what router_topk writes); the block's are token-major
+    for (int i = tid; i < nt * TOPK; i += nthr) {
+        const int t = i / TOPK, r = i % TOPK;
+        io->ids[t][r] = ids[(size_t) r * ncols + t];
+        io->w[t][r] = w[(size_t) r * ncols + t];
+    }
+    if (tid == 0) {
+        io->layer = layer;
+        io->m = nt;
+    }
+    __threadfence_system();
+    __syncthreads();
+    // ---- ring the doorbell and wait ----
+    unsigned seq = 0;
+    if (tid == 0) {
+        __threadfence_system();
+        seq = cm_seq_load(&io->req_seq) + 1u;
+        *(volatile unsigned*) &io->req_seq = seq;
+        for (;;) {
+            if (cm_seq_load(&io->done_seq) == seq) break;
+            __nanosleep(64);
+        }
+        __threadfence_system();
+    }
+    __syncthreads();
+    // ---- unpack: the block's out is [m][NE] token-major, work.moe is [NE][ncols] column-per-token ----
+    for (int i = tid; i < nt * NE; i += nthr) {
+        const int t = i / NE, k = i % NE;
+        out[(size_t) k * ncols + t] = io->out[t][k];
+    }
+}
+
+}  // namespace
+
+void cpu_moe_apply(void* io, const float* x, const int32_t* ids, const float* weights, float* dst_moe, int layer, int m,
+                   int ncols, void* stream) {
+    if (io == nullptr || ncols <= 0 || m <= 0) return;
+    const int nt = m < kCpuMoeCols ? m : kCpuMoeCols;
+    ink2_launch();
+    cpu_moe_doorbell_kernel<<<1, 512, 0, (cudaStream_t) stream>>>((CpuMoeIo*) io, x, ids, weights, dst_moe, layer, nt,
+                                                                 ncols);
 }
 
 }  // namespace strata::ink2gpu

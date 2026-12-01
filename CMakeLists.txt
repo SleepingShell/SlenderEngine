@@ -956,7 +956,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # path beside the host one: ink2_kernels.cu holds the kernels, inkling2_gpu.cu the device model that drives them.
   add_library(strata_inkling2 STATIC src/models/inkling2/inkling2.cu src/models/inkling2/ink2_kernels.cu
                                    src/models/inkling2/ink2_residency.cu
-                                    src/models/inkling2/inkling2_gpu.cu)
+                                    src/models/inkling2/inkling2_gpu.cu
+                                    src/models/inkling2/ink2_cpu_moe.cpp)
   target_include_directories(strata_inkling2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
   target_link_libraries(strata_inkling2 PUBLIC strata_runtime strata_artifact strata_warnings ${_strata_gpu_runtime_target})
@@ -968,6 +969,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # MR-7a: the kernels keep the host forward's arithmetic, so they are built WITHOUT --use_fast_math (that flag changes
   # expf/tanhf and would move the logits away from the host path every gate compares against).
   set_source_files_properties(src/models/inkling2/ink2_kernels.cu PROPERTIES COMPILE_OPTIONS "")
+  # MR-7b.2 P3b: the pinned layers' CPU AVX2/FMA expert pool.  AVX2 + FMA + F16C are what ink2_cpu_moe.cpp's row dots
+  # use, and the pool is behind cpu_moe_have_avx2() so an older CPU takes the PCIe staging path instead.  No
+  # --use_fast_math here either: its tanhf/expf are the ones the CUDA kernels' are compared against.
+  if(MSVC)
+    set_source_files_properties(src/models/inkling2/ink2_cpu_moe.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  else()
+    set_source_files_properties(src/models/inkling2/ink2_cpu_moe.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  endif()
   # MR-7b: how a spilled (pinned-arena) routed expert is served - PCIe staging vs UVA in-place vs the same bytes'
   # H2D rate - on the real card, at one token and eight experts.  A benchmark, not a test: it allocates its own arena
   # and reads no model file.

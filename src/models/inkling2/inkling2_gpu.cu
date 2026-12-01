@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -43,6 +44,7 @@
 #include "ink2_dump.hpp"
 #include "ink2_kernels.hpp"
 #include "ink2_residency.hpp"
+#include "ink2_cpu_moe.hpp"
 #include "memory/detail.hpp"
 
 #include <strata/prefill/gemm.hpp>
@@ -713,6 +715,8 @@ struct GpuModel::Impl {
                          float* dst_moe);
     /// The grouped path's persistent buffers, its copy stream and its four events, once at open.
     bool moe_grouped_alloc();
+    /// MR-7b.2 P3b: the mapped doorbell block, the pinned layers' descriptors and the AVX2 pool, once at open.
+    bool cpu_moe_open();
 
     // -------------------------------------------------------------------------------------------------------------
     // MR-7b.2 P3a: the decode step's CUDA graphs.
@@ -800,6 +804,27 @@ struct GpuModel::Impl {
     void bank_ptrs_fill(const float* base, size_t stride, int n, bool graphable);
     void head_body(int ncols);
     void print_graph_stats() const;
+
+    // -------------------------------------------------------------------------------------------------------------
+    // MR-7b.2 P3b: the pinned layers' CPU doorbell.
+    //
+    // A pinned layer's routed experts already live in host RAM, so the AVX2 pool in ink2_cpu_moe.cpp multiplies them
+    // there and the GPU waits on a doorbell in host-mapped memory.  `cpu_moe_apply` is ONE kernel (pack, ring, unpack),
+    // it reads no host state (the request number is the block's own `req_seq` plus one), and it is the only thing a
+    // pinned layer does for its MoE - so the layer joins the step's graph instead of taking a host round trip.  That is
+    // what turns P3a's three graphs into one.
+    //
+    // `cpu_on` is false for the P3a oracle (`STRATA_INK2_NO_CPU_MOE=1`), when no CPU row kernel covers a pinned
+    // layer's types, or when a capture is impossible (a profile or a dump, which the graphs are already off for).
+    // `cpu_layers` mirrors `res`'s placement; `cpu_io_dev` is the device alias of `cpu_io` (UVA: the same memory).
+    // -------------------------------------------------------------------------------------------------------------
+    CpuMoeIo* cpu_io = nullptr;              ///< the HOST mapping of the doorbell block
+    CpuMoeIo* cpu_io_dev = nullptr;          ///< the same memory as the GPU sees it
+    std::vector<CpuMoeLayer> cpu_layers;     ///< indexed by physical layer; `ok` says the pool can take it
+    std::unique_ptr<CpuMoe> cpu_pool;
+    bool cpu_on = false;
+    int cpu_threads = 0;
+    uint64_t cpu_steps = 0;                  ///< pinned layers computed over the doorbell (for the report)
 };
 
 
@@ -834,6 +859,19 @@ bool GpuModel::Impl::gemm_rows(int ggml_type, const void* w, const float* x, flo
 
 void GpuModel::Impl::release_all() {
     if (stream) cudaStreamSynchronize(stream);
+    // MR-7b.2 P3b: the pool must be joined before the block it answers into is freed, and before the pinned arena the
+    // descriptors point into.  The drain above guarantees no request is in flight when it stops.
+    cpu_on = false;
+    if (cpu_pool) {
+        cpu_pool->close();
+        cpu_pool.reset();
+    }
+    if (cpu_io) {
+        cudaFreeHost(cpu_io);
+        cpu_io = nullptr;
+        cpu_io_dev = nullptr;
+    }
+    cpu_layers.clear();
     // MR-7b.2 P3a: before any buffer a graph recorded is freed
     graphs_invalidate(nullptr);
     for (auto& b : blocks) {
@@ -1493,15 +1531,146 @@ bool GpuModel::Impl::moe_grouped_alloc() {
     return true;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// MR-7b.2 P3b: the pinned layers' CPU doorbell.
+//
+// One `cudaHostAllocMapped` block holds the request/answer protocol and the I/O of a request (M tokens of `x`, the
+// router's picks and weights, M tokens of `out`), and one AVX2 pool (ink2_cpu_moe.cpp) answers it.  The GPU reaches the
+// block through `cudaHostGetDevicePointer` rather than assuming UVA: the same discipline the pinned arena uses, and a
+// pointer the GPU cannot reach is worse than a refusal.
+//
+// The pool's per-expert scales are copied out of the DEVICE scale tensors here, once (512 B a layer): they are
+// `cudaMalloc` memory, and the CPU cannot dereference a device pointer.  A layer with no scale tensor (L20..L23) keeps
+// both vectors empty, which the pool reads as 1.0f.
+// ---------------------------------------------------------------------------------------------------------------
+bool GpuModel::Impl::cpu_moe_open() {
+    if (res.pinned_layers().empty()) return false;
+    const char* en = std::getenv("STRATA_INK2_CPU_MOE");
+    if (en == nullptr || en[0] != '1') {
+        return false;
+    }
+    if (!cpu_moe_have_avx2()) {
+        std::fprintf(stderr, "ink2gpu: this CPU has no AVX2/FMA; the pinned layers keep PCIe staging\n");
+        return false;
+    }
+    void* host = nullptr;
+    if (cudaHostAlloc(&host, sizeof(CpuMoeIo), cudaHostAllocMapped) != cudaSuccess) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "ink2gpu: the CPU MoE doorbell block could not be pinned; the pinned layers keep PCIe "
+                             "staging\n");
+        return false;
+    }
+    void* dev = nullptr;
+    if (cudaHostGetDevicePointer(&dev, host, 0) != cudaSuccess || dev == nullptr) {
+        (void) cudaGetLastError();
+        cudaFreeHost(host);
+        std::fprintf(stderr, "ink2gpu: the CPU MoE doorbell block is not mapped into the device's address space; the "
+                             "pinned layers keep PCIe staging\n");
+        return false;
+    }
+    cpu_io = (CpuMoeIo*) host;
+    cpu_io_dev = (CpuMoeIo*) dev;
+    std::memset(cpu_io, 0, sizeof(CpuMoeIo));
+
+    // ---- one descriptor a pinned layer ----
+    cpu_layers.assign((size_t) NPHYS, CpuMoeLayer{});
+    int supported = 0;
+    for (int phys = 0; phys < NPHYS; ++phys) {
+        const Block& b = blocks[(size_t) phys];
+        const LayerExperts& L = b.ex;
+        if (L.where != Residency::Pinned || L.host == nullptr) continue;
+        CpuMoeLayer& c = cpu_layers[(size_t) phys];
+        c.gu = L.host;
+        c.dn = L.host + L.gu_bytes;
+        const size_t ne = (size_t) NEXP;
+        c.gu_expert_bytes = L.gu_bytes / ne;
+        c.dn_expert_bytes = L.dn_bytes / ne;
+        c.gu_row = row_bytes(L.gu_type, NE);
+        c.dn_row = row_bytes(L.dn_type, NFF);
+        c.gu_type = L.gu_type;
+        c.dn_type = L.dn_type;
+        c.gu_rows = L.gu_out;   // 2 * NFF
+        c.dn_rows = L.dn_out;   // NE
+        c.ok = cpu_moe_type_ok(L.gu_type, NE) && cpu_moe_type_ok(L.dn_type, NFF) &&
+               c.gu_expert_bytes > 0 && c.dn_expert_bytes > 0 && c.gu_row > 0 && c.dn_row > 0 &&
+               c.gu_rows == 2 * NFF && c.dn_rows == NE;
+        // the per-expert scale vectors, copied OUT of the device once: `gu_scale.p` is a `cudaMalloc` the CPU cannot
+        // read, and `W::p` is the pointer itself (not a call).  Each return value is checked by hand: `CK` stringifies
+        // its whole argument, and a long comma-laden copy call inside its expansion does not parse cleanly under nvcc.
+        if (b.gu_scale.present()) {
+            c.s_gu.resize((size_t) NEXP);
+            float* to = c.s_gu.data();
+            const cudaError_t e = cudaMemcpyAsync(to, b.gu_scale.p, sizeof(float) * (size_t) NEXP,
+                                                  cudaMemcpyDeviceToHost, stream);
+            if (e != cudaSuccess) {
+                std::fprintf(stderr, "ink2gpu: the layer %d gate/up scale copy failed: %s\n", phys,
+                             cudaGetErrorString(e));
+                std::exit(1);
+            }
+        }
+        if (b.dn_scale.present()) {
+            c.s_dn.resize((size_t) NEXP);
+            float* to = c.s_dn.data();
+            const cudaError_t e = cudaMemcpyAsync(to, b.dn_scale.p, sizeof(float) * (size_t) NEXP,
+                                                  cudaMemcpyDeviceToHost, stream);
+            if (e != cudaSuccess) {
+                std::fprintf(stderr, "ink2gpu: the layer %d down scale copy failed: %s\n", phys,
+                             cudaGetErrorString(e));
+                std::exit(1);
+            }
+        }
+        if (c.ok) ++supported;
+    }
+    if (supported == 0) {
+        cudaFreeHost(cpu_io);
+        cpu_io = cpu_io_dev = nullptr;
+        cpu_layers.clear();
+        std::fprintf(stderr, "ink2gpu: no pinned layer's quant types have a CPU row kernel; they keep PCIe staging\n");
+        return false;
+    }
+    CK(cudaStreamSynchronize(stream));   // the two scale copies above
+
+    cpu_threads = env_int("STRATA_INK2_CPU_THREADS", kDefaultThreads);
+    if (cpu_threads < 2) cpu_threads = 2;
+    cpu_pool = std::make_unique<CpuMoe>();
+    std::string err;
+    if (!cpu_pool->open(cpu_io, cpu_layers, cpu_threads, err)) {
+        std::fprintf(stderr, "ink2gpu: the CPU MoE pool could not start (%s); the pinned layers keep PCIe staging\n",
+                     err.c_str());
+        cpu_pool.reset();
+        cudaFreeHost(cpu_io);
+        cpu_io = cpu_io_dev = nullptr;
+        cpu_layers.clear();
+        return false;
+    }
+    cpu_on = true;
+    std::fprintf(stderr, "ink2gpu: pinned-layer CPU AVX2/FMA MoE on: %d of %d pinned layer(s), %d thread(s) "
+                         "(STRATA_INK2_NO_CPU_MOE=1 keeps the PCIe oracle)\n",
+                 supported, (int) res.pinned_layers().size(), cpu_pool->threads());
+    return true;
+}
+
+
 /// MR-7b: one layer's routed experts.  A resident layer's kernels read the pair where it lies.  A pinned layer's
 /// routed experts are gathered into the permanent per-token staging (TOPK experts, not the 546 MiB pair) by one
-/// kernel, and the scales are copied with them, so the arithmetic afterwards is identical.
+/// kernel, and the scales are copied with them, so the arithmetic afterwards is identical.  MR-7b.2 P3b adds a third
+/// case, taken first: a pinned layer the CPU pool can compute runs over the mapped doorbell (see cpu_moe_open).
 void GpuModel::Impl::moe_apply(const Block& b, int ncols, int base) {
     (void) base;
     const LayerExperts& L = b.ex;
     if (L.where == Residency::Missing) {
         std::fprintf(stderr, "ink2gpu: layer %d has no expert weights\n", b.phys);
         std::exit(1);
+    }
+    // MR-7b.2 P3b: a pinned layer the CPU pool can take runs over the mapped doorbell - ONE kernel, no host read-back,
+    // no H2D staging, and nothing that a CUDA graph cannot record.  Only a DECODE-shaped call (ncols <= kCpuMoeCols)
+    // takes it: a prompt chunk's routed experts are a bucket-GEMM problem (P1b) and stay on the GPU path below.
+    if (cpu_on && ncols >= 1 && ncols <= kCpuMoeCols && b.ex.where == Residency::Pinned &&
+        (size_t) b.phys < cpu_layers.size() && cpu_layers[(size_t) b.phys].ok) {
+        ProfZone zc(PC_PIN_COMP);   // the CPU computes while the GPU waits: the zone is the step's pinned-layer time
+        cpu_moe_apply(cpu_io_dev, work.cur2, work.ids, work.weights, work.moe, b.phys, ncols, ncols, stream);
+        if (graph_pos_top < 0) ++cpu_steps;   // count real (eager) requests only: a capture issues no work
+        return;
     }
     const int n_jobs = ncols * TOPK;
     const float* s_gu_d = b.gu_scale.present() ? b.gu_scale.f() : nullptr;
@@ -2069,6 +2238,110 @@ void GpuModel::Impl::forward(const int32_t* ids, int n, float* logits_host) {
     // a profiled or dumped run) is the eager path, unchanged.  `graph_step` is false for any width but 1, which is the
     // whole of P3a's scope - a batch width > 1 is P3b/P7's.
     const bool graph_step = graph_on && n == 1;
+    // MR-7b.2 P3b: with the CPU doorbell on, a pinned layer is ONE kernel that asks the host nothing, so the split P3a
+    // needed (eager around every pinned layer) is gone and the whole step - embedding, the prelude, the loop core, the
+    // coda, the head - is ONE graph.  The logits read-back is the step's one host round trip and stays outside it.
+    const bool full_graph = graph_step && (res.pinned_layers().empty() || cpu_on);
+
+    // The prelude's bank depth: `apply` pushes a bank entry on every application with `ip % 6 == 0`, and a decode's
+    // prelude is applications 0..CORE0-1, so this is a constant of the model (one at CORE0 = 6).  It is needed BEFORE
+    // the prelude runs, because it sizes the keep buffer - and in the full-graph path the prelude runs inside a capture,
+    // where the host must not be asked for anything.  The buffer is sized for the constant; the captured body's own
+    // count is asserted against it (`bank_after`), so a geometry change cannot silently under-size it.
+    constexpr int kPreludeBank = (CORE0 + 5) / 6;
+    static_assert(CORE0 == 6, "the prelude's bank depth below assumes the prelude is applications 0..5");
+    const int prev_max = std::max(1, kMaxBank - kPreludeBank - 1);
+    const size_t nke = (size_t) n * NE;
+    const size_t keep_n = 1 + (size_t) kPreludeBank + (size_t) prev_max + 1;
+    float* keep = d_keep.f(keep_n * nke);
+    float* prelude = keep;
+    float* keep_bank = prelude + nke;
+    float* prev_bank = keep_bank + (size_t) kPreludeBank * nke;
+    float* pass_out = prev_bank + (size_t) prev_max * nke;
+    static bool prev_alloc = false;
+    if (!prev_alloc) {
+        CK(cudaMalloc(&bank_prev_ptrs, sizeof(float*) * (size_t) prev_max));
+        prev_alloc = true;
+    }
+
+    // MR-7b.2 P3a: the decode-side launch accounting starts at the first decode step, on BOTH paths, so a run's
+    // "launches/step" is measured over the same window whether or not graphs are on.  Then publish this step's position
+    // as DATA before anything that reads it: one 16-byte H2D on the engine's own stream, ordered before the replay and
+    // costing no drain, so every consumer below - the pinned coda, the graphs, the head - reads the live position.
+    if (n == 1 && !dec_base_set) {
+        dec_base_set = true;
+        dec_launch_base = ink2_launch_total();
+    }
+    if (n == 1) ++step_calls;
+    if (graph_step) {
+        step_args.pos = base;
+        step_args.ncols = 1;
+        step_args.slot0 = 0;
+        step_args.pad = 0;
+        CK(cudaMemcpyAsync(d_step_args, &step_args, sizeof(StepArgs), cudaMemcpyHostToDevice, stream));
+    }
+
+    // MR-7b.2 P3b: the whole step as ONE graph.  The ids are uploaded and the position published OUTSIDE (both are
+    // tiny H2Ds whose host addresses must not be baked into a graph), then the replay records: the embedding, its norm,
+    // the prelude, the three loop passes, the coda and the head.  `bank_n`/`msg_on` are host bookkeeping the body
+    // advances; the cache entry keeps what it left and restores it, so no host state is asked for at replay.
+    if (full_graph) {
+        // the token ids arrive on the host: ONE 4-byte H2D, ordered before the replay on this stream
+        CK(cudaMemcpyAsync(d_tok, ids, sizeof(int32_t) * (size_t) n, cudaMemcpyHostToDevice, stream));
+        const int bucket = attn_bucket(pos);
+        graph_prepare(bucket - 1);
+        std::string err;
+        const bool ok = graph_run(GK_CORE, 0, NPHYS, bucket, [&] {
+            bank_n = 0;
+            msg_on = false;
+            embed_rows(emb.type, emb.p, emb.bytes / (size_t) emb.n_out, d_tok, 1, NE, w.cur, stream);
+            rmsnorm_copy_into(w.cur, tok_norm.f(), NE, 1, w.cur, stream);
+            for (int il = 0; il < CORE0; ++il) apply(il, il, 1, base);
+            const int pb = bank_n;
+            if (pb != kPreludeBank)
+                std::fprintf(stderr, "ink2gpu: the prelude pushed %d bank entries, the buffers were sized for %d\n", pb,
+                             kPreludeBank);
+            CK(cudaMemcpyAsync(prelude, w.cur, sizeof(float) * nke, cudaMemcpyDeviceToDevice, stream));
+            for (int i = 0; i < pb && i < kPreludeBank; ++i)
+                CK(cudaMemcpyAsync(keep_bank + (size_t) i * nke, bank_buf[i], sizeof(float) * nke,
+                                   cudaMemcpyDeviceToDevice, stream));
+            core_passes(1, base, prelude, keep_bank, prev_bank, pass_out, nke, pb, false, true);
+            for (int il = CORE1; il < NPHYS; ++il) apply(il, il, 1, base);
+            head_body(1);
+        }, err);
+        if (!ok) {
+            std::fprintf(stderr, "ink2gpu: the full-step graph could not be captured (%s); this step runs eagerly\n",
+                         err.c_str());
+            bank_n = 0;
+            msg_on = false;
+            embed_rows(emb.type, emb.p, emb.bytes / (size_t) emb.n_out, d_tok, 1, NE, w.cur, stream);
+            rmsnorm_copy_into(w.cur, tok_norm.f(), NE, 1, w.cur, stream);
+            for (int il = 0; il < CORE0; ++il) apply(il, il, 1, base);
+            const int pb = bank_n;
+            CK(cudaMemcpyAsync(prelude, w.cur, sizeof(float) * nke, cudaMemcpyDeviceToDevice, stream));
+            for (int i = 0; i < pb; ++i)
+                CK(cudaMemcpyAsync(keep_bank + (size_t) i * nke, bank_buf[i], sizeof(float) * nke,
+                                   cudaMemcpyDeviceToDevice, stream));
+            core_passes(1, base, prelude, keep_bank, prev_bank, pass_out, nke, pb, true, false);
+            for (int il = CORE1; il < NPHYS; ++il) apply(il, il, 1, base);
+            head_body(1);
+        }
+        if (ink2::dump_enabled()) {
+            mix_states((const float* const*) bank_ptrs, bank_n, w.cur, out_res_q.f(), w.tmp, 1, NE, 1, stream);
+            dump_tensor_plain("out_mixed", w.tmp, NE, 1, base - g_dump_base, stream);
+        }
+        read_back(logits_host, w.logits, sizeof(float) * (size_t) N_VOCAB_UNPADDED, stream);
+        if (ink2::dump_enabled()) {
+            std::vector<float> logits((size_t) N_VOCAB_UNPADDED);
+            dump_tensor_plain("out_normed", w.cur2, NE, 1, base - g_dump_base, stream);
+            std::memcpy(logits.data(), logits_host, sizeof(float) * logits.size());
+            ink2::dump_put("logits", N_VOCAB_UNPADDED, 1, logits.data());
+        }
+        if (prof_step) g_prof.close_step(stream);
+        g_zone = false;
+        pos += n;
+        return;
+    }
 
     // the ids arrive on the host: one H2D copy into the model's permanent token buffer (a chunk at most), then the
     // kernel reads them like any other device array
@@ -2088,42 +2361,10 @@ void GpuModel::Impl::forward(const int32_t* ids, int n, float* logits_host) {
     for (int il = 0; il < CORE0; ++il) apply(il, il, n, base);
     const int prelude_bank = bank_n;
 
-    // [prelude][prelude_bank entries][prev_bank entries][pass_out]; d_keep is a MEMBER because the copies into it
-    // are asynchronous and outlive this function's scope, so a local buffer would be freed under them
-    const int prev_max = std::max(1, kMaxBank - prelude_bank - 1);
-    const size_t nke = (size_t) n * NE;
-    const size_t keep_n = 1 + (size_t) prelude_bank + (size_t) prev_max + 1;
-    float* keep = d_keep.f(keep_n * nke);
-    float* prelude = keep;
-    float* keep_bank = prelude + nke;
-    float* prev_bank = keep_bank + (size_t) prelude_bank * nke;
-    float* pass_out = prev_bank + (size_t) prev_max * nke;
     CK(cudaMemcpyAsync(prelude, w.cur, sizeof(float) * nke, cudaMemcpyDeviceToDevice, stream));
-    static bool prev_alloc = false;
-    if (!prev_alloc) {
-        CK(cudaMalloc(&bank_prev_ptrs, sizeof(float*) * (size_t) prev_max));
-        prev_alloc = true;
-    }
     for (int i = 0; i < prelude_bank; ++i)
         CK(cudaMemcpyAsync(keep_bank + (size_t) i * nke, bank_buf[i], sizeof(float) * nke, cudaMemcpyDeviceToDevice,
                            stream));
-
-    // MR-7b.2 P3a: the decode-side launch accounting starts at the first decode step, on BOTH paths, so a run's
-    // "launches/step" is measured over the same window whether or not graphs are on.  Then publish this step's position
-    // as DATA before anything that reads it: one 16-byte H2D on the engine's own stream, ordered before the replay and
-    // costing no drain, so every consumer below - the pinned coda, the graphs, the head - reads the live position.
-    if (n == 1 && !dec_base_set) {
-        dec_base_set = true;
-        dec_launch_base = ink2_launch_total();
-    }
-    if (n == 1) ++step_calls;
-    if (graph_step) {
-        step_args.pos = base;
-        step_args.ncols = 1;
-        step_args.slot0 = 0;
-        step_args.pad = 0;
-        CK(cudaMemcpyAsync(d_step_args, &step_args, sizeof(StepArgs), cudaMemcpyHostToDevice, stream));
-    }
 
     // The loop core: the three passes over applications 6..17.  Eagerly inline; captured, ONE graph.  Everything the
     // captured body needs (`prelude`, `keep_bank`, `prev_bank`, `pass_out`, `prev_max`) has just been sized, and the KV
@@ -2223,13 +2464,27 @@ void GpuModel::Impl::print_graph_stats() const {
     if (!graph_on) {
         std::fprintf(stderr, "ink2gpu GRAPH: off (the eager oracle); %.2f kernel launches/step over %llu decode steps\n",
                      per_eager, (unsigned long long) step_calls);
-        return;
+    } else if (cpu_on) {
+        std::fprintf(stderr,
+                     "ink2gpu GRAPH: %llu decode steps, %d capture(s), %d cached graph(s); loop core %llu nodes; the "
+                     "WHOLE step (48 slots + head) in ONE graph; %.2f graph launch(es)/step + %.2f eager kernel "
+                     "launch(es)/step = %.2f launches/step\n",
+                     (unsigned long long) step_calls, graph_captures, (int) graphs.size(),
+                     (unsigned long long) graph_nodes_core, per_graph, per_eager, per_graph + per_eager);
+    } else {
+        std::fprintf(stderr,
+                     "ink2gpu GRAPH: %llu decode steps, %d capture(s), %d cached graph(s); loop core %llu nodes in ONE "
+                     "graph; %.2f graph launch(es)/step + %.2f eager kernel launch(es)/step = %.2f launches/step\n",
+                     (unsigned long long) step_calls, graph_captures, (int) graphs.size(),
+                     (unsigned long long) graph_nodes_core, per_graph, per_eager, per_graph + per_eager);
     }
-    std::fprintf(stderr,
-                 "ink2gpu GRAPH: %llu decode steps, %d capture(s), %d cached graph(s); loop core %llu nodes in ONE "
-                 "graph; %.2f graph launch(es)/step + %.2f eager kernel launch(es)/step = %.2f launches/step\n",
-                 (unsigned long long) step_calls, graph_captures, (int) graphs.size(),
-                 (unsigned long long) graph_nodes_core, per_graph, per_eager, per_graph + per_eager);
+    if (cpu_on && cpu_pool) {
+        std::fprintf(stderr,
+                     "ink2gpu CPU-MOE: %d pinned layer(s) over the mapped doorbell, %d thread(s), %.3f ms a request "
+                     "(%llu request(s) served)\n",
+                     (int) res.pinned_layers().size(), cpu_pool->threads(), cpu_pool->mean_request_us() / 1000.0,
+                     (unsigned long long) cpu_pool->requests());
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2362,6 +2617,13 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t co
             }
         }
     }
+
+    // MR-7b.2 P3b: the pinned layers' CPU doorbell + AVX2 pool.  Its own switch (`STRATA_INK2_NO_CPU_MOE=1` is the P3a
+    // PCIe-staging oracle); it also refuses cleanly when this CPU has no AVX2, when a pinned layer's quant types have no
+    // host row kernel, or when the mapped block cannot be taken - in every one of those cases the pinned layers keep
+    // P3a's path, and a step captured without it falls back to P3a's three graphs.  It is opened whatever
+    // `STRATA_INK2_NO_GRAPH` says, so the doorbell can also be measured on the eager path.
+    impl->cpu_moe_open();
 
     const cudaError_t sync = cudaDeviceSynchronize();
     if (sync != cudaSuccess) {
