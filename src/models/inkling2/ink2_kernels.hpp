@@ -25,6 +25,20 @@
 //   * **Grouped expert jobs**: `moe_experts_jobs` takes any number of (token, expert) jobs in one launch, and
 //     `moe_build_jobs` builds them from the router on the device (no host round trip in a step).
 //   * **Prefill widths**: the GEMV, the MoE and the elementwise kernels take `ncols` up to 4,096.
+//
+// MR-7b.2 P3a (`StepArgs`, `tau_scale`'s / `attention_n`'s device position):
+//
+// **A CUDA graph re-reads its input BUFFERS at replay but never its kernel ARGUMENTS** (`core/graph.hpp` NOTE 2, which
+// measured it).  So every value that changes between two steps of one captured decode is data in a device buffer:
+// `StepArgs` holds the position, and the kernels that used to take `base` as a host argument read it from there when
+// (and only when) the caller passes the pointer.  The eager path passes `nullptr` and its host value exactly as before,
+// so prefill, the MR-6/MR-7b gates and `STRATA_INK2_NO_GRAPH=1` are untouched - the two paths compute the same `pos`.
+//
+// The position is not the only thing a captured body cannot ask the host: `attention_n` used to size the single-pass
+// kernel's shared memory from a host read-back of the position, which is illegal inside a capture (a
+// `cudaMemcpyAsync` + synchronize cannot be recorded).  Its capture-path arguments therefore state the kernel and the
+// shared-memory size the body was captured with, and the graph's position bucket guarantees a replay never lands
+// outside them.
 #pragma once
 
 #include <cstddef>
@@ -61,6 +75,25 @@ constexpr float EPS = 1e-6f;
 /// the full-attention layers' log-scaled positions (the GGUF's log_scale_floor / log_scale_alpha)
 constexpr int TAU_FLOOR = 8192;
 constexpr float TAU_ALPHA = 0.1f;
+
+// ---------------------------------------------------------------------------------------------------------------
+// MR-7b.2 P3a: the per-step arguments a captured decode reads from DEVICE memory.
+//
+// A CUDA graph bakes its kernel arguments at capture (core/graph.hpp NOTE 2).  A decode step is the same 48
+// applications at a different position every token, so the one number that has to move is the position - and it moves
+// as data.  This struct is one small device allocation, written once a step with a `cudaMemcpyAsync` on the same stream
+// the graph replays on (so the write is ordered before the replay without a host round trip); the kernels below read
+// `pos` from it instead of from their argument list when the caller passes one.
+//
+// The layout is deliberately open-coded (`int32_t` and `float` only) so it can be `cudaMemcpy`'d from a host mirror and
+// so a P3b/P7 batch width only has to extend it: `ncols` and `slot0` are already here for that.
+// ---------------------------------------------------------------------------------------------------------------
+struct StepArgs {
+    int32_t pos;     ///< the first column's absolute position (what `base` used to be)
+    int32_t ncols;   ///< the columns this replay covers (1 for decode; the batch width in P3b/P7)
+    int32_t slot0;   ///< the first slot the replay writes (the 36-slot core uses 0; P3b's batching may stride it)
+    int32_t pad;     ///< keeps the struct 16 bytes: one aligned store a step
+};
 
 /// ggml type ids
 bool type_supported(int ggml_type) noexcept;
@@ -102,6 +135,11 @@ size_t kv_bytes(int mode, int rows, int cap) noexcept;
 // ---------------------------------------------------------------------------------------------------------------
 void ink2_launch() noexcept;
 uint64_t ink2_launch_count() noexcept;
+/// MR-7b.2 P3a: the same counter, ALWAYS incremented (no profile switch).  A capture-path step issues its kernels once
+/// at capture and then only `cudaGraphLaunch`, so the per-step launch count a gate reports has to come from the graph's
+/// node count - and the eager launches outside the graphs (the pinned layers, the prelude) from this counter's delta.
+/// One add per launch, no clock, no allocation.
+uint64_t ink2_launch_total() noexcept;
 /// called once at open from the env (STRATA_INK2_PROFILE); the launchers read the same flag
 void set_ink2_profile(bool on);
 bool ink2_profile() noexcept;
@@ -127,7 +165,10 @@ void dequant_f32(int ggml_type, const void* src, float* dst, int64_t n, void* st
 void copy_cols(float* dst, const float* src, int rows, int ncols, void* stream);
 
 /// MR-7b: `tau = 1 + alpha * log(max(1, (pos+1)/floor))` on Q and R of the full-attention layers (`full` gates it).
-void tau_scale(float* q, float* r, int base, float alpha, int floor, int full, int ncols, void* stream);
+/// P3a: `pos_d` (optional) is the captured step's position; when it is non-null `base` is ignored and `pos` is read on
+/// the device, so a graph replay needs no recapture a token.
+void tau_scale(float* q, float* r, int base, float alpha, int floor, int full, int ncols, void* stream,
+               const StepArgs* pos_d = nullptr);
 /// the same arithmetic on the host (the unit test and the host forward)
 float tau_value(int64_t pos, float alpha, int floor);
 
@@ -202,9 +243,18 @@ void router_topk(const float* logits, const float* bias, int32_t* ids, float* we
 void attention_n(int mode, const float* q, const void* ck, const void* cv, const float* r, const float* sink,
                  const float* relbias, int base, const int32_t* pos_d, int ncols, int swa, int cap,
                  float* attn, void* stream);
+/// MR-7b.2 P3a: the captured form.  `args` (device) supplies the position, `key_pos` and `smem` are the bucket the
+/// capture was made for (the single-pass kernel's shared-memory size is a launch parameter, so it cannot be decided
+/// from a device position), and `tiled` says which of the two kernels the body recorded.  A replay under the same
+/// bucket produces the same `pos`, `lo`, `n_k` and kernel as the eager call would have.
+void attention_captured(int mode, const float* q, const void* ck, const void* cv, const float* r, const float* sink,
+                        const float* relbias, const StepArgs* args, int key_pos, size_t smem, int tiled, int ncols,
+                        int swa, float* attn, void* stream);
 size_t attention_smem(int n_k);
 /// the largest key count the single-pass kernel takes (above it the tiled path runs)
 constexpr int kAttnSinglePass = 4096;
+/// the tiled kernel's key tile; its shared memory is `kAttnTile * 2 * sizeof(float)`, whatever the position
+constexpr int kAttnTile = 1024;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Output head and the depth mix

@@ -1,4 +1,4 @@
-// src/models/inkling2/ink2_kernels.cu - the Inkling 2 CUDA kernels (MR-7a, extended by MR-7b).
+﻿// src/models/inkling2/ink2_kernels.cu - the Inkling 2 CUDA kernels (MR-7a, extended by MR-7b).
 //
 // One rule decides every arithmetic choice: **the numbers must be the host forward's**.  So a kernel here is the host
 // function (`namespace ink2` in inkling2.cu) written for the GPU, operation for operation, and where the host uses a
@@ -541,18 +541,21 @@ void set_scalar_gemv(bool on) { g_scalar_gemv = on; }
 bool scalar_gemv() { return g_scalar_gemv; }
 
 // M2: the launch counter (see ink2_kernels.hpp).  A plain uint64_t bumped with a relaxed add: the launchers run on one
-// host thread, so no atomic is needed; the profile reads it between steps.
+// host thread, so no atomic is needed; the profile reads it between steps.  P3a adds the always-on total beside it.
 namespace {
 bool g_profile = false;
 uint64_t g_launches = 0;
+uint64_t g_launches_total = 0;
 }  // namespace
 
 void set_ink2_profile(bool on) { g_profile = on; }
 bool ink2_profile() noexcept { return g_profile; }
 void ink2_launch() noexcept {
+    ++g_launches_total;
     if (g_profile) ++g_launches;
 }
 uint64_t ink2_launch_count() noexcept { return g_launches; }
+uint64_t ink2_launch_total() noexcept { return g_launches_total; }
 
 int kv_mode_from_name(const char* name) {
     if (name == nullptr) return -1;
@@ -728,10 +731,16 @@ __global__ void copy_cols_kernel(float* __restrict__ dst, const float* __restric
 /// MR-7b: tau on Q and R, one thread an element a column.  `full` gates it off for the sliding-window layers.
 /// tau on Q and/or R: `q` or `r` may be null (each is its own launch of this kernel), and `pos0` is the chunk's first
 /// absolute position, so `tau = 1 + alpha * log(max(1, (pos0 + col + 1)/floor))`.
-__global__ void tau_kernel(float* q, float* r, int pos0, float alpha, int floor, int ncols, int q_rows, int r_rows) {
+///
+/// MR-7b.2 P3a: `pos_d` (optional) is the captured step's device position; when it is set `pos0` is ignored, so a graph
+/// replay computes this token's tau without a recapture.  Same expression, same operations - only where `pos0` comes
+/// from differs.
+__global__ void tau_kernel(float* q, float* r, int pos0, float alpha, int floor, int ncols, int q_rows, int r_rows,
+                           const StepArgs* __restrict__ pos_d) {
     const int col = blockIdx.y;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (col >= ncols) return;
+    if (pos_d != nullptr) pos0 = pos_d->pos;
     const float t = 1.0f + alpha * logf(fmaxf(1.0f, (float) (pos0 + col + 1) / (float) floor));
     if (q != nullptr && i < q_rows) q[(size_t) col * q_rows + i] *= t;
     if (r != nullptr && i < r_rows) r[(size_t) col * r_rows + i] *= t;
@@ -794,14 +803,15 @@ float tau_value(int64_t pos, float alpha, int floor) {
     return (float) (1.0 + (double) alpha * std::log(x > 1.0 ? x : 1.0));
 }
 
-void tau_scale(float* q, float* r, int base, float alpha, int floor, int full, int ncols, void* stream) {
+void tau_scale(float* q, float* r, int base, float alpha, int floor, int full, int ncols, void* stream,
+               const StepArgs* pos_d) {
     if (!full || ncols <= 0) return;
     const int q_rows = NHEADS * HD, r_rows = NHEADS * RELLEN;
     const int rows = (q != nullptr ? q_rows : 0) > (r != nullptr ? r_rows : 0) ? (q ? q_rows : r_rows)
                                                                                : (r ? r_rows : q_rows);
     dim3 grid((unsigned) ((rows + 255) / 256), (unsigned) ncols);
     ink2_launch();
-    tau_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(q, r, base, alpha, floor, ncols, q_rows, r_rows);
+    tau_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(q, r, base, alpha, floor, ncols, q_rows, r_rows, pos_d);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1457,7 +1467,7 @@ void router_topk(const float* logits, const float* bias, int32_t* ids, float* we
 namespace {
 
 constexpr int kAttnThreads = 128;   // == HD: the reduction lanes and the head dimensions coincide
-constexpr int kTile = 1024;
+constexpr int kTile = kAttnTile;
 
 /// the host's `dot / sqrt(HD) + bias - sink`, every reduction in `Acc` order.  `rh` is this column's R, so the bias
 /// reads `rh[t]` (the caller advances it per chunk column).
@@ -1478,9 +1488,14 @@ __device__ __forceinline__ float attn_score(const float* __restrict__ qh, const 
 template <int Mode, class Acc>
 __global__ void attention_single_kernel(const float* __restrict__ q, const unsigned char* __restrict__ ck,
                                         const unsigned char* __restrict__ cv, const float* __restrict__ r,
-                                        const float* __restrict__ sink, const float* __restrict__ relbias, int pos,
-                                        int lo, int swa, float* __restrict__ attn) {
+                                        const float* __restrict__ sink, const float* __restrict__ relbias, int pos_in,
+                                        const StepArgs* __restrict__ args, int lo_in, int swa,
+                                        float* __restrict__ attn) {
     const int h = blockIdx.x, col = blockIdx.y;
+    // P3a: a captured replay carries the position as DATA.  `args` is null on every eager path, which then uses the
+    // two host arguments exactly as before; with it, `pos` (and, on a sliding-window slot, `lo`) come from the device.
+    const int pos = args != nullptr ? args->pos + col : pos_in;
+    const int lo = args != nullptr ? (swa ? (pos - RELEXT + 1 > 0 ? pos - RELEXT + 1 : 0) : 0) : lo_in;
     const int n_k = pos - lo + 1;
     const int kvh = h / (NHEADS / NKVH);
     extern __shared__ float sh[];
@@ -1536,9 +1551,12 @@ __global__ void attention_single_kernel(const float* __restrict__ q, const unsig
 template <int Mode, class Acc>
 __global__ void attention_tiled_kernel(const float* __restrict__ q, const unsigned char* __restrict__ ck,
                                        const unsigned char* __restrict__ cv, const float* __restrict__ r,
-                                       const float* __restrict__ sink, const float* __restrict__ relbias, int pos,
-                                       int lo, int swa, float* __restrict__ attn) {
+                                       const float* __restrict__ sink, const float* __restrict__ relbias, int pos_in,
+                                       const StepArgs* __restrict__ args, int lo_in, int swa,
+                                       float* __restrict__ attn) {
     const int h = blockIdx.x, col = blockIdx.y;
+    const int pos = args != nullptr ? args->pos + col : pos_in;
+    const int lo = args != nullptr ? (swa ? (pos - RELEXT + 1 > 0 ? pos - RELEXT + 1 : 0) : 0) : lo_in;
     const int kvh = h / (NHEADS / NKVH);
     extern __shared__ float sh[];
     float* sc = sh;
@@ -1640,18 +1658,18 @@ void attention_launch(const float* q, const void* ck, const void* cv, const floa
             const size_t smem = attention_smem(n_k);
             if (dbl)
                 attention_single_kernel<Mode, double><<<dim3(NHEADS, 1), kAttnThreads, smem, s>>>(
-                    qc, kp, vp, rc, sk, relbias, pos, lo, swa, ac);
+                    qc, kp, vp, rc, sk, relbias, pos, nullptr, lo, swa, ac);
             else
                 attention_single_kernel<Mode, float><<<dim3(NHEADS, 1), kAttnThreads, smem, s>>>(
-                    qc, kp, vp, rc, sk, relbias, pos, lo, swa, ac);
+                    qc, kp, vp, rc, sk, relbias, pos, nullptr, lo, swa, ac);
         } else {
             const size_t smem = (size_t) kTile * 2 * sizeof(float);
             if (dbl)
                 attention_tiled_kernel<Mode, double><<<dim3(NHEADS, 1), kAttnThreads, smem, s>>>(
-                    qc, kp, vp, rc, sk, relbias, pos, lo, swa, ac);
+                    qc, kp, vp, rc, sk, relbias, pos, nullptr, lo, swa, ac);
             else
                 attention_tiled_kernel<Mode, float><<<dim3(NHEADS, 1), kAttnThreads, smem, s>>>(
-                    qc, kp, vp, rc, sk, relbias, pos, lo, swa, ac);
+                    qc, kp, vp, rc, sk, relbias, pos, nullptr, lo, swa, ac);
         }
     }
 }
@@ -1671,6 +1689,71 @@ void attention_n(int mode, const float* q, const void* ck, const void* cv, const
         attention_launch<KV_MODE_Q4>(q, ck, cv, r, sink, relbias, base, pos_d, ncols, swa, attn, (cudaStream_t) stream);
     else
         attention_launch<KV_MODE_F32>(q, ck, cv, r, sink, relbias, base, pos_d, ncols, swa, attn, (cudaStream_t) stream);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// MR-7b.2 P3a: the captured form of the attention launch.
+//
+// The eager launcher above sizes the single-pass kernel's shared memory from the KEY COUNT, which it gets from a host
+// read-back of the position - two calls that cannot be recorded in a CUDA graph (a D2H copy and a synchronize).  The
+// capture therefore happens once per POSITION BUCKET, with the kernel and the shared memory decided at capture time
+// from the bucket's top position, and the recorded node reads the live position from `args` (device).  Every replay
+// inside the bucket therefore runs exactly the kernel an eager step at that position would have run: `smem` is the
+// bucket's bound, `lo`/`n_k` are derived on the DEVICE from the same position the kernel uses, and the bucket's key is
+// only ever replayed at or below the position it was captured for.
+// ---------------------------------------------------------------------------------------------------------------
+namespace {
+
+template <int Mode>
+void attention_launch_captured(const float* q, const void* ck, const void* cv, const float* r, const float* sink,
+                               const float* relbias, const StepArgs* args, int key_pos, size_t smem, int tiled,
+                               int ncols, int swa, float* attn, cudaStream_t s) {
+    const unsigned char* kp = (const unsigned char*) ck;
+    const unsigned char* vp = (const unsigned char*) cv;
+    const bool dbl = g_acc_double;
+    for (int c = 0; c < ncols; ++c) {
+        // `key_pos` is the bucket's top position: what the shared memory and `tiled` were sized for.  `pos` and `lo`
+        // inside the kernel come from `args`, which the caller wrote before the launch.
+        const int pos = key_pos + c;
+        const int lo = swa ? (pos - RELEXT + 1 > 0 ? pos - RELEXT + 1 : 0) : 0;
+        const float* qc = q + (size_t) c * (size_t) (NHEADS * HD);
+        const float* rc = r + (size_t) c * (size_t) (NHEADS * RELLEN);
+        const float* sk = sink + (size_t) c * NHEADS;
+        float* ac = attn + (size_t) c * (size_t) (NHEADS * HD);
+        ink2_launch();
+        if (!tiled) {
+            if (dbl)
+                attention_single_kernel<Mode, double><<<dim3(NHEADS, 1), kAttnThreads, smem, s>>>(
+                    qc, kp, vp, rc, sk, relbias, pos, args, lo, swa, ac);
+            else
+                attention_single_kernel<Mode, float><<<dim3(NHEADS, 1), kAttnThreads, smem, s>>>(
+                    qc, kp, vp, rc, sk, relbias, pos, args, lo, swa, ac);
+        } else {
+            if (dbl)
+                attention_tiled_kernel<Mode, double><<<dim3(NHEADS, 1), kAttnThreads, smem, s>>>(
+                    qc, kp, vp, rc, sk, relbias, pos, args, lo, swa, ac);
+            else
+                attention_tiled_kernel<Mode, float><<<dim3(NHEADS, 1), kAttnThreads, smem, s>>>(
+                    qc, kp, vp, rc, sk, relbias, pos, args, lo, swa, ac);
+        }
+    }
+}
+
+}  // namespace
+
+void attention_captured(int mode, const float* q, const void* ck, const void* cv, const float* r, const float* sink,
+                        const float* relbias, const StepArgs* args, int key_pos, size_t smem, int tiled, int ncols,
+                        int swa, float* attn, void* stream) {
+    static_assert(HD == kAttnThreads, "the attention kernels assume one thread per head dimension");
+    if (mode == KV_MODE_Q8)
+        attention_launch_captured<KV_MODE_Q8>(q, ck, cv, r, sink, relbias, args, key_pos, smem, tiled, ncols, swa, attn,
+                                              (cudaStream_t) stream);
+    else if (mode == KV_MODE_Q4)
+        attention_launch_captured<KV_MODE_Q4>(q, ck, cv, r, sink, relbias, args, key_pos, smem, tiled, ncols, swa, attn,
+                                              (cudaStream_t) stream);
+    else
+        attention_launch_captured<KV_MODE_F32>(q, ck, cv, r, sink, relbias, args, key_pos, smem, tiled, ncols, swa, attn,
+                                               (cudaStream_t) stream);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

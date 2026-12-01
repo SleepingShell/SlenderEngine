@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -712,6 +713,93 @@ struct GpuModel::Impl {
                          float* dst_moe);
     /// The grouped path's persistent buffers, its copy stream and its four events, once at open.
     bool moe_grouped_alloc();
+
+    // -------------------------------------------------------------------------------------------------------------
+    // MR-7b.2 P3a: the decode step's CUDA graphs.
+    //
+    // P2 measured the step at 2,621 kernel launches and `host_gap` 9.2 ms of an 83.3 ms step: the WDDM submission path
+    // charges 10-22 us a call, so the launches themselves are a large share of a decode step whose arithmetic is
+    // resident and tiny.  A CUDA graph replays a recorded body with ONE launch, so the step's launch cost falls with the
+    // number of graphs (three) rather than with the number of kernels (thousands).
+    //
+    // What is captured, in the order the step runs it (`forward`):
+    //
+    //   * **the 36-slot resident loop core** - logical applications 6..17, 24..35, 36..47, i.e. physical layers 6..17
+    //     visited by all three passes, ~1,960 launches, ONE graph.  This is the whole point of the step: the loop core
+    //     is 100 % VRAM-resident (`ink2_residency.hpp`), so nothing in it can reach the host.
+    //   * **runs of consecutive resident applications outside it** - in this placement the coda's layer 20 is the only
+    //     one (the prelude's 0..5 and the coda's 18, 19, 21..23 are pinned, and a pinned layer's routed experts take a
+    //     host round trip, which is exactly what P3b replaces with the CPU AVX2 doorbell).  A run of one is still a
+    //     graph; the code makes no assumption about its length.
+    //   * **the output head** - the last mix_states, the output norm, the lm_head GEMV and the softcap.  The logits
+    //     read-back is the one host round trip a decode legitimately needs, so it stays outside, after the replay.
+    //
+    // **A graph re-reads its input BUFFERS at replay, never its kernel ARGUMENTS** (`include/strata/core/graph.hpp`
+    // NOTE 2).  Every per-step value therefore lives in device memory: `d_step_args` (the position), `d_tok` (the
+    // token, uploaded before the replay on the same stream), and the buffers the body itself carries forward.  The host
+    // state a captured body advances - `bank_n` and `msg_on`, both pure functions of which application runs - is
+    // snapshotted into the cache entry and restored after each replay, so the next (eager) segment sees the same
+    // counters the captured body left.
+    //
+    // **Lifecycle**: a graph is bound to the buffers the body recorded, so `graphs_invalidate()` (destroy execs, then
+    // graphs) runs on `reset_state()`, on any full-attention KV buffer reallocation (`ensure_cap`), and in
+    // `release_all()`.  `STRATA_INK2_NO_GRAPH=1` is the oracle; `STRATA_INK2_PROFILE=1` and an active tensor dump both
+    // force it off, because the ledger's events and the dump's read-backs cannot be recorded (and must not be).
+    // -------------------------------------------------------------------------------------------------------------
+    enum GraphKind : int { GK_CORE = 0, GK_RUN = 1, GK_HEAD = 2 };
+    struct StepGraph {
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        int kind = -1;
+        int il0 = 0;          ///< the first logical application of a GK_RUN segment (0 for the others)
+        int count = 0;        ///< how many applications a GK_RUN segment holds
+        int bucket = 0;       ///< the full-attention position bucket (see attn_bucket)
+        size_t nodes = 0;
+        int bank_after = 0;   ///< `bank_n` as the captured body left it
+        bool msg_after = false;
+    };
+    std::vector<StepGraph> graphs;
+    bool graph_on = false;
+    StepArgs step_args{};           ///< the host mirror written to `d_step_args` once a step
+    StepArgs* d_step_args = nullptr;
+    uint64_t graph_nodes_core = 0;
+    uint64_t graph_launches = 0;
+    uint64_t step_calls = 0;        ///< decode steps taken (for the launch-count report)
+    int graph_captures = 0;
+    /// The launch-count report is a STEADY-STATE decode number: the counter at the first decode step's start, and the
+    /// launches the capturing body itself issued (a capture records nodes and issues no work, so its launches are not a
+    /// step's cost).  Excluding both is what makes "launches a step" mean what it did before P3a.
+    uint64_t dec_launch_base = 0;
+    uint64_t dec_capture_launches = 0;
+    bool dec_base_set = false;
+    /// >= 0 while a captured body is being recorded: the bucket's TOP position, which is what `apply` sizes the
+    /// attention kernels and the KV writes for.  Negative on every eager path (prefill, the oracle, a batch under a
+    /// pinned layer), where `base` is the live position and nothing is captured.
+    int graph_pos_top = -1;
+    int graph_bucket = 0;
+
+    bool graph_ok() const { return graph_on; }
+    StepGraph* graph_find(int kind, int il0, int count, int bucket);
+    /// Capture `body` for the key if it is not cached, then launch it.  `body` runs the applications once at capture
+    /// time only (a capture does not execute), so the caller must have pre-sized every buffer the body touches.
+    bool graph_run(int kind, int il0, int count, int bucket, const std::function<void()>& body, std::string& err);
+    void graphs_invalidate(const char* why);
+    /// The position bucket a graph is captured for (see the definition): the attention kernels' shared memory and
+    /// kernel are fixed at the bucket's TOP cell, so a replay below it is exact and no capture happens a token.
+    static int attn_bucket(int64_t pos);
+    /// Pre-size what a captured body must never do itself (allocations, KV growth) for a replay up to `pos_top`.
+    void graph_prepare(int64_t pos_top);
+    /// The three-pass loop core, shared by the eager path (`drain` true) and the captured body (false: the per-pass
+    /// `cudaStreamSynchronize` is not recordable, and it was never load-bearing - every consumer of a pass is a kernel
+    /// on this stream, and `prev_n` is host bookkeeping).
+    void core_passes(int n, int base, float* prelude, float* keep_bank, float* prev_bank, float* pass_out, size_t nke,
+                     int prelude_bank, bool drain, bool graphable);
+    /// A maximal run of consecutive resident applications starting at `il`, and its length.
+    int resident_run(int il) const;
+    /// Fill `dst[i] = base + i * stride` on the DEVICE (the bank pointers a captured `mix_states` body reads).
+    void bank_ptrs_fill(const float* base, size_t stride, int n, bool graphable);
+    void head_body(int ncols);
+    void print_graph_stats() const;
 };
 
 
@@ -746,6 +834,8 @@ bool GpuModel::Impl::gemm_rows(int ggml_type, const void* w, const float* x, flo
 
 void GpuModel::Impl::release_all() {
     if (stream) cudaStreamSynchronize(stream);
+    // MR-7b.2 P3a: before any buffer a graph recorded is freed
+    graphs_invalidate(nullptr);
     for (auto& b : blocks) {
         for (W* w : {&b.q, &b.k, &b.v, &b.out, &b.gate, &b.rel, &b.qclip, &b.relclip, &b.relbias, &b.sink, &b.kconv,
                      &b.vconv, &b.postconv, &b.ffnpostconv, &b.ffnnorm, &b.router, &b.resq, &b.ffnresq, &b.attn_norm,
@@ -794,6 +884,8 @@ void GpuModel::Impl::release_all() {
     d_pos = nullptr;
     if (d_tok) cudaFree(d_tok);
     d_tok = nullptr;
+    if (d_step_args) cudaFree(d_step_args);
+    d_step_args = nullptr;
     // MR-7b.2 P1a: the prompt tiles (the Gemm holds only pointers into pf_x/pf_ws, no allocation of its own)
     for (void** p : {(void**) &pf_w, (void**) &pf_x, (void**) &pf_y, (void**) &pf_h, &pf_ws}) {
         if (*p) cudaFree(*p);
@@ -1113,6 +1205,8 @@ void GpuModel::Impl::init_slots() {
 
 void GpuModel::Impl::reset_state() {
     CK(cudaStreamSynchronize(stream));
+    // MR-7b.2 P3a: the cached graphs are bound to the KV buffers and to the histories this clears, so they go first.
+    graphs_invalidate("reset_state");
     pos = 0;
     msg_on = false;
     for (auto& s : slots) {
@@ -1155,6 +1249,9 @@ void GpuModel::Impl::ensure_cap(Slot& s, int need) {
     if (s.swa || need < s.cap) return;
     const int want = strata::core::ctx_grow_cap(s.cap, kFullCapFloor, need, ctx);
     if (want <= s.cap) return;   // the cells this run serves are already allocated (or the slot is at the floor)
+    // MR-7b.2 P3a: a reallocation moves `s.ck`/`s.cv`, which a cached graph recorded as an argument - so the graphs go
+    // before the old buffers are freed.
+    graphs_invalidate("full-attention KV growth");
     void* ck = nullptr;
     void* cv = nullptr;
     CK(cudaMalloc(&ck, kv_bytes(kv_mode, KVROW, want)));
@@ -1516,6 +1613,10 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
     Slot& slot = slots[(size_t) il];
     Work& w = work;
     const int c = ncols;
+    // MR-7b.2 P3a: inside a captured decode the position is DATA, so these three consumers read it from
+    // `d_step_args` rather than from `base`; `graph_pos_top` is the bucket top the capture was sized for (>= 0 means
+    // "captured step").  Every other argument below is a fixed address or a width, which a graph may bake.
+    const StepArgs* pa = graph_pos_top >= 0 ? d_step_args : nullptr;
 
     CK(cudaMemcpyAsync(w.inp_sa, w.cur, sizeof(float) * (size_t) NE * c, cudaMemcpyDeviceToDevice, stream));
     for (int j = 0; j < 3; ++j)
@@ -1575,7 +1676,7 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
     if (!gemm_rows(b.q.type, b.q.p, w.xi, w.proj, NE, 3072, c))
         gemv_f32(b.q.type, b.q.p, w.xi, w.proj, NE, 3072, c, stream);
     l2clip(w.proj, 3072, c, HD, b.qclip.f(), QKCLIP, stream);
-    if (!b.swa) tau_scale(w.proj, nullptr, base, tau_alpha, tau_floor, 1, c, stream);
+    if (!b.swa) tau_scale(w.proj, nullptr, base, tau_alpha, tau_floor, 1, c, stream, pa);
 
     // K / V projections -> the short conv.  `xk` / `xv` hold the PRE-conv projections (the conv history's input).
     if (!gemm_rows(b.k.type, b.k.p, w.xi + (size_t) NE * c, w.xk, NE, KVROW, c))
@@ -1607,7 +1708,7 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
     if (!gemm_rows(b.rel.type, b.rel.p, w.xi, w.proj2, NE, NHEADS * RELLEN, c))
         gemv_f32(b.rel.type, b.rel.p, w.xi, w.proj2, NE, NHEADS * RELLEN, c, stream);
     l2clip(w.proj2, NHEADS * RELLEN, c, RELLEN, b.relclip.f(), RELCLIP, stream);
-    if (!b.swa) tau_scale(nullptr, w.proj2, base, tau_alpha, tau_floor, 1, c, stream);
+    if (!b.swa) tau_scale(nullptr, w.proj2, base, tau_alpha, tau_floor, 1, c, stream, pa);
 
     if (!gemm_rows(b.sink.type, b.sink.p, w.xi, w.sink, NE, NHEADS, c))
         gemv_f32(b.sink.type, b.sink.p, w.xi, w.sink, NE, NHEADS, c, stream);
@@ -1616,10 +1717,24 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
 
     {
     ProfZone za(b.swa ? PC_ATTN_SWA : PC_ATTN_FULL);   // the slot's kv_store and attention
-    ensure_cap(slot, base + c - 1);
-    kv_store(kv_mode, slot.ck, slot.cv, w.k, w.v, base, nullptr, c, b.swa ? 1 : 0, slot.cap, stream);
-    attention_n(kv_mode, w.proj, slot.ck, slot.cv, w.proj2, w.sink, b.relbias.f(), base, nullptr, c, b.swa ? 1 : 0,
-                slot.cap, w.attn, stream);
+    if (pa == nullptr) {
+        ensure_cap(slot, base + c - 1);
+        kv_store(kv_mode, slot.ck, slot.cv, w.k, w.v, base, nullptr, c, b.swa ? 1 : 0, slot.cap, stream);
+        attention_n(kv_mode, w.proj, slot.ck, slot.cv, w.proj2, w.sink, b.relbias.f(), base, nullptr, c, b.swa ? 1 : 0,
+                    slot.cap, w.attn, stream);
+    } else {
+        // P3a: the captured form.  The KV row's position is `d_step_args` (the kernel already read it from `pos_d`; the
+        // host base is passed as 0 so a stale argument can never be mistaken for the real position), the growth bound
+        // was satisfied at capture (`graph_prepare`), and the attention's shared memory and kernel are the bucket's.
+        kv_store(kv_mode, slot.ck, slot.cv, w.k, w.v, 0, &d_step_args->pos, c, b.swa ? 1 : 0, slot.cap, stream);
+        const int key_pos = graph_pos_top;
+        const int lo = b.swa ? (key_pos - RELEXT + 1 > 0 ? key_pos - RELEXT + 1 : 0) : 0;
+        const int n_k = key_pos - lo + 1;
+        const int tiled = n_k > kAttnSinglePass ? 1 : 0;
+        const size_t smem = tiled ? (size_t) kAttnTile * 2 * sizeof(float) : attention_smem(n_k);
+        attention_captured(kv_mode, w.proj, slot.ck, slot.cv, w.proj2, w.sink, b.relbias.f(), d_step_args, key_pos, smem,
+                           tiled, c, b.swa ? 1 : 0, w.attn, stream);
+    }
     }
 
     {
@@ -1721,11 +1836,221 @@ void copy_rows_device(float* dst, const W& src, int row0, int rows, cudaStream_t
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The whole forward over one chunk: the prelude, NPASS loop passes, the post-loop blocks, the output mix and the head.
+// MR-7b.2 P3a: the decode step's CUDA graphs
 //
-// It is the host's `forward_prompt` / `forward_one_token` order, and the device buffers that stand in for the host's
-// `bank`, `prelude`, `prelude_bank`, `bank_prev` and `bank_out` are declared here so their lifetime is one chunk.
+// The mechanics are in `Impl`'s comment; this is the code.  Three pieces:
+//
+//   1. `graphs_invalidate` / `graph_find` / `graph_run` - a tiny cache keyed by (kind, il0, count, bucket), with the
+//      destruction order `graph.cpp` documents (exec before graph, both synchronised first).
+//   2. `graph_prepare` / `attn_bucket` - everything a capture must NOT do: allocate, grow a KV cache, or resize the
+//      workspace.  All of it is done before the capture, for the bucket's TOP position, so a replay's buffers already
+//      exist and no node records an allocation.
+//   3. `core_passes` / `bank_ptrs_fill` / `head_body` - the bodies, written once and called from both paths, so the
+//      captured and the eager step cannot drift: every launch a graph records is the launch the eager code issues.
 // ---------------------------------------------------------------------------------------------------------------
+
+/// The position bucket a graph is captured for: `pos -> round_up(pos + 1, 256)` below `kAttnSinglePass` and
+/// `round_up(pos + 1, 1024)` above it.  A capture makes its attention kernels for the bucket's TOP cell (`bucket - 1`),
+/// because the single-pass kernel's shared memory is a LAUNCH parameter and cannot be chosen from a device position at
+/// replay; finer above 4K because there the tiled kernel's shared memory is constant and the only thing the bucket has
+/// to cover is the full-attention KV growth, which `ensure_cap` doubles - a power-of-two bucket there would allocate a
+/// doubling ahead of the eager path.  At `pos + 1 == kAttnSinglePass` the bucket is exactly 4,096, which still fits the
+/// single-pass kernel, so the eager `n_k > kAttnSinglePass` decision is reproduced exactly.
+int GpuModel::Impl::attn_bucket(int64_t pos) {
+    const int64_t need = pos + 1;
+    const int64_t step = need > kAttnSinglePass ? 1024 : 256;
+    const int64_t b = (need + step - 1) / step * step;
+    return (int) std::max<int64_t>(step, b);
+}
+
+/// The pointer table a captured `mix_states` body reads.  Eagerly it is an H2D copy of a host array; inside a capture
+/// that copy cannot be ordered, and the addresses are a pure function of `base` and `stride`, so a kernel writes them.
+/// Same bytes the host array would hold.
+__global__ void bank_ptrs_fill_kernel(float** dst, const float* base, size_t stride, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = (float*) (base + (size_t) i * stride);
+}
+
+void GpuModel::Impl::bank_ptrs_fill(const float* base, size_t stride, int n, bool graphable) {
+    (void) graphable;
+    if (n <= 0) return;
+    bank_ptrs_fill_kernel<<<1, 32, 0, stream>>>(bank_prev_ptrs, base, stride, n);
+}
+
+void GpuModel::Impl::graphs_invalidate(const char* why) {
+    if (graphs.empty()) return;
+    // A graph exec may still be in flight: sync before destroying it (graph.cpp: a destroy blocks, which would
+    // otherwise turn a teardown into the observer that makes a doorbell visible).
+    if (stream) CK(cudaStreamSynchronize(stream));
+    size_t nodes = 0;
+    for (StepGraph& g : graphs) {
+        nodes += g.nodes;
+        if (g.exec) {
+            cudaGraphExecDestroy(g.exec);
+            g.exec = nullptr;
+        }
+        if (g.g) {
+            cudaGraphDestroy(g.g);
+            g.g = nullptr;
+        }
+    }
+    graphs.clear();
+    if (why != nullptr)
+        std::fprintf(stderr, "ink2gpu: %zu cached decode graph(s), %zu nodes, dropped (%s)\n", graphs.size(), nodes, why);
+}
+
+GpuModel::Impl::StepGraph* GpuModel::Impl::graph_find(int kind, int il0, int count, int bucket) {
+    for (StepGraph& g : graphs)
+        if (g.kind == kind && g.il0 == il0 && g.count == count && g.bucket == bucket) return &g;
+    return nullptr;
+}
+
+/// Record `body` for the key if it is not cached, then launch it.  A capture does not execute, so the first call is
+/// also the first real run of the body - which is why `body` must be the same code the eager path runs and why the
+/// caller pre-sizes everything it touches (`graph_prepare`).
+bool GpuModel::Impl::graph_run(int kind, int il0, int count, int bucket, const std::function<void()>& body,
+                               std::string& err) {
+    StepGraph* g = graph_find(kind, il0, count, bucket);
+    if (g == nullptr) {
+        graphs.push_back(StepGraph{});
+        g = &graphs.back();
+        g->kind = kind;
+        g->il0 = il0;
+        g->count = count;
+        g->bucket = bucket;
+        const cudaError_t e = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+        if (e != cudaSuccess) {
+            graphs.pop_back();
+            err = std::string("cudaStreamBeginCapture: ") + cudaGetErrorString(e);
+            return false;
+        }
+        const int saved_top = graph_pos_top, saved_bucket = graph_bucket;
+        const int saved_bank = bank_n;
+        const bool saved_msg = msg_on;
+        graph_pos_top = bucket - 1;      // the bucket's TOP position: what the attention kernels are sized for
+        graph_bucket = bucket;
+        const uint64_t launches_before_body = ink2_launch_total();
+        body();
+        dec_capture_launches += ink2_launch_total() - launches_before_body;
+        graph_pos_top = saved_top;
+        graph_bucket = saved_bucket;
+        // `bank_n`/`msg_on` are host counters the body advanced; the entry keeps what the body left so a replay can
+        // leave the host in the same place without running the host half again
+        g->bank_after = bank_n;
+        g->msg_after = msg_on;
+        bank_n = saved_bank;
+        msg_on = saved_msg;
+        cudaGraph_t graph = nullptr;
+        const cudaError_t e2 = cudaStreamEndCapture(stream, &graph);
+        if (e2 != cudaSuccess) {
+            if (graph) cudaGraphDestroy(graph);
+            graphs.pop_back();
+            err = std::string("cudaStreamEndCapture: ") + cudaGetErrorString(e2);
+            return false;
+        }
+        size_t nodes = 0;
+        CK(cudaGraphGetNodes(graph, nullptr, &nodes));
+        if (nodes == 0) {
+            cudaGraphDestroy(graph);
+            graphs.pop_back();
+            err = "the capture recorded zero nodes";
+            return false;
+        }
+        cudaGraphExec_t exec = nullptr;
+        const cudaError_t e3 = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+        if (e3 != cudaSuccess) {
+            cudaGraphDestroy(graph);
+            graphs.pop_back();
+            err = std::string("cudaGraphInstantiate: ") + cudaGetErrorString(e3);
+            return false;
+        }
+        g->g = graph;
+        g->exec = exec;
+        g->nodes = nodes;
+        ++graph_captures;
+        if (kind == GK_CORE) graph_nodes_core = nodes;
+    }
+    const cudaError_t el = cudaGraphLaunch(g->exec, stream);
+    if (el != cudaSuccess) {
+        err = std::string("cudaGraphLaunch: ") + cudaGetErrorString(el);
+        return false;
+    }
+    bank_n = g->bank_after;
+    msg_on = g->msg_after;
+    ++graph_launches;
+    return true;
+}
+
+/// Everything a captured body must never do for itself, done before the capture for the bucket's TOP position: the KV
+/// caches already hold the cells (`ensure_cap`, whose reallocation is what `graphs_invalidate` exists for) and the
+/// workspace is already the widest a decode uses.  A no-op when the step is eager.
+void GpuModel::Impl::graph_prepare(int64_t pos_top) {
+    if (pos_top < 0) return;
+    for (auto& s : slots) ensure_cap(s, (int) pos_top);
+}
+
+/// The three passes' loop core, exactly as `forward` ran them inline before P3a: the prelude's bank restored per pass,
+/// the per-application message mix, and the pass output.  `drain` is the eager path's per-pass synchronize; a captured
+/// body passes false because a synchronize cannot be recorded and never ordered anything (every consumer of a pass is a
+/// kernel on this same stream, and `prev_n` is host bookkeeping the replay does not need re-derived).
+void GpuModel::Impl::core_passes(int n, int base, float* prelude, float* keep_bank, float* prev_bank, float* pass_out,
+                                 size_t nke, int prelude_bank, bool drain, bool graphable) {
+    Work& w = work;
+    int prev_n = 0;
+    for (int pass = 0; pass < NPASS; ++pass) {
+        if (pass > 0) {
+            CK(cudaMemcpyAsync(w.cur, prelude, sizeof(float) * nke, cudaMemcpyDeviceToDevice, stream));
+            for (int i = 0; i < prelude_bank; ++i)
+                CK(cudaMemcpyAsync(bank_buf[i], keep_bank + (size_t) i * nke, sizeof(float) * nke,
+                                   cudaMemcpyDeviceToDevice, stream));
+            bank_n = prelude_bank;
+        }
+        for (int ip = CORE0; ip < CORE1; ++ip) {
+            const int il = pass == 0 ? ip : NPHYS + (pass - 1) * (CORE1 - CORE0) + (ip - CORE0);
+            if (pass > 0) {
+                // messages = mix_states(bank_prev, bank_out, msg_query(ip), 4)
+                const int k = ip - CORE0;
+                const int rows[4] = {2 * k, 2 * k, 2 * k + 1, 2 * k + 1};
+                for (int j = 0; j < 4; ++j)
+                    copy_rows_device(w.q4 + (size_t) j * NE, (j == 0 || j == 3) ? res_q : res_kv, rows[j], 1, stream);
+                mix_states((const float* const*) bank_prev_ptrs, prev_n, pass_out, w.q4, w.msg, 4, NE, n, stream);
+                msg_on = true;
+            }
+            apply(il, ip, n, base);
+        }
+        CK(cudaMemcpyAsync(pass_out, w.cur, sizeof(float) * nke, cudaMemcpyDeviceToDevice, stream));
+        // the host takes `bank_prev = bank[prelude_bank.size() + 1 .. end]`, i.e. this pass's pushes from ip 12 on
+        prev_n = 0;
+        for (int i = prelude_bank + 1; i < bank_n; ++i, ++prev_n)
+            CK(cudaMemcpyAsync(prev_bank + (size_t) prev_n * nke, bank_buf[i], sizeof(float) * nke,
+                               cudaMemcpyDeviceToDevice, stream));
+        for (int i = 0; i < prev_n; ++i) prev_bank_cols[i] = prev_bank + (size_t) i * nke;
+        // the pointer table a captured `mix_states` reads.  Eagerly it is an H2D copy of a host array (fine); inside a
+        // capture the addresses are a pure function of `prev_bank` and `nke`, so they are written by a kernel instead -
+        // same bytes, no host order, and nothing a replay would have to refresh.
+        if (graphable) {
+            bank_ptrs_fill(prev_bank, nke, std::max(prev_n, 1), true);
+        } else {
+            CK(cudaMemcpyAsync(bank_prev_ptrs, prev_bank_cols, sizeof(float*) * (size_t) std::max(prev_n, 1),
+                               cudaMemcpyHostToDevice, stream));
+        }
+        if (drain) sync_counted(stream);   // the pass's drain (counted by the M2 ledger)
+    }
+    msg_on = false;
+}
+
+/// The output head's kernels, without the read-back: what a decode's head graph records.  `head_row` is this plus the
+/// logits copy to the host, which must stay outside a capture.
+void GpuModel::Impl::head_body(int ncols) {
+    Work& w = work;
+    mix_states((const float* const*) bank_ptrs, bank_n, w.cur, out_res_q.f(), w.tmp, 1, NE, ncols, stream);
+    rmsnorm_copy_into(w.cur2, out_norm.f(), NE, ncols, w.tmp, stream);
+    if (!gemm_rows(head.type, head.p, w.cur2 + (size_t) (ncols - 1) * NE, w.logits, NE, N_VOCAB_UNPADDED, 1))
+        gemv_f32(head.type, head.p, w.cur2 + (size_t) (ncols - 1) * NE, w.logits, NE, N_VOCAB_UNPADDED, 1, stream);
+    softcap(w.logits, N_VOCAB_UNPADDED, SOFTCAP, stream);
+}
+
+
 void GpuModel::Impl::forward(const int32_t* ids, int n, float* logits_host) {
     const int base = (int) pos;
     ensure_work(n);
@@ -1739,6 +2064,11 @@ void GpuModel::Impl::forward(const int32_t* ids, int n, float* logits_host) {
     if (g_prof.on && n != 1) ++g_prof.prefill_chunks;
     g_zone = prof_step;
     if (prof_step) g_prof.reset();
+
+    // MR-7b.2 P3a: a DECODE step takes the graph path when graphs are on; everything else (a prompt chunk, the oracle,
+    // a profiled or dumped run) is the eager path, unchanged.  `graph_step` is false for any width but 1, which is the
+    // whole of P3a's scope - a batch width > 1 is P3b/P7's.
+    const bool graph_step = graph_on && n == 1;
 
     // the ids arrive on the host: one H2D copy into the model's permanent token buffer (a chunk at most), then the
     // kernel reads them like any other device array
@@ -1778,48 +2108,84 @@ void GpuModel::Impl::forward(const int32_t* ids, int n, float* logits_host) {
         CK(cudaMemcpyAsync(keep_bank + (size_t) i * nke, bank_buf[i], sizeof(float) * nke, cudaMemcpyDeviceToDevice,
                            stream));
 
-    int prev_n = 0;
-    for (int pass = 0; pass < NPASS; ++pass) {
-        if (pass > 0) {
-            CK(cudaMemcpyAsync(w.cur, prelude, sizeof(float) * nke, cudaMemcpyDeviceToDevice, stream));
-            for (int i = 0; i < prelude_bank; ++i)
-                CK(cudaMemcpyAsync(bank_buf[i], keep_bank + (size_t) i * nke, sizeof(float) * nke,
-                                   cudaMemcpyDeviceToDevice, stream));
-            bank_n = prelude_bank;
+    // MR-7b.2 P3a: the decode-side launch accounting starts at the first decode step, on BOTH paths, so a run's
+    // "launches/step" is measured over the same window whether or not graphs are on.  Then publish this step's position
+    // as DATA before anything that reads it: one 16-byte H2D on the engine's own stream, ordered before the replay and
+    // costing no drain, so every consumer below - the pinned coda, the graphs, the head - reads the live position.
+    if (n == 1 && !dec_base_set) {
+        dec_base_set = true;
+        dec_launch_base = ink2_launch_total();
+    }
+    if (n == 1) ++step_calls;
+    if (graph_step) {
+        step_args.pos = base;
+        step_args.ncols = 1;
+        step_args.slot0 = 0;
+        step_args.pad = 0;
+        CK(cudaMemcpyAsync(d_step_args, &step_args, sizeof(StepArgs), cudaMemcpyHostToDevice, stream));
+    }
+
+    // The loop core: the three passes over applications 6..17.  Eagerly inline; captured, ONE graph.  Everything the
+    // captured body needs (`prelude`, `keep_bank`, `prev_bank`, `pass_out`, `prev_max`) has just been sized, and the KV
+    // growth the eager `apply` would do is done up front by `graph_prepare` for the bucket's top position.
+    if (graph_step) {
+        const int bucket = attn_bucket(pos);
+        graph_prepare(bucket - 1);
+        std::string err;
+        const bool ok = graph_run(GK_CORE, 0, CORE1 - CORE0, bucket, [&] {
+            core_passes(n, base, prelude, keep_bank, prev_bank, pass_out, nke, prelude_bank, false, true);
+        }, err);
+        if (!ok) {
+            std::fprintf(stderr, "ink2gpu: the loop-core graph could not be captured (%s); this step runs eagerly\n",
+                         err.c_str());
+            core_passes(n, base, prelude, keep_bank, prev_bank, pass_out, nke, prelude_bank, true, false);
         }
-        for (int ip = CORE0; ip < CORE1; ++ip) {
-            const int il = pass == 0 ? ip : NPHYS + (pass - 1) * (CORE1 - CORE0) + (ip - CORE0);
-            if (pass > 0) {
-                // messages = mix_states(bank_prev, bank_out, msg_query(ip), 4)
-                const int k = ip - CORE0;
-                const int rows[4] = {2 * k, 2 * k, 2 * k + 1, 2 * k + 1};
-                for (int j = 0; j < 4; ++j)
-                    copy_rows_device(w.q4 + (size_t) j * NE, (j == 0 || j == 3) ? res_q : res_kv, rows[j], 1, stream);
-                mix_states((const float* const*) bank_prev_ptrs, prev_n, pass_out, w.q4, w.msg, 4, NE, n, stream);
-                msg_on = true;
-            }
-            apply(il, ip, n, base);
-        }
-        CK(cudaMemcpyAsync(pass_out, w.cur, sizeof(float) * nke, cudaMemcpyDeviceToDevice, stream));
-        // the host takes `bank_prev = bank[prelude_bank.size() + 1 .. end]`, i.e. this pass's pushes from ip 12 on
-        prev_n = 0;
-        for (int i = prelude_bank + 1; i < bank_n; ++i, ++prev_n)
-            CK(cudaMemcpyAsync(prev_bank + (size_t) prev_n * nke, bank_buf[i], sizeof(float) * nke,
-                               cudaMemcpyDeviceToDevice, stream));
-        for (int i = 0; i < prev_n; ++i) prev_bank_cols[i] = prev_bank + (size_t) i * nke;
-        CK(cudaMemcpyAsync(bank_prev_ptrs, prev_bank_cols, sizeof(float*) * (size_t) std::max(prev_n, 1),
-                           cudaMemcpyHostToDevice, stream));
-        sync_counted(stream);   // the pass's drain (counted by the M2 ledger)
+    } else {
+        core_passes(n, base, prelude, keep_bank, prev_bank, pass_out, nke, prelude_bank, true, false);
     }
     msg_on = false;
-    for (int il = CORE1; il < NPHYS; ++il) apply(il, il, n, base);
+
+    // The coda: the applications after 17.  A pinned layer's routed experts read the host arena through the router's
+    // read-back, so those run eagerly; a run of consecutive resident applications is captured, one graph a run.
+    for (int il = CORE1; il < NPHYS;) {
+        const int run = resident_run(il);
+        if (graph_step && run > 0) {
+            const int bucket = attn_bucket(pos);
+            std::string err;
+            const bool ok = graph_run(GK_RUN, il, run, bucket, [&] {
+                for (int i = 0; i < run; ++i) apply(il + i, il + i, n, base);
+            }, err);
+            if (!ok) {
+                std::fprintf(stderr, "ink2gpu: the coda graph at %d could not be captured (%s); it runs eagerly\n", il,
+                             err.c_str());
+                for (int i = 0; i < run; ++i) apply(il + i, il + i, n, base);
+            }
+            il += run;
+        } else {
+            apply(il, il, n, base);
+            ++il;
+        }
+    }
     if (ink2::dump_enabled()) {
         mix_states((const float* const*) bank_ptrs, bank_n, w.cur, out_res_q.f(), w.tmp, 1, NE, n, stream);
         dump_tensor_plain("out_mixed", w.tmp, NE, n, base - g_dump_base, stream);
     }
     {
     ProfZone zh(PC_HEAD);   // the output head, including its logits read-back drain
-    head_row(n, logits_host);
+    if (graph_step) {
+        // the head's kernels are captured; the logits read-back is the step's one legitimate host round trip and stays
+        // outside, after the replay
+        const int bucket = attn_bucket(pos);
+        std::string err;
+        const bool ok = graph_run(GK_HEAD, 0, 1, bucket, [&] { head_body(n); }, err);
+        if (!ok) {
+            std::fprintf(stderr, "ink2gpu: the head graph could not be captured (%s); it runs eagerly\n", err.c_str());
+            head_body(n);
+        }
+        read_back(logits_host, w.logits, sizeof(float) * (size_t) N_VOCAB_UNPADDED, stream);
+    } else {
+        head_row(n, logits_host);
+    }
     }
     if (ink2::dump_enabled()) {
         std::vector<float> logits((size_t) N_VOCAB_UNPADDED);
@@ -1830,6 +2196,40 @@ void GpuModel::Impl::forward(const int32_t* ids, int n, float* logits_host) {
     if (prof_step) g_prof.close_step(stream);
     g_zone = false;
     pos += n;
+}
+
+/// MR-7b.2 P3a: the maximal run of consecutive VRAM-resident applications from `il` on.  A pinned (or missing) layer
+/// ends the run, because its routed experts take a host round trip today; P3b's doorbell is what lets them join one.
+int GpuModel::Impl::resident_run(int il) const {
+    for (int i = il; i < NPHYS; ++i) {
+        const int phys = i < NPHYS ? i : CORE0 + (i - NPHYS) % (CORE1 - CORE0);
+        if (!res.resident(phys)) return i - il;
+    }
+    return NPHYS - il;
+}
+
+/// One line a decode's graph accounting, printed at exit beside the M2 ledger: launches (graphs) vs launches (eager),
+/// and the core graph's node count (what those launches used to be).
+void GpuModel::Impl::print_graph_stats() const {
+    if (step_calls == 0) return;
+    const double steps = (double) std::max<uint64_t>(1, step_calls);
+    // steady-state decode launches a step.  Both sides are counted the same way: the always-on launcher counter's
+    // delta from the first decode step's start to the end of the run, so a capture's own (never-executed) launches are
+    // taken out and the prompt chunk and the model load are outside the window.  A graph side additionally reports the
+    // graph launches - one a captured body - and the nodes they replay.
+    const uint64_t eager = ink2_launch_total() - dec_launch_base - dec_capture_launches;
+    const double per_eager = (double) eager / steps;
+    const double per_graph = (double) graph_launches / steps;
+    if (!graph_on) {
+        std::fprintf(stderr, "ink2gpu GRAPH: off (the eager oracle); %.2f kernel launches/step over %llu decode steps\n",
+                     per_eager, (unsigned long long) step_calls);
+        return;
+    }
+    std::fprintf(stderr,
+                 "ink2gpu GRAPH: %llu decode steps, %d capture(s), %d cached graph(s); loop core %llu nodes in ONE "
+                 "graph; %.2f graph launch(es)/step + %.2f eager kernel launch(es)/step = %.2f launches/step\n",
+                 (unsigned long long) step_calls, graph_captures, (int) graphs.size(),
+                 (unsigned long long) graph_nodes_core, per_graph, per_eager, per_graph + per_eager);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1934,6 +2334,35 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t co
                                        "; the grouped MoE is off (the per-job path)");
     }
 
+    // MR-7b.2 P3a: the decode step's CUDA graphs.  On by default; `STRATA_INK2_NO_GRAPH=1` is the oracle, and the
+    // profile (`STRATA_INK2_PROFILE=1`) or an active tensor dump force it off - the ledger's events inside a captured
+    // body would be recorded once at capture and never elapsed per replay, and a dump's read-backs cannot be recorded
+    // at all.  Read once, here, so a step's path cannot change inside a run.
+    {
+        const char* no = std::getenv("STRATA_INK2_NO_GRAPH");
+        const bool off_env = no != nullptr && no[0] == '1';
+        const bool blocked = g_prof.on || ink2::dump_enabled();
+        impl->graph_on = !off_env && !blocked;
+        if (off_env)
+            std::fprintf(stderr, "ink2gpu: STRATA_INK2_NO_GRAPH=1: decode runs eagerly (the graph oracle)\n");
+        else if (blocked)
+            std::fprintf(stderr, "ink2gpu: decode graphs are off: %s and a capture cannot record it (the eager path "
+                                 "keeps the ledger/dump exact)\n",
+                         g_prof.on ? "STRATA_INK2_PROFILE=1" : "a tensor dump");
+        else
+            std::fprintf(stderr, "ink2gpu: decode CUDA graphs are on (loop core captured as one graph; "
+                                 "STRATA_INK2_NO_GRAPH=1 disables)\n");
+        if (impl->graph_on) {
+            if (cudaMalloc((void**) &impl->d_step_args, sizeof(StepArgs)) != cudaSuccess) {
+                impl->d_step_args = nullptr;
+                impl->graph_on = false;
+                std::fprintf(stderr, "ink2gpu: d_step_args could not be allocated; decode runs eagerly\n");
+            } else {
+                CK(cudaMemsetAsync(impl->d_step_args, 0, sizeof(StepArgs), impl->stream));
+            }
+        }
+    }
+
     const cudaError_t sync = cudaDeviceSynchronize();
     if (sync != cudaSuccess) {
         err = std::string("ink2gpu: CUDA setup failed: ") + cudaGetErrorString(sync);
@@ -2014,8 +2443,10 @@ int64_t GpuModel::position() const { return impl_->pos; }
 
 void GpuModel::reset() { impl_->reset_state(); }
 
-void GpuModel::print_profile() const { print_step_ledger(); }
-
+void GpuModel::print_profile() const {
+    print_step_ledger();
+    impl_->print_graph_stats();
+}
 void GpuModel::vram(size_t& dense, size_t& experts, size_t& state, size_t& staging) const {
     dense = impl_->dense_bytes;
     experts = impl_->res.vram_experts();
