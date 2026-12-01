@@ -948,7 +948,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # MR-5: the memory module - what an expert placement and a cache allocation need, with no model code in it.
   # device allocation and the KV cache's geometry (alloc.cu, kv.cu), the pageable-arena expert streamer (transfer.hpp,
   # header-only: its methods are all in the struct body) and the expert blob cache (blob_store.cu).
-  add_library(strata_memory STATIC src/memory/alloc.cu src/memory/kv.cu src/memory/blob_store.cu)
+  # MR-7c P4 adds the paged-sparse KV store (paged_sparse_kv.{hpp,cu}): the pinned host page pool, the sink/tail/hot
+  # VRAM tiers and the Quest INT8 page index.  It is model-agnostic on purpose - its geometry is a PagedKvCfg - so no
+  # model directory owns it and P5 (Inkling 2) only has to call it.
+  add_library(strata_memory STATIC src/memory/alloc.cu src/memory/kv.cu src/memory/blob_store.cu
+                               src/memory/paged_sparse_kv.cu)
   target_include_directories(strata_memory PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
   target_link_libraries(strata_memory PUBLIC strata_warnings ${_strata_gpu_runtime_target})
@@ -1926,6 +1930,19 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(ctx_bound_test tests/core/ctx_bound_test.cpp src/runtime/cli.cpp)
   target_include_directories(ctx_bound_test PRIVATE include)
   add_test(NAME ctx_bound_test COMMAND ctx_bound_test)
+
+  # MR-7c P4: the paged-sparse KV store on a real device (tests/memory/paged_sparse_kv_test.cu) - the page append and
+  # the ring wrap, sink/tail residency, the hot cache's LRU and its thinking-page priority, exact recall over F32 /
+  # Q8_0 / Q4_0, the M = 1..8 union gather's per-row equivalence, the Quest INT8 scorer's planted-needle recall, the
+  # block-sparse prefill hook, and two geometries (Inkling 8x8x128 P=64, a synthetic 27B 16x4x256 P=128).  A .cu
+  # because it launches the store's kernels; it links strata_memory and skips (77) on a device that cannot map host
+  # memory, which is the one capability the cold gather needs.
+  add_executable(paged_sparse_kv_test tests/memory/paged_sparse_kv_test.cu)
+  target_include_directories(paged_sparse_kv_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
+                                 ${_strata_gpu_include_directories})
+  target_link_libraries(paged_sparse_kv_test PRIVATE strata_memory ${_strata_gpu_runtime_target})
+  add_test(NAME paged_sparse_kv_test COMMAND paged_sparse_kv_test)
+  set_tests_properties(paged_sparse_kv_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
   # The GPU test runs ON THE TARGET PC. `--selftest` allocates
   # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -
