@@ -202,4 +202,18 @@ void head_f32(int ggml_type, const void* w, const float* x, float* y, int n_in, 
 void mix_states(const float* const* bank, int depth_bank, const float* cur, const float* query, float* res, int nq,
                 int e, int ncols, void* stream);
 
+// ---------------------------------------------------------------------------------------------------------------
+// MR-7b.2 P1a: the exact oracle's BF16 conversions for the prompt path's tensor-core GEMMs.
+//
+// Both decode with THIS file's `row_at`, so the value a GEMM multiplies is the value `gemv_f32` multiplies; the layout
+// written is `[n_out][n_in]` row-major, the order `strata::prefill::Gemm::bf16` takes.  Neither allocates nor waits.
+// `STRATA_INK2_GEMV_PREFILL=1` keeps the GEMV path for every width, so these run only for a chunk of 8+ columns.
+// ---------------------------------------------------------------------------------------------------------------
+/// `n_out` rows of `n_in` values of `ggml_type` (raw GGUF blocks, `W[out][in]`) -> `n_out * n_in` BF16.
+/// `scale` (optional, device): `n_out` per-row factors applied after the decode (an expert's s_gu / s_dn).
+void dequant_bf16_mat(int ggml_type, const void* w, int n_out, int n_in, const float* scale, uint16_t* dst,
+                      void* stream);
+/// `n` contiguous fp32 -> BF16.
+void cast_f32_to_bf16(const float* src, uint16_t* dst, int64_t n, void* stream);
+
 }  // namespace strata::ink2gpu

@@ -21,6 +21,14 @@ class GgufModel;
 
 namespace strata::ink2gpu {
 
+/// MR-7b.2 P1a: the full-attention layers' log-scaled positions, as the GGUF gives them
+/// (`inkling2.attention.log_scale_floor` / `log_scale_alpha`).  The defaults are the reference implementation's and
+/// apply only when the file carries no such key - the loader prints which happened.
+struct TauParams {
+    int floor = 8192;
+    float alpha = 0.1f;
+};
+
 /// A device model plus one sequence's state.  One instance owns one session's KV caches and conv histories; `reset`
 /// returns it to a fresh sequence without reloading the weights.
 class GpuModel {
@@ -28,8 +36,10 @@ public:
     /// Load the dense weights from `gm`, place the experts (the loop core resident, the outer layers as far as the
     /// budget allows, the rest in one pinned arena), and allocate the 48 slots' state.  `context` is the run's
     /// `--max-context`: the most cells the full-attention slots may grow to (the sliding ones are a fixed window);
-    /// <= 0 takes the default.  `err` gets a sentence on failure.
-    static std::unique_ptr<GpuModel> open(const strata::GgufModel& gm, int64_t context, std::string& err);
+    /// <= 0 takes the default.  `tau` is the file's log-scale pair (the host forward takes the same two numbers).
+    /// `err` gets a sentence on failure.
+    static std::unique_ptr<GpuModel> open(const strata::GgufModel& gm, int64_t context, const TauParams& tau,
+                                          std::string& err);
 
     ~GpuModel();
     GpuModel(const GpuModel&) = delete;

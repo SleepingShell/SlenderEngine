@@ -94,6 +94,12 @@ struct Model {
     int64_t top_k = 8;
     float eps = 1e-6f, rope_base = 1e7f;
     int n_rot = 64;
+    // MR-7b.2 P1a (Inkling 2): the full-attention layers' log-scaled positions, read from the GGUF's
+    // `inkling2.attention.log_scale_floor` / `log_scale_alpha`.  The defaults are the reference implementation's and
+    // apply only when the file carries no such key; the two flags say which, so a fallback is never silent.
+    int tau_floor = 8192;
+    float tau_alpha = 0.1f;
+    bool tau_floor_gguf = false, tau_alpha_gguf = false;
     std::vector<Layer> layers;
     const float* out_norm = nullptr;
     Mat head;

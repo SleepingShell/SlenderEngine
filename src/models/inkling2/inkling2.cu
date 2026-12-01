@@ -100,7 +100,12 @@ bool load_inkling2(Model& m, std::string& err) {
     m.softcap  = (float) num("final_logit_softcapping", 0);
     m.rope_base = 0.f;   // no RoPE: a relative position bias carries the positions
     m.n_rot = 0;
+    // MR-7b.2 P1a: `inkling2.attention.log_scale_floor` / `log_scale_alpha` are the full-attention layers' log-scaled
+    // positions.  They are read (and logged) at backend creation, where the GgufModel is first in hand; see the
+    // "inkling2: tau log_scale_floor=..." line there.
+    g.n_vocab = 0;
     if (const strata::MetaValue* v = meta.get("tokenizer.ggml.tokens")) g.n_vocab = (int64_t) v->count;
+
     g.ssm_state_size = g.ssm_k_heads = g.ssm_v_heads = g.ssm_d_conv = g.ssm_conv_channels = g.ssm_value_dim = 0;
     g.idx_q_heads = g.idx_key_dim = g.hc = g.hc_lr = 0;
     g.n_mtp_layers = 0;
@@ -200,13 +205,15 @@ constexpr int NE = 2304, NHEADS = 24, NKVH = 8, HD = 128, NCONV = 4;
 constexpr int NPHYS = 24, CORE0 = 6, CORE1 = 18, NPASS = 3;
 constexpr int NEXP = 128, TOPK = 8, NFF = 1152, RELLEN = 16, RELEXT = 1024;
 constexpr int N_VOCAB_UNPADDED = 200058;
-/// the full-attention layers' log-scaled position factor (llama.cpp inkling2.cpp:258-261, and ink2_forward.py's
-/// `positions_tau`): 1 below the floor, so a prompt of 8,192 tokens or fewer takes exactly the old numbers.
+/// The full-attention layers' log-scaled position factor (llama.cpp inkling2.cpp:258-261, and ink2_forward.py's
+/// `positions_tau`): 1 below the floor, so a prompt of `floor` tokens or fewer takes exactly the old numbers.
+/// MR-7b.2 P1a: the floor and the alpha come from the GGUF (`inkling2.attention.log_scale_*`, see load_inkling2's log
+/// line); these are only the fallback the loader uses when the file carries no such key.
 constexpr int TAU_FLOOR = 8192;
 constexpr float TAU_ALPHA = 0.1f;
-inline float tau_at(int pos) {
-    const double x = (double) (pos + 1) / (double) TAU_FLOOR;
-    return (float) (1.0 + (double) TAU_ALPHA * std::log(x > 1.0 ? x : 1.0));
+inline float tau_at(int pos, int floor, float alpha) {
+    const double x = (double) (pos + 1) / (double) floor;
+    return (float) (1.0 + (double) alpha * std::log(x > 1.0 ? x : 1.0));
 }
 /// logical applications of a token: the prelude, the loop core three times, then the post-loop blocks.  A logical
 /// slot owns its own attention/conv state; the weights are the 24 physical blocks' (MR-6).
@@ -752,6 +759,10 @@ struct Ctx {
     std::vector<Block> blocks;
     M res_q, res_kv, out_res_q, out_norm, tok_norm;
     std::string path_emb, path_head;
+    /// MR-7b.2 P1a: the full-attention layers' log-scaled positions, from the GGUF (see the loader's tau log line).
+    /// Set before `load()`; the defaults are the reference implementation's, used only when the file has no such key.
+    int tau_floor = TAU_FLOOR;
+    float tau_alpha = TAU_ALPHA;
 
     explicit Ctx(const strata::GgufModel& g) : src(g) {}
 
@@ -1045,7 +1056,7 @@ M run_layer(Ctx& c, int il, int ip, const M& cur, std::vector<M>& bank, const M*
     if (!b.swa) {
         for (int t = 0; t < nt; ++t) {
             // `run_layer` is the whole-sequence forward: its column index is the absolute position
-            const float tau = tau_at(t);
+            const float tau = tau_at(t, c.tau_floor, c.tau_alpha);
             if (tau != 1.0f) {
                 for (int i = 0; i < Q.r; ++i) Q(i, t) *= tau;
                 for (int i = 0; i < R.r; ++i) R(i, t) *= tau;
@@ -1300,7 +1311,7 @@ M run_layer_1(Ctx& c, int il, int ip, int pos, const M& cur, std::vector<M>& ban
     l2clip_rows(R, RELLEN, &b.relclip, RELCLIP);
     // MR-7b: the full-attention layers' log-scaled positions (1 below the floor, so a short prompt is unchanged)
     if (!b.swa) {
-        const float tau = tau_at(pos);
+        const float tau = tau_at(pos, c.tau_floor, c.tau_alpha);
         if (tau != 1.0f) {
             for (int i = 0; i < Q.r; ++i) Q(i, 0) *= tau;
             for (int i = 0; i < R.r; ++i) R(i, 0) *= tau;
@@ -1837,8 +1848,12 @@ public:
     /// `replay`: the whole-sequence forward per call (the oracle, `--inkling-replay`).  `cpu`: the stateful host path
     /// (MR-6) instead of the GPU one - the oracle for MR-7a's gates, `--inkling-cpu` or STRATA_INK2_CPU=1.  `ctx`: the
     /// cells this run serves (`--max-context`, read by inkling2_open); 0 keeps the model's own ceiling.
-    InkSession(std::shared_ptr<const strata::GgufModel> gm, bool replay, bool cpu, int64_t ctx)
-        : gm_(std::move(gm)), c_(*gm_), replay_(replay), cpu_(cpu), ctx_(ctx > 0 ? ctx : kMaxTokens) {
+    InkSession(std::shared_ptr<const strata::GgufModel> gm, bool replay, bool cpu, int64_t ctx, int tau_floor,
+               float tau_alpha)
+        : gm_(std::move(gm)), c_(*gm_), replay_(replay), cpu_(cpu), ctx_(ctx > 0 ? ctx : kMaxTokens),
+          tau_floor_(tau_floor), tau_alpha_(tau_alpha) {
+        c_.tau_floor = tau_floor_;
+        c_.tau_alpha = tau_alpha_;
         c_.load();
         if (!replay_ && cpu_) st_.init();
         if (!replay_ && !cpu_) open_gpu();
@@ -1924,12 +1939,19 @@ public:
 private:
     static constexpr int64_t kMaxTokens = 1 << 20;
     int64_t ctx_ = kMaxTokens;   ///< the cells this run serves (--max-context); the sequence may not pass it
+    int tau_floor_ = ink2::TAU_FLOOR;  ///< MR-7b.2 P1a: from the GGUF (or the loader's default), see inkling2.cu's log line
+    float tau_alpha_ = ink2::TAU_ALPHA;
 
     /// MR-7a: the device model.  A failure here is not fatal: the session falls back to the host forward, which is the
     /// oracle anyway, with a line saying so (a GPU-less box then runs, slowly, instead of refusing).
     void open_gpu() {
         std::string err;
-        gpu_ = strata::ink2gpu::GpuModel::open(*gm_, ctx_, err);
+        // MR-7b.2 P1a: the tau the loader read from the GGUF (or its default) goes to the device path too, so the host
+        // forward and the GPU forward scale the same positions by the same factor.
+        strata::ink2gpu::TauParams tp;
+        tp.floor = tau_floor_;
+        tp.alpha = tau_alpha_;
+        gpu_ = strata::ink2gpu::GpuModel::open(*gm_, ctx_, tp, err);
         if (!gpu_) {
             std::fprintf(stderr, "strata-q36: inkling2: the GPU path is unavailable (%s); using the host forward\n",
                          err.c_str());
@@ -1980,8 +2002,9 @@ public:
 
 class InkBackend final : public strata::runtime::ModelBackend {
 public:
-    InkBackend(std::shared_ptr<const strata::GgufModel> gm, bool replay, bool cpu, int64_t ctx)
-        : gm_(std::move(gm)), replay_(replay), cpu_(cpu), ctx_(ctx) {}
+    InkBackend(std::shared_ptr<const strata::GgufModel> gm, bool replay, bool cpu, int64_t ctx, int tau_floor,
+               float tau_alpha)
+        : gm_(std::move(gm)), replay_(replay), cpu_(cpu), ctx_(ctx), tau_floor_(tau_floor), tau_alpha_(tau_alpha) {}
 
     const strata::runtime::BackendInfo& info() const override {
         static const strata::runtime::BackendInfo i{"inkling2", "Inkling 2 Mini"};
@@ -1993,7 +2016,7 @@ public:
 
     strata::runtime::Session* session(int slot) override {
         if (slot != 0) return nullptr;
-        if (!s_) s_ = std::make_unique<InkSession>(gm_, replay_, cpu_, ctx_);
+        if (!s_) s_ = std::make_unique<InkSession>(gm_, replay_, cpu_, ctx_, tau_floor_, tau_alpha_);
         return s_.get();
     }
     void reset_all() override {
@@ -2010,6 +2033,8 @@ private:
     bool replay_ = false;
     bool cpu_ = false;
     int64_t ctx_ = 0;
+    int tau_floor_ = ink2::TAU_FLOOR;   ///< MR-7b.2 P1a: the GGUF's log_scale_floor / log_scale_alpha (or their defaults)
+    float tau_alpha_ = ink2::TAU_ALPHA;
     std::unique_ptr<InkSession> s_;
 
 public:
@@ -2037,6 +2062,19 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
             return nullptr;
         }
         const bool replay = strata::runtime::has_flag(req.argc, req.argv, "--inkling-replay");
+        // MR-7b.2 P1a: the full-attention layers' tau, from the file's own metadata.  Read here (this is the one place
+        // that has the GgufModel before a Model exists) with the same keys and the same defaults as load_inkling2, so
+        // the host forward and the device path scale positions identically; an absent key is said out loud.
+        const strata::MetaValue* tf = gm->meta().get("inkling2.attention.log_scale_floor");
+        const strata::MetaValue* ta = gm->meta().get("inkling2.attention.log_scale_alpha");
+        strata::ink2gpu::TauParams tau;
+        if (tf && tf->is_num() && tf->num() >= 1.0) tau.floor = (int) tf->num();
+        if (ta && ta->is_num() && ta->num() >= 0.0) tau.alpha = (float) ta->num();
+        std::fprintf(stderr,
+                     "inkling2: tau log_scale_floor=%d (%s), log_scale_alpha=%.6g (%s)\n", tau.floor,
+                     (tf && tf->is_num()) ? "read from GGUF" : "DEFAULT 8192: the file has no such key",
+                     (double) tau.alpha,
+                     (ta && ta->is_num()) ? "read from GGUF" : "DEFAULT 0.1: the file has no such key");
         // MR-7a: the host forward as the oracle, from the flag or from the environment (a gate script's switch).
         const char* cpu_env = std::getenv("STRATA_INK2_CPU");
         const bool cpu = strata::runtime::has_flag(req.argc, req.argv, "--inkling-cpu") ||
@@ -2073,7 +2111,8 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
 #endif
         }
         return std::make_unique<InkBackend>(std::move(gm), replay, cpu,
-                                            strata::runtime::context_from_args(req.argc, req.argv, kInkDefaultContext));
+                                            strata::runtime::context_from_args(req.argc, req.argv, kInkDefaultContext),
+                                            tau.floor, tau.alpha);
     } catch (const std::exception& e) {
         err = e.what();
         return nullptr;

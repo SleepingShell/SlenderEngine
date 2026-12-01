@@ -24,6 +24,7 @@
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 
 namespace strata::ink2gpu {
 namespace {
@@ -1396,6 +1397,64 @@ void mix_states(const float* const* bank, int depth_bank, const float* cur, cons
     ink2_launch();
     mix_states_kernel<<<dim3((unsigned) nq, (unsigned) ncols), 256, smem, (cudaStream_t) stream>>>(
         bank, depth_bank, cur, query, res, nq, e, ncols);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// MR-7b.2 P1a: the two conversions the prompt path's tensor-core GEMMs need.
+//
+// Both read with this file's `row_at` / `dev_block_elems` / `block_bytes`, so a weight dequantized for a GEMM is the
+// value `gemv_f32` multiplies - one decoder, so the two paths cannot drift apart.  The destination is
+// `[n_out][n_in]` row-major, which is the layout `Gemm::bf16` takes (W[N, K] in the GGUF `W[out][in]` order, so no
+// transpose; see inkling2_gpu.cu's `gemm_rows`).
+// ---------------------------------------------------------------------------------------------------------------
+namespace {
+
+constexpr int kDqThreads = 256;
+
+/// one block a row: `kDqThreads` threads striding the row's `n_in` values.  `scale` (optional) folds a per-row factor
+/// in after the decode - the routed experts' s_gu / s_dn, which the GEMV kernels also apply after the product.
+__global__ void dequant_bf16_mat_kernel(int type, const unsigned char* __restrict__ w, int n_out, int n_in,
+                                        size_t row_stride, const float* __restrict__ scale,
+                                        __nv_bfloat16* __restrict__ y) {
+    const int row = blockIdx.y;
+    if (row >= n_out) return;
+    const int el = dev_block_elems(type), by = block_bytes(type);
+    const unsigned char* rowp = w + (size_t) row * row_stride;
+    const float s = scale ? scale[row] : 1.0f;
+    for (int i = blockIdx.x * kDqThreads + threadIdx.x; i < n_in; i += blockDim.x * gridDim.x) {
+        y[(size_t) row * n_in + i] = __float2bfloat16(row_at(type, rowp, i, el, by) * s);
+    }
+}
+
+/// plain f32 -> bf16 over `n` contiguous values
+__global__ void cast_bf16_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, long n) {
+    for (long i = (long) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long) blockDim.x * gridDim.x) {
+        dst[i] = __float2bfloat16(src[i]);
+    }
+}
+
+}  // namespace
+
+void dequant_bf16_mat(int ggml_type, const void* w, int n_out, int n_in, const float* scale, uint16_t* dst,
+                      void* stream) {
+    if (!block_elems(ggml_type) || n_out <= 0 || n_in <= 0) {
+        std::fprintf(stderr, "ink2: dequant_bf16_mat: type %d, %d x %d\n", ggml_type, n_out, n_in);
+        std::exit(1);
+    }
+    // 16 block-columns of 256 threads a row: a 6,912-value row is one wave of blocks, a 2,304-value row is 9 of 16
+    const int bx = std::max(1, std::min(16, (n_in + kDqThreads - 1) / kDqThreads));
+    const dim3 grid((unsigned) bx, (unsigned) n_out);
+    ink2_launch();
+    dequant_bf16_mat_kernel<<<grid, kDqThreads, 0, (cudaStream_t) stream>>>(
+        ggml_type, (const unsigned char*) w, n_out, n_in, row_bytes(ggml_type, n_in), scale, (__nv_bfloat16*) dst);
+}
+
+void cast_f32_to_bf16(const float* src, uint16_t* dst, int64_t n, void* stream) {
+    if (n <= 0) return;
+    const long blocks = (long) ((n + kDqThreads - 1) / kDqThreads);
+    ink2_launch();
+    cast_bf16_kernel<<<(unsigned) std::min<long>(blocks, 65535L), kDqThreads, 0, (cudaStream_t) stream>>>(
+        src, (__nv_bfloat16*) dst, (long) n);
 }
 
 }  // namespace strata::ink2gpu

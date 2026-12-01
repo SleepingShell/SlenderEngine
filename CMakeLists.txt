@@ -960,6 +960,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(strata_inkling2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
   target_link_libraries(strata_inkling2 PUBLIC strata_runtime strata_artifact strata_warnings ${_strata_gpu_runtime_target})
+  # MR-7b.2 P1a: the prompt path's batched products go through strata::prefill::Gemm (cuBLAS, BF16 in / FP32 out), so a
+  # prefill chunk is a handful of tensor-core GEMMs instead of T GEMVs a weight.  That brings cuBLAS in through
+  # strata_prefill's PUBLIC link (${_strata_gpu_blas_target}); strata_prefill does not depend on this target, so there
+  # is no cycle.  Row-major in, row-major out: see the `gemm_rows` comment in inkling2_gpu.cu (no transpose anywhere).
+  target_link_libraries(strata_inkling2 PUBLIC strata_prefill)
   # MR-7a: the kernels keep the host forward's arithmetic, so they are built WITHOUT --use_fast_math (that flag changes
   # expf/tanhf and would move the logits away from the host path every gate compares against).
   set_source_files_properties(src/models/inkling2/ink2_kernels.cu PROPERTIES COMPILE_OPTIONS "")

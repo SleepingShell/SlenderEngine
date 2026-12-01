@@ -44,13 +44,39 @@
 #include "ink2_residency.hpp"
 #include "memory/detail.hpp"
 
+#include <strata/prefill/gemm.hpp>
+
 namespace strata::ink2gpu {
 namespace {
+
+/// MR-7b.2 P1a: the prompt path's BF16 tile shapes.  `kPfMaxK` is the widest K any dense weight of this model reads
+/// (the control block's `cat` is 2 * NE = 4,608), `kPfMaxRows` the largest N one product writes (q's and the gate's
+/// 3,072), and `kPfWElems` the largest weight SENT as one tile - q and the output projection are each 3,072 x 2,304
+/// values, so 14.2 MiB of BF16 is the whole weight budget (the control's `cat` input is wider but only 64 rows out, so
+/// `n_out * n_in` is what has to fit, not the two maxima multiplied).
+constexpr int kPfMaxK = 2 * NE;
+constexpr int kPfMaxRows = 3072;
+constexpr int64_t kPfWElems = (int64_t) 3072 * NE;
+/// The width at which the batched GEMM beats the GEMV: below it a chunk is a decode-shaped problem and the GEMV wins.
+constexpr int kPfGemmCols = 8;
+constexpr int64_t kPfWsBytes = 32ll << 20;   ///< the cuBLAS workspace Gemm::init_external requires
 
 int env_int(const char* name, int dflt) {
     const char* v = std::getenv(name);
     return (v && *v) ? std::atoi(v) : dflt;
 }
+
+/// The prompt path's tile bytes: the BF16 weight tile, the BF16 activation tile, the FP32 product, the workspace.
+/// At the default 512-column chunk that is 14.2 + 4.7 + 6.3 + 32 = 57.2 MiB, and it is held out of the expert budget.
+int64_t prefill_tile_bytes(int max_cols) {
+    const int64_t c = std::max(1, max_cols);
+    return kPfWElems * 2                       // pf_w
+           + c * kPfMaxK * 2                   // pf_x
+           + c * kPfMaxRows * 4                // pf_y
+           + kPfWsBytes;
+}
+
+
 
 /// The widest activation chunk.  512 columns is 205 MiB of workspace at this model's buffer list, which fits the
 /// plan's 512 MiB reserve; STRATA_INK2_COLS raises it for a bench (a bigger workspace is a bigger allocation).
@@ -591,6 +617,24 @@ struct GpuModel::Impl {
     int stage_jobs = 0;
     int stage_tokens = 1;       ///< whole tokens a sub-batch of the staging region may hold
 
+    // MR-7b.2 P1a: the prompt path's tensor-core GEMMs.  `gemm` is cuBLAS over caller-owned buffers (init_external), so
+    // it allocates nothing itself; `pf_w` and `pf_x` are the ONE BF16 weight tile and activation tile a chunk reuses for
+    // every projection (a weight is dequantized again per chunk, never cached across chunks), and `pf_y` is the FP32
+    // product.  32 MiB of cuBLAS workspace + 32 MiB of tiles = the 64 MiB the budget holds back before residency.
+    strata::prefill::Gemm gemm;
+    uint16_t* pf_w = nullptr;   ///< [kPfMaxRows][kPfMaxK] BF16: the largest weight the dense path sends
+    uint16_t* pf_x = nullptr;   ///< [max_cols][kPfMaxK] BF16: the chunk's activations
+    float* pf_y = nullptr;      ///< [max_cols][kPfMaxN] FP32: the product, one projection at a time
+    void* pf_ws = nullptr;      ///< the cuBLAS workspace
+    size_t pf_ws_bytes = 0;
+    int64_t pf_bytes = 0;       ///< the whole tile + workspace reservation
+    bool gemv_prefill = false;  ///< STRATA_INK2_GEMV_PREFILL=1: every width takes the exact GEMV path (the oracle)
+    bool gemm_failed = false;   ///< a Gemm call failed once: every later projection takes the GEMV path
+    // MR-7b.2 P1a: the full-attention layers' tau, from the GGUF's own log_scale_floor / log_scale_alpha (the model
+    // loader reads them, defaulting to 8192 / 0.1 only when the file carries neither).  Set once before any launch.
+    int tau_floor = 8192;
+    float tau_alpha = 0.1f;
+
     ~Impl() { release_all(); }
 
     void release_all();
@@ -604,13 +648,49 @@ struct GpuModel::Impl {
     void ensure_bank(int ncols);
     void ensure_cap(Slot& s, int need);
     void reset_state();
+    bool prefill_tiles_alloc();
 
     void forward(const int32_t* ids, int n, float* logits_host);
     void apply(int il, int ip, int ncols, int base);
     void control_into(float* dst, const float* cur, const float* msg, const Block& b, int j, int ncols);
     void moe_apply(const Block& b, int ncols, int base);
     void head_row(int ncols, float* logits_host);
+
+    /// MR-7b.2 P1a: Y[ncols][n_out] = X[ncols][n_in] . W[n_out][n_in]^T, one projection of a chunk.
+    ///
+    /// A chunk of `ncols >= kPfGemmCols` (and not the oracle's STRATA_INK2_GEMV_PREFILL=1) takes the batched path: the
+    /// activation column block is cast to BF16, the weight is dequantized to BF16 once for this chunk, and both go to
+    /// `Gemm::bf16` - which is documented as row-major X[T, K] and row-major W[N, K] with an FP32 [T, N] out, i.e.
+    /// exactly the token-major buffers here, so nothing is transposed.  Every other width, and every failure, falls
+    /// through to the uninterrupted `gemv_f32` the decode path has always used.
+    bool gemm_rows(int ggml_type, const void* w, const float* x, float* y, int n_in, int n_out, int ncols);
+    bool prefill_tiles_ok() const { return pf_w != nullptr && pf_x != nullptr && pf_y != nullptr; }
 };
+
+
+// ---------------------------------------------------------------------------------------------------------------
+// MR-7b.2 P1a: one dense projection of a prompt chunk on BF16 tensor cores.
+//
+// BF16-rounded activation x BF16-rounded weight, accumulated in FP32: the contract llama.cpp's batched CUDA path runs and
+// the same one the dense GEMM already uses for Flash-Next.  It is NOT bit-identical to the FP32 GEMV by construction, so
+// STRATA_INK2_GEMV_PREFILL=1 keeps the GEMV path as the parity oracle, and this returns false (caller runs the GEMV)
+// whenever the shape, the tiles or an error says the batched path does not apply.
+// ---------------------------------------------------------------------------------------------------------------
+bool GpuModel::Impl::gemm_rows(int ggml_type, const void* w, const float* x, float* y, int n_in, int n_out, int ncols) {
+    if (gemv_prefill || gemm_failed || ncols < kPfGemmCols) return false;
+    if (!prefill_tiles_ok() || n_in <= 0 || n_out <= 0) return false;
+    if (n_in > kPfMaxK || n_out > kPfMaxRows || ncols > work_cols) return false;
+    if ((int64_t) n_out * n_in > kPfWElems) return false;
+    // the weight tile is per chunk: dequantized again for every projection (it is one pass over the bytes the GEMM then
+    // reads, and caching it across chunks would cost more VRAM than the card has for 24 layers)
+    dequant_bf16_mat(ggml_type, w, n_out, n_in, nullptr, pf_w, stream);
+    cast_f32_to_bf16(x, pf_x, (int64_t) n_in * ncols, stream);
+    gemm.bf16(pf_x, pf_w, pf_y, ncols, n_out, n_in);
+    // The product is [ncols][n_out] and the caller's `y` is column-per-token with exactly `n_out` rows a column, so the
+    // two layouts are the same bytes in the same order: one contiguous copy, no pitch arithmetic.
+    CK(cudaMemcpyAsync(y, pf_y, sizeof(float) * (size_t) ncols * (size_t) n_out, cudaMemcpyDeviceToDevice, stream));
+    return true;
+}
 
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -667,6 +747,11 @@ void GpuModel::Impl::release_all() {
     d_pos = nullptr;
     if (d_tok) cudaFree(d_tok);
     d_tok = nullptr;
+    // MR-7b.2 P1a: the prompt tiles (the Gemm holds only pointers into pf_x/pf_ws, no allocation of its own)
+    for (void** p : {(void**) &pf_w, (void**) &pf_x, (void**) &pf_y, &pf_ws}) {
+        if (*p) cudaFree(*p);
+        *p = nullptr;
+    }
     if (stream) cudaStreamDestroy(stream);
     stream = nullptr;
 }
@@ -801,7 +886,10 @@ void GpuModel::Impl::place_experts() {
     const int64_t work = (int64_t) work_floats(max_cols) * (int64_t) sizeof(float);
     const int64_t bank = (int64_t) max_cols * NE * kMaxBank * (int64_t) sizeof(float);
     const int64_t keep = (int64_t) 8 * max_cols * NE * (int64_t) sizeof(float);
-    const int64_t workspace = work + bank + keep;
+    // MR-7b.2 P1a: the prompt path's BF16 tiles and cuBLAS workspace, held back here so the placement never spends the
+    // VRAM they will need.  With STRATA_INK2_GEMV_PREFILL=1 nothing is allocated and nothing is held back.
+    const int64_t tiles = gemv_prefill ? 0 : prefill_tile_bytes(max_cols);
+    const int64_t workspace = work + bank + keep + tiles;
     const int64_t budget = (int64_t) free_now - reserve - ctx - state - workspace;
     if (budget < 0) {
         std::fprintf(stderr, "ink2gpu: no VRAM budget left (%lld MiB free, %lld MiB of reserve + context + state + "
@@ -810,9 +898,11 @@ void GpuModel::Impl::place_experts() {
         std::exit(1);
     }
     std::fprintf(stderr, "ink2gpu: VRAM %lld MiB free; holding back reserve %lld + context %lld + state %lld + "
-                         "workspace %lld MiB; %lld MiB for experts and staging\n",
+                         "workspace %lld (of it prefill tiles %lld) MiB; %lld MiB for experts and staging\n",
                  (long long) (free_now >> 20), (long long) (reserve >> 20), (long long) (ctx >> 20),
-                 (long long) (state >> 20), (long long) (workspace >> 20), (long long) (budget >> 20));
+                 (long long) (state >> 20), (long long) (workspace >> 20), (long long) (tiles >> 20),
+                 (long long) (budget >> 20));
+
     std::string why;
     if (!res.open(*gm, (size_t) budget, why)) {
         std::fprintf(stderr, "ink2gpu: expert placement failed: %s\n", why.c_str());
@@ -893,6 +983,32 @@ void GpuModel::Impl::place_experts() {
     }
     CK(cudaMalloc(&d_pos, sizeof(int32_t)));
     CK(cudaMalloc(&d_tok, sizeof(int32_t) * (size_t) max_cols));
+}
+
+/// MR-7b.2 P1a: the prompt path's persistent tiles and cuBLAS handle.  Allocated at open, after the experts are placed
+/// (the placement already took their size off the budget), and never freed or resized inside a step.
+bool GpuModel::Impl::prefill_tiles_alloc() {
+    pf_bytes = prefill_tile_bytes(max_cols);
+    pf_ws_bytes = (size_t) kPfWsBytes;
+    const size_t w_bytes = (size_t) kPfWElems * 2;
+    const size_t x_bytes = (size_t) max_cols * (size_t) kPfMaxK * 2;
+    const size_t y_bytes = (size_t) max_cols * (size_t) kPfMaxRows * 4;
+    cudaError_t e = cudaMalloc((void**) &pf_w, w_bytes);
+    if (e == cudaSuccess) e = cudaMalloc((void**) &pf_x, x_bytes);
+    if (e == cudaSuccess) e = cudaMalloc((void**) &pf_y, y_bytes);
+    if (e == cudaSuccess) e = cudaMalloc(&pf_ws, pf_ws_bytes);
+    if (e != cudaSuccess) {
+        std::fprintf(stderr,
+                     "ink2gpu: the %.1f MiB prefill tiles could not be allocated (%s); every chunk takes the GEMV path\n",
+                     pf_bytes / 1048576.0, cudaGetErrorString(e));
+        return false;
+    }
+    std::string err;
+    if (!gemm.init_external(stream, pf_x, (int64_t) kPfMaxK * max_cols, pf_ws, pf_ws_bytes, err)) {
+        std::fprintf(stderr, "ink2gpu: Gemm::init_external failed (%s); every chunk takes the GEMV path\n", err.c_str());
+        return false;
+    }
+    return true;
 }
 
 void GpuModel::Impl::init_slots() {
@@ -1002,9 +1118,12 @@ void GpuModel::Impl::ensure_cap(Slot& s, int need) {
 void GpuModel::Impl::control_into(float* dst, const float* cur, const float* msg, const Block& b, int j, int ncols) {
     rmsplain_into(work.cat, 0, 2 * NE, cur, NE, ncols, stream);
     rmsplain_into(work.cat, NE, 2 * NE, msg, NE, ncols, stream);
-    gemv_f32(b.ctrl_down[j].type, b.ctrl_down[j].p, work.cat, work.g64, 2 * NE, 64, ncols, stream);
-    gemv_f32(b.ctrl_gain[j].type, b.ctrl_gain[j].p, work.g64, work.gain, 64, NE, ncols, stream);
-    gemv_f32(b.ctrl_forget[j].type, b.ctrl_forget[j].p, work.g64, work.forget, 64, NE, ncols, stream);
+    if (!gemm_rows(b.ctrl_down[j].type, b.ctrl_down[j].p, work.cat, work.g64, 2 * NE, 64, ncols))
+        gemv_f32(b.ctrl_down[j].type, b.ctrl_down[j].p, work.cat, work.g64, 2 * NE, 64, ncols, stream);
+    if (!gemm_rows(b.ctrl_gain[j].type, b.ctrl_gain[j].p, work.g64, work.gain, 64, NE, ncols))
+        gemv_f32(b.ctrl_gain[j].type, b.ctrl_gain[j].p, work.g64, work.gain, 64, NE, ncols, stream);
+    if (!gemm_rows(b.ctrl_forget[j].type, b.ctrl_forget[j].p, work.g64, work.forget, 64, NE, ncols))
+        gemv_f32(b.ctrl_forget[j].type, b.ctrl_forget[j].p, work.g64, work.forget, 64, NE, ncols, stream);
     control_apply(dst, cur, msg, work.gain, work.forget, NE * ncols, stream);
 }
 
@@ -1116,9 +1235,6 @@ void GpuModel::Impl::moe_apply(const Block& b, int ncols, int base) {
         }
         return;   // the combines are already done
     }
-    for (int t = 0; t < ncols; ++t)
-        moe_combine_at(work.parts, work.weights + (size_t) t, work.moe + (size_t) t * NE, NE, t * TOPK, TOPK, ncols,
-                       stream);
 }
 
 void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
@@ -1183,14 +1299,18 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
     {
     ProfZone zde(PC_DENSE);   // q, k, v and their clips
     // Q with its per-head scale and the L2 clip; then MR-7b's tau on the full-attention layers
-    gemv_f32(b.q.type, b.q.p, w.xi, w.proj, NE, 3072, c, stream);
+    if (!gemm_rows(b.q.type, b.q.p, w.xi, w.proj, NE, 3072, c))
+        gemv_f32(b.q.type, b.q.p, w.xi, w.proj, NE, 3072, c, stream);
     l2clip(w.proj, 3072, c, HD, b.qclip.f(), QKCLIP, stream);
-    if (!b.swa) tau_scale(w.proj, nullptr, base, TAU_ALPHA, TAU_FLOOR, 1, c, stream);
+    if (!b.swa) tau_scale(w.proj, nullptr, base, tau_alpha, tau_floor, 1, c, stream);
 
     // K / V projections -> the short conv.  `xk` / `xv` hold the PRE-conv projections (the conv history's input).
-    gemv_f32(b.k.type, b.k.p, w.xi + (size_t) NE * c, w.xk, NE, KVROW, c, stream);
-    gemv_f32(b.v.type, b.v.p, w.xi + (size_t) 2 * NE * c, w.xv, NE, KVROW, c, stream);
+    if (!gemm_rows(b.k.type, b.k.p, w.xi + (size_t) NE * c, w.xk, NE, KVROW, c))
+        gemv_f32(b.k.type, b.k.p, w.xi + (size_t) NE * c, w.xk, NE, KVROW, c, stream);
+    if (!gemm_rows(b.v.type, b.v.p, w.xi + (size_t) 2 * NE * c, w.xv, NE, KVROW, c))
+        gemv_f32(b.v.type, b.v.p, w.xi + (size_t) 2 * NE * c, w.xv, NE, KVROW, c, stream);
     }
+
     {
     ProfZone zcv(PC_CONV);    // the short convs on K and V
     if (b.swa) {
@@ -1211,12 +1331,15 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
 
     {
     ProfZone zdr(PC_DENSE);   // the relative-position and sink projections
-    gemv_f32(b.rel.type, b.rel.p, w.xi, w.proj2, NE, NHEADS * RELLEN, c, stream);
+    if (!gemm_rows(b.rel.type, b.rel.p, w.xi, w.proj2, NE, NHEADS * RELLEN, c))
+        gemv_f32(b.rel.type, b.rel.p, w.xi, w.proj2, NE, NHEADS * RELLEN, c, stream);
     l2clip(w.proj2, NHEADS * RELLEN, c, RELLEN, b.relclip.f(), RELCLIP, stream);
-    if (!b.swa) tau_scale(nullptr, w.proj2, base, TAU_ALPHA, TAU_FLOOR, 1, c, stream);
+    if (!b.swa) tau_scale(nullptr, w.proj2, base, tau_alpha, tau_floor, 1, c, stream);
 
-    gemv_f32(b.sink.type, b.sink.p, w.xi, w.sink, NE, NHEADS, c, stream);
+    if (!gemm_rows(b.sink.type, b.sink.p, w.xi, w.sink, NE, NHEADS, c))
+        gemv_f32(b.sink.type, b.sink.p, w.xi, w.sink, NE, NHEADS, c, stream);
     }
+
 
     {
     ProfZone za(b.swa ? PC_ATTN_SWA : PC_ATTN_FULL);   // the slot's kv_store and attention
@@ -1228,10 +1351,13 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
 
     {
     ProfZone zout(PC_DENSE);  // the gate and the output projection
-    gemv_f32(b.gate.type, b.gate.p, w.xi, w.gate, NE, NHEADS * HD, c, stream);
+    if (!gemm_rows(b.gate.type, b.gate.p, w.xi, w.gate, NE, NHEADS * HD, c))
+        gemv_f32(b.gate.type, b.gate.p, w.xi, w.gate, NE, NHEADS * HD, c, stream);
     sigmoid_mul(w.attn, w.gate, NHEADS * HD * c, stream);
-    gemv_f32(b.out.type, b.out.p, w.attn, w.wo, NHEADS * HD, NE, c, stream);
+    if (!gemm_rows(b.out.type, b.out.p, w.attn, w.wo, NHEADS * HD, NE, c))
+        gemv_f32(b.out.type, b.out.p, w.attn, w.wo, NHEADS * HD, NE, c, stream);
     }
+
     {
     ProfZone zpc(PC_CONV);    // the post-conv
     conv_static_nd(w.wo, b.postconv.f(), slot.hp, slot.filled_p, NE, c, w.post, stream);
@@ -1266,9 +1392,11 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
 
     {
     ProfZone zr(PC_DENSE);   // the router's GEMV and its top-k
-    gemv_f32(b.router.type, b.router.p, w.cur2, w.router, NE, NEXP, c, stream);
+    if (!gemm_rows(b.router.type, b.router.p, w.cur2, w.router, NE, NEXP, c))
+        gemv_f32(b.router.type, b.router.p, w.cur2, w.router, NE, NEXP, c, stream);
     router_topk(w.router, b.bias.f(), w.ids, w.weights, c, NEXP, TOPK, stream);
     }
+
 
     moe_apply(b, c, base);   // zones itself: PC_MOE_RES, or PC_PIN_COPY + PC_PIN_COMP
 
@@ -1438,8 +1566,12 @@ void GpuModel::Impl::head_row(int ncols, float* logits_host) {
     Work& w = work;
     mix_states((const float* const*) bank_ptrs, bank_n, w.cur, out_res_q.f(), w.tmp, 1, NE, ncols, stream);
     rmsnorm(w.tmp, out_norm.f(), w.cur2, NE, ncols, stream);
-    gemv_f32(head.type, head.p, w.cur2 + (size_t) (ncols - 1) * NE, w.logits, NE, N_VOCAB_UNPADDED, 1, stream);
+    // a decode step is one column, so this stays the GEMV; it is written through the same router only so a wide prompt's
+    // last column takes whatever the chunk's width earned
+    if (!gemm_rows(head.type, head.p, w.cur2 + (size_t) (ncols - 1) * NE, w.logits, NE, N_VOCAB_UNPADDED, 1))
+        gemv_f32(head.type, head.p, w.cur2 + (size_t) (ncols - 1) * NE, w.logits, NE, N_VOCAB_UNPADDED, 1, stream);
     softcap(w.logits, N_VOCAB_UNPADDED, SOFTCAP, stream);
+
     read_back(logits_host, w.logits, sizeof(float) * (size_t) N_VOCAB_UNPADDED, stream);
 }
 
@@ -1452,10 +1584,13 @@ GpuModel::GpuModel(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 GpuModel::~GpuModel() = default;
 
-std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t context, std::string& err) {
+std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t context, const TauParams& tau,
+                                         std::string& err) {
     auto impl = std::make_unique<Impl>();
     impl->gm = &gm;
     impl->ctx = context > 0 ? context : kDefaultContext;
+    impl->tau_floor = tau.floor >= 1 ? tau.floor : 8192;
+    impl->tau_alpha = tau.alpha >= 0.0f ? tau.alpha : 0.1f;
     const cudaError_t e = cudaStreamCreateWithFlags(&impl->stream, cudaStreamNonBlocking);
     if (e != cudaSuccess) {
         err = std::string("ink2gpu: the CUDA stream could not be created: ") + cudaGetErrorString(e);
@@ -1484,11 +1619,28 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t co
         }
     }
     impl->max_cols = std::max(1, std::min(kMaxColsCeiling, env_int("STRATA_INK2_COLS", kMaxColsDefault)));
+    // MR-7b.2 P1a: STRATA_INK2_GEMV_PREFILL=1 keeps today's exact gemv_f32 prefill for every width - the parity oracle
+    // the batched BF16 GEMM path is gated against.  Read once, here, so a chunk's choice cannot change inside a run.
+    impl->gemv_prefill = [] {
+        const char* e = std::getenv("STRATA_INK2_GEMV_PREFILL");
+        return e != nullptr && e[0] == '1';
+    }();
     impl->load_dense();
     impl->place_experts();
     impl->init_slots();
     impl->ensure_work(impl->max_cols);
     impl->ensure_bank(impl->max_cols);
+    // the prompt tiles go last: place_experts already held their bytes back out of the expert budget
+    const bool tiles = !impl->gemv_prefill && impl->prefill_tiles_alloc();
+    if (impl->gemv_prefill)
+        std::fprintf(stderr, "ink2gpu: STRATA_INK2_GEMV_PREFILL=1: the exact GEMV path for every width (the parity "
+                             "oracle; no prompt tiles allocated)\n");
+    else if (!tiles)
+        std::fprintf(stderr, "ink2gpu: the prompt GEMM path is off; every chunk takes the exact GEMV path\n");
+    else
+        std::fprintf(stderr, "ink2gpu: prompt GEMM path on: BF16 tiles + cuBLAS workspace %.1f MiB, chunks of %d+ columns\n",
+                     impl->pf_bytes / 1048576.0, kPfGemmCols);
+
     const cudaError_t sync = cudaDeviceSynchronize();
     if (sync != cudaSuccess) {
         err = std::string("ink2gpu: CUDA setup failed: ") + cudaGetErrorString(sync);
