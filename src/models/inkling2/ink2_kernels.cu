@@ -28,6 +28,13 @@
 
 #include "ink2_cpu_moe.hpp"
 
+// MR-7c P7a: the dp4a decode reuses the two existing public dp4a kernels rather than adding a third copy of the same
+// arithmetic.  `iq_mmvq` covers NVFP4 (type 40) and `native_mmvq` covers Q8_0 / Q5_0 / Q4_K / Q5_K / Q6_K / IQ4_XS;
+// both take llama.cpp's q8_1 activation blocks, which is what `quantize_q8_1` above writes.
+#include <strata/kernels/iq_kernels.hpp>
+#include <strata/kernels/native_mmvq.hpp>
+#include <strata/kernels/dp4a.hpp>
+
 namespace strata::ink2gpu {
 namespace {
 
@@ -1117,11 +1124,51 @@ void gemv_f32(int ggml_type, const void* w, const float* x, float* y, int n_in, 
             ggml_type, (const unsigned char*) w, x, y, n_in, n_out, ncols, scalar);
 }
 
-bool gemv_q8_supported(int, int) noexcept { return false; }   // MR-7a: the gated path is the f32 one
+// ---------------------------------------------------------------------------------------------------------------
+// MR-7c P7a: the dp4a decode.
+//
+// `gemv_f32` above is quantitatively bound by its ARITHMETIC, not its bandwidth: every weight value costs a UE4M3
+// decode, an E2M1 table lookup and an FP32 multiply-add (`dot_nvfp4`), and a K-quant costs its own bit unpacking.  The
+// weights are 4-5 bits a value: two cards' worth of FLOPs per byte fetched.
+//
+// `strata::kernels::iq_mmvq` (NVFP4, type 40) and `strata::kernels::native_mmvq` (Q8_0, Q5_0, Q4_K, Q5_K, Q6_K,
+// IQ4_XS) already run a dp4a chain over llama.cpp's q8_1 blocks.  Both take the SAME activation contract - `block_q8_1`
+// is 36 bytes (fp16 d, fp16 s, 32 int8), 32 values a block, no row padding - which is exactly what this file's
+// `quantize_q8_1` writes.  So the fast path is: quantize the column's activations once, then dispatch to whichever of
+// the two public kernels covers the weight type.  No new dot product, no new decoder, no weight repack.
+//
+// What this does NOT cover, and why the caller falls back to the exact GEMV:
+//   * F16 / BF16 / F32 weights (the norms, the biases, the conv weights) - neither kernel takes them.
+//   * NVFP4 under 64 values a row, and every type whose row width is not a multiple of the kernel's own block.
+//   * a K-quant / IQ4_XS row narrower than 256 values (the block size), which is the control block's 64-wide
+//     `cat` -> `g64` down projection: `native_mmvq` requires 256.
+//   * ncols > 8: `native_mmvq` documents 1..8 columns; a prompt chunk of 32+ takes the BF16 GEMM path instead, and a
+//     chunk between 9 and 31 takes the exact GEMV.
+// ---------------------------------------------------------------------------------------------------------------
+bool gemv_q8_supported(int ggml_type, int n_in) noexcept {
+    if (n_in <= 0) return false;
+    switch (ggml_type) {
+    case 40:   // NVFP4: iq_mmvq's Fmt<40>, qk 64, 36 bytes a block
+        return n_in % 64 == 0;
+    case 8:    // Q8_0
+    case 6:    // Q5_0
+        return n_in % 32 == 0;
+    case 12:   // Q4_K
+    case 13:   // Q5_K
+    case 14:   // Q6_K
+    case 23:   // IQ4_XS
+        return n_in % 256 == 0;
+    default:
+        return false;
+    }
+}
 
-void gemv_q8(int, const void*, const void*, float*, int, int, int, void*) {
-    std::fprintf(stderr, "ink2: gemv_q8 is not in this build\n");
-    std::exit(1);
+void gemv_q8(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    ink2_launch();
+    if (ggml_type == 40)
+        strata::kernels::iq_mmvq(ggml_type, w, x_q8_1, y, n_in, n_out, ncols, stream);
+    else
+        strata::kernels::native_mmvq(ggml_type, w, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1277,6 +1324,202 @@ void moe_combine_at(const float* parts, const float* weights, float* y, int n_ou
                                                                               wstride);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// MR-7c P7a: the routed experts' NVFP4 decode on the dp4a dot.
+//
+// The per-job kernels above are FP32: `moe_gu_kernel` -> `dot_row(40)` -> `dot_nvfp4`, i.e. one `ue4m3f`, one `e2m1f`
+// and one FP32 multiply-add per weight value.  A resident layer is 17.7 ms of a decode step on the 5060 Ti and almost
+// all of it is that loop's arithmetic - the bytes it reads (1.1-1.2 GiB of NVFP4) at 504 GB/s are ~2.4 ms.
+//
+// This pair of kernels does the same dot as `iq_mmvq`'s `vec_dot_nvfp4_q8_1` on llama.cpp's q8_1 activations: the
+// weight nibbles become 4 int8 values (`kvalues_fp4`, the doubled E2M1 codebook) through the same one-byte-per-4-weights
+// expansion, one `dp4a` per 4 weights, and the block scales multiply the integer sum.  Eight int8 MACs a cycle-lane
+// instead of one FP32 FMA, and no per-weight table decode in the inner loop.
+//
+// **It reads everything it needs on the DEVICE**: `jobs` (built by `moe_build_jobs` from the router's own output), and
+// `s_gu[e]` / `s_dn[e]` through the addresses `b.gu_scale.f() + e` / `b.dn_scale.f() + e`.  Nothing is read back to the
+// host, so the whole thing is recordable in a decode's CUDA graph - which is the reason it exists beside `iq_mmvq`
+// (whose per-expert base pointer has to be a host argument).
+//
+// Layout: NVFP4 is 36 bytes a 64-value block, four UE4M3 sub-block scales then 8 low + 8 high nibbles a sub-block; a
+// lane takes 4 consecutive values of one sub-block in one 128-value iteration (its 4 codes are the four bytes at
+// `sub*8 + (j&7)`, all in the same half).  `n_in` must be a multiple of 128 (2,304 and 1,152 both are).
+// ---------------------------------------------------------------------------------------------------------------
+namespace {
+
+/// llama.cpp's `block_q8_1`: fp16 scale, fp16 sum of the raw inputs, 32 int8 codes (this file's `quantize_q8_1`)
+struct Q8_1Blk {
+    __half d;
+    __half s;
+    signed char qs[32];
+};
+static_assert(sizeof(Q8_1Blk) == 36, "a q8_1 block is 36 bytes");
+
+/// `block_nvfp4` (ggml-common.h's 36-byte 64-value block, the layout this file's `nvfp4_at` decodes)
+struct NvFp4Blk {
+    unsigned char d[4];
+    unsigned char qs[32];
+};
+static_assert(sizeof(NvFp4Blk) == 36, "an NVFP4 block is 36 bytes");
+
+/// `ggml-common.h`'s `kvalues_fp4`: the E2M1 values DOUBLED, the table `iq_mmvq`'s `vec_dot_nvfp4_q8_1` uses.  It lives
+/// in constant memory because `get_int_from_table_16` below reads it as four 32-bit words, and in that form the
+/// 4-codes -> 4-int8 expansion is two `prmt` instructions instead of four scalar loads into a word.
+__device__ __constant__ signed char kKvFp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+
+/// ggml's `ggml_cuda_ue4m3_to_fp32` as `iq_mmvq` writes it: the value is exact in FP32, so it is built from the bits -
+/// no `ldexpf`, no `exp2f` (this file's `ue4m3f` uses `exp2f`, which is what made the first dp4a attempt slower than
+/// the FP32 loop it replaced).
+__device__ __forceinline__ float ue4m3_half(uint8_t x) {
+    if (x == 0 || x == 0x7F) return 0.0f;
+    const uint32_t e = (x >> 3) & 0xF, m = x & 0x7;
+    return e == 0 ? (float) m * 0.0009765625f : __uint_as_float(((e + 119u) << 23) | (m << 20));
+}
+
+/// llama.cpp's `get_int_from_table_16` (one 16-entry int8 table, four bytes out of four nibble indices), the exact
+/// expression `iq_mmvq` uses: the table's 16 bytes are four 32-bit words, `__byte_perm` picks the low and the high
+/// byte-half, and the index's bit 3 picks between them.
+__device__ __forceinline__ int2 kv_expand(const int q4, const signed char* table) {
+    const uint32_t* t32 = (const uint32_t*) table;
+    const uint32_t sel = 0x32103210u | ((q4 & 0x88888888u) >> 1);
+    uint32_t tmp[2];
+#pragma unroll
+    for (uint32_t i = 0; i < 2; ++i) {
+        const uint32_t sh = 16 * i;
+        const uint32_t lo = __byte_perm(t32[0], t32[1], q4 >> sh);
+        const uint32_t hi = __byte_perm(t32[2], t32[3], q4 >> sh);
+        tmp[i] = __byte_perm(lo, hi, sel >> sh);
+    }
+    return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
+}
+
+/// `sum_q W[o][q] * x[q]` for one lane, the exact chain of `iq_mmvq`'s `vec_dot_nvfp4_q8_1`: two 16-value sub-blocks a
+/// call (`iqs` and `iqs + 2`), four `dp4a`s a pair, `ue4m3 * q8_1 d * int sum` a pair.  The weight decode is
+/// `Split<40>::load`'s (the doubled codebook), and the scale carries the matching 0.5 through `ue4m3_half`.
+struct NvFp4Split {
+    int2 v0[2], v1[2];
+    float sc[2];
+};
+
+__device__ __forceinline__ NvFp4Split nvfp4_load(const NvFp4Blk* __restrict__ w, int kbx, int iqs) {
+    NvFp4Split r;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int iqs0 = iqs + 2 * i, iqs1 = iqs0 + 1, is = iqs0 >> 1;
+        r.v0[i] = kv_expand(__builtin_bit_cast(int, *(const int*) (w[kbx].qs + 4 * iqs0)), kKvFp4);
+        r.v1[i] = kv_expand(__builtin_bit_cast(int, *(const int*) (w[kbx].qs + 4 * iqs1)), kKvFp4);
+        r.sc[i] = ue4m3_half(w[kbx].d[is]);
+    }
+    return r;
+}
+
+__device__ __forceinline__ float nvfp4_apply(const NvFp4Split& r, const Q8_1Blk* __restrict__ bq8_1, int iqs) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int is = (iqs + 2 * i) >> 1;
+        const Q8_1Blk* bq8 = bq8_1 + (is >> 1);
+        const int i8 = (is & 1) << 2;
+        int sumi = STRATA_DP4A(r.v0[i].x, *(const int*) (bq8->qs + 4 * (i8 + 0)), 0);
+        sumi = STRATA_DP4A(r.v0[i].y, *(const int*) (bq8->qs + 4 * (i8 + 2)), sumi);
+        sumi = STRATA_DP4A(r.v1[i].x, *(const int*) (bq8->qs + 4 * (i8 + 1)), sumi);
+        sumi = STRATA_DP4A(r.v1[i].y, *(const int*) (bq8->qs + 4 * (i8 + 3)), sumi);
+        sum += r.sc[i] * __low2float(*reinterpret_cast<const half2*>(&bq8->d)) * (float) sumi;
+    }
+    return sum;
+}
+
+/// One lane's share of a row: the block walk of `iq_mmvq`'s `row_dot<40>` - `n_in / 64` blocks, `ipb = 2` dots a block,
+/// `step = 4` ints a dot, strided over the lane - with the decode-once split above (one weight decode, one apply).
+__device__ __forceinline__ float row_dot_nvfp4(const NvFp4Blk* __restrict__ row, const Q8_1Blk* __restrict__ xq,
+                                               int n_in, int lane) {
+    const int nb = n_in / 64;              // blocks
+    const int nk = nb * 2;                 // (block, dot) pairs: iq_mmvq's ipb = 2 for type 40
+    float s = 0.0f;
+    for (int k = lane; k < nk; k += 32) {
+        const int kbx = k >> 1, iqs = 4 * (k & 1);
+        const NvFp4Split r = nvfp4_load(row, kbx, iqs);
+        s += nvfp4_apply(r, xq + kbx * 2, iqs);
+    }
+    return s;
+}
+
+/// gate/up rows for every job, the dp4a form of `moe_gu_kernel` (same scale fold, before the activation)
+__global__ void moe_gu_q8_kernel(const unsigned char* __restrict__ gu, int row_bytes_gu, size_t expert_stride,
+                                 int n_in, const float* __restrict__ s_gu, const ExpertJob* __restrict__ jobs,
+                                 int n_jobs, int n_out, const Q8_1Blk* __restrict__ xq, float* __restrict__ g) {
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int jb = blockIdx.y;
+    if (jb >= n_jobs) return;
+    const int row = blockIdx.x * kRowsPerBlock + warp;
+    if (row >= n_out) return;
+    const ExpertJob job = jobs[jb];
+    const NvFp4Blk* src = (const NvFp4Blk*) (gu + (size_t) job.expert * expert_stride + (size_t) row * row_bytes_gu);
+    float acc = warp_sum(row_dot_nvfp4(src, xq, n_in, lane));
+    if (lane == 0) {
+        float v = acc;
+        if (s_gu) v *= s_gu[job.expert];
+        g[(size_t) jb * n_out + row] = v;
+    }
+}
+
+/// down rows for every job, the dp4a form of `moe_down_kernel`; `aq` is the Situ output already quantized, one row a job
+__global__ void moe_down_q8_kernel(const unsigned char* __restrict__ dn, int row_bytes_dn, size_t expert_stride,
+                                   int n_out, const float* __restrict__ s_dn, const ExpertJob* __restrict__ jobs,
+                                   int n_jobs, int n_in, const Q8_1Blk* __restrict__ aq, float* __restrict__ parts) {
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int jb = blockIdx.y;
+    if (jb >= n_jobs) return;
+    const int row = blockIdx.x * kRowsPerBlock + warp;
+    if (row >= n_out) return;
+    const ExpertJob job = jobs[jb];
+    const NvFp4Blk* src = (const NvFp4Blk*) (dn + (size_t) job.expert * expert_stride + (size_t) row * row_bytes_dn);
+    const Q8_1Blk* a = aq + (size_t) jb * (n_in / 32);
+    float acc = warp_sum(row_dot_nvfp4(src, a, n_in, lane));
+    if (lane == 0) {
+        float v = acc;
+        if (s_dn) v *= s_dn[job.expert];
+        parts[(size_t) job.dst * n_out + row] = v;
+    }
+}
+
+}  // namespace
+
+void moe_experts_jobs_q8(int gu_type, int dn_type, const void* gu_w, const void* dn_w, size_t gu_stride,
+                         size_t dn_stride, const float* s_gu, const float* s_dn, const ExpertJob* jobs, int n_jobs,
+                         const float* x, int ncols, float* parts, void* x_q8_1, void* h_q8_1, void* stream) {
+    if (n_jobs <= 0) return;
+    constexpr int gu_in = NE, dn_in = NFF;   // 2,304 and 1,152: both multiples of 128
+    if (gu_type != 40 || dn_type != 40 || ncols != 1) {
+        std::fprintf(stderr, "ink2: moe_experts_jobs_q8 is the NVFP4 one-column path (types %d/%d, ncols %d)\n", gu_type,
+                     dn_type, ncols);
+        std::exit(1);
+    }
+    static_assert(gu_in % 128 == 0 && dn_in % 128 == 0, "the dp4a dot walks 128 values an iteration");
+    const size_t gu_rb = row_bytes(gu_type, gu_in), dn_rb = row_bytes(dn_type, dn_in);
+    Q8_1Blk* xq = (Q8_1Blk*) x_q8_1;
+    Q8_1Blk* aq = (Q8_1Blk*) h_q8_1;
+    size_t cap = 0;
+    float* scratch = moe_scratch(&cap, (size_t) n_jobs * (2 * NFF + NFF));
+    float* g = scratch;
+    float* act = scratch + (size_t) n_jobs * 2 * NFF;
+    const dim3 gu_grid((2 * NFF + kRowsPerBlock - 1) / kRowsPerBlock, (unsigned) n_jobs);
+    const dim3 n_grid((NFF + 255) / 256, (unsigned) n_jobs);
+    const dim3 dn_grid((NE + kRowsPerBlock - 1) / kRowsPerBlock, (unsigned) n_jobs);
+    // the hidden, quantized ONCE for every job of the layer (they all read the same column)
+    quantize_q8_1(x, xq, gu_in, 1, stream);
+    ink2_launch();
+    moe_gu_q8_kernel<<<gu_grid, 32 * kRowsPerBlock, 0, (cudaStream_t) stream>>>(
+        (const unsigned char*) gu_w, (int) gu_rb, gu_stride, gu_in, s_gu, jobs, n_jobs, 2 * NFF, xq, g);
+    ink2_launch();
+    situ_kernel<<<n_grid, 256, 0, (cudaStream_t) stream>>>(g, act, n_jobs, NFF);
+    // and its own q8_1 image for the down product: the down weight's activation contract
+    quantize_q8_1(act, aq, dn_in, n_jobs, stream);
+    ink2_launch();
+    moe_down_q8_kernel<<<dn_grid, 32 * kRowsPerBlock, 0, (cudaStream_t) stream>>>(
+        (const unsigned char*) dn_w, (int) dn_rb, dn_stride, NE, s_dn, jobs, n_jobs, dn_in, aq, parts);
+    ink2_launch();
+}
 void moe_build_jobs(const int32_t* ids, const float* weights, int ncols, int topk, ExpertJob* jobs, void* stream) {
     const int n = ncols * topk;
     ink2_launch();

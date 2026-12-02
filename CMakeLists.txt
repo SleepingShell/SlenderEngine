@@ -969,6 +969,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # module that owns the store (strata_memory) is linked here.  The dependency goes one way (a model calls the store;
   # the store knows no model), and strata_memory does not depend on this target, so there is no cycle.
   target_link_libraries(strata_inkling2 PUBLIC strata_memory)
+  # MR-7c P7a: the decode's dp4a products are the build's EXISTING public kernels - `iq_mmvq` (NVFP4) and
+  # `native_mmvq` (Q8_0 / Q5_0 / K-quants / IQ4_XS), both in strata_kernels.  The dependency goes one way (a model calls
+  # the kernels; strata_kernels knows no model and does not depend on this target), so there is no cycle - the same
+  # shape as the strata_prefill link below.
+  target_link_libraries(strata_inkling2 PUBLIC strata_kernels)
   # MR-7b.2 P1a: the prompt path's batched products go through strata::prefill::Gemm (cuBLAS, BF16 in / FP32 out), so a
   # prefill chunk is a handful of tensor-core GEMMs instead of T GEMVs a weight.  That brings cuBLAS in through
   # strata_prefill's PUBLIC link (${_strata_gpu_blas_target}); strata_prefill does not depend on this target, so there

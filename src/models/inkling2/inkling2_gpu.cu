@@ -49,6 +49,7 @@
 #include "memory/paged_sparse_kv.hpp"
 
 #include <strata/prefill/gemm.hpp>
+#include <strata/prefill/moe_mmq.hpp>
 
 namespace strata::ink2gpu {
 namespace {
@@ -94,6 +95,28 @@ int64_t prefill_tile_bytes(int max_cols) {
            + kPfWsBytes;
 }
 
+/// MR-7c P7a Part 2b: the fused MMQ prefill's scratch, at `max_cols` (the same expression `mmq_open` allocates).
+///
+/// `rows` is `max_cols * TOPK` - one row a (token, expert) job - and the padded image adds `max_cols` rows of slack for
+/// the last bucket's tile.  The packing (`mmq_src`) and the dense product (`mmq_dense`) are what make this expensive at
+/// a wide chunk, and they are why the reservation has to be taken before the experts are placed.
+int64_t mmq_scratch_bytes(int max_cols, bool dense) {
+    const int64_t c = std::max(1, max_cols);
+    const int64_t rows = c * TOPK + c;                                   // + the tile slack
+    const int64_t xq = std::max<int64_t>((int64_t) strata::prefill::mmq::q8_bytes(rows, NE),
+                                         (int64_t) strata::prefill::mmq::q8_bytes(c, kPfMaxK));
+    return xq
+           + rows * 2 * NFF * 4                     // mmq_gu
+           + rows * NFF * 4                         // mmq_h
+           + (int64_t) strata::prefill::mmq::q8_bytes(rows, NFF)   // mmq_hq
+           + rows * NE * 4                          // mmq_dn
+           + (int64_t) (NEXP + 1) * 4               // mmq_bounds
+           + (int64_t) (c * TOPK) * 4               // mmq_ids
+           + (int64_t) 4 * NEXP * 4                 // mmq_tails
+           + c * TOPK * NE * 4                      // mmq_src (the routed path's packing)
+           + (dense ? c * kPfMaxRows * 4 : 0);      // mmq_dense (only the opt-in dense path uses it)
+}
+
 
 
 /// The widest activation chunk.  512 columns is 205 MiB of workspace at this model's buffer list, which fits the
@@ -123,21 +146,23 @@ struct Dev {
     size_t n = 0;
     cudaStream_t stream = nullptr;
 
-    void* raw(size_t bytes) {
+    void* raw(size_t bytes, const char* who = "?") {
         if (bytes > n) {
             if (p) {
                 if (stream) CK(cudaStreamSynchronize(stream));
                 cudaFree(p);
             }
             if (cudaMalloc(&p, bytes) != cudaSuccess) {
-                std::fprintf(stderr, "ink2gpu: device allocation of %.1f MiB failed\n", bytes / 1048576.0);
+                size_t famt = 0, famt_total = 0;
+                cudaMemGetInfo(&famt, &famt_total);
+                std::fprintf(stderr, "ink2gpu: %s: %zu bytes failed (%zu MiB free)\n", who, bytes, famt >> 20);
                 std::exit(1);
             }
             n = bytes;
         }
         return p;
     }
-    float* f(size_t floats) { return (float*) raw(floats * sizeof(float)); }
+    float* f(size_t floats, const char* who = "f") { return (float*) raw(floats * sizeof(float), who); }
     void release() {
         if (p) {
             if (stream) cudaStreamSynchronize(stream);
@@ -197,6 +222,24 @@ struct Block {
 };
 
 /// the working set of one application, all column-per-token
+///
+/// **MR-7c P7a: two of these buffers are ALIASED into one region.**  `split_work` used to lay every buffer out end to
+/// end, so the workspace was the sum of all of them - 1,072 MiB at a 2,048-column chunk, which is 769 MiB more than the
+/// 512-column chunk and is what stopped a wider chunk from fitting beside the resident experts on a 16 GB card.
+///
+/// The buffers divide into two sets that are never live at the same time, because the attention block ends before the
+/// FFN's routed experts start being written:
+///
+///   * **attention-only** (dead once `apply` has read `w.wo`): `proj`, `proj2`, `attn`, `gate`, `k`, `v`, `xk`, `xv`,
+///     `r`, `dyn`, `sink`, `wo`, `post`, `cat`, `g64`, `gain`, `forget`, `tmp`
+///   * **FFN/MoE-only** (first written by `ffn_inp`/`cur2`/`router`/`parts`): `ffn_inp`, `cur2`, `router`, `moe`,
+///     `ffn_out`, `res`, `parts`
+///
+/// `cur`, `inp_sa`, `inputs`, `msg`, `msg_in`, `xi` and `q4` span both (the residual, the depth bank, the norms, the
+/// control block's input and the message queries) and stay their own allocations.  The union is taken large enough for
+/// either set, so the second one starts at the same `base` - see `Work::alias_floats`.  Every accessor keeps its own
+/// name, so no kernel call site changes; the gate proves the reuse is safe by comparing a width at which both sets
+/// fit against the un-aliased layout.
 struct Work {
     float* cur;
     float* inp_sa;
@@ -206,48 +249,80 @@ struct Work {
     float* xi;
     float* proj;
     float* proj2;
-    float* attn;
-    float* gate;
-    float* k;
-    float* v;
-    float* xk;
-    float* xv;
-    float* r;
-    float* dyn;
-    float* sink;
-    float* wo;
-    float* post;
-    float* ffn_inp;
-    float* cur2;
-    float* router;
-    float* moe;
-    float* ffn_out;
-    float* res;
+    float* attn;      ///< attention-only set: aliased
+    float* gate;      ///< attention-only set: aliased
+    float* k;         ///< attention-only set: aliased
+    float* v;         ///< attention-only set: aliased
+    float* xk;        ///< attention-only set: aliased
+    float* xv;        ///< attention-only set: aliased
+    float* r;         ///< attention-only set: aliased
+    float* dyn;       ///< attention-only set: aliased
+    float* sink;      ///< attention-only set: aliased
+    float* wo;        ///< attention-only set: aliased
+    float* post;      ///< attention-only set: aliased
+    float* ffn_inp;   ///< FFN/MoE-only set: aliased
+    float* cur2;      ///< FFN/MoE-only set: aliased
+    float* router;    ///< FFN/MoE-only set: aliased
+    float* moe;       ///< FFN/MoE-only set: aliased
+    float* ffn_out;   ///< FFN/MoE-only set: aliased
+    float* res;       ///< FFN/MoE-only set: aliased
     float* cat;
     float* g64;
     float* gain;
     float* forget;
     float* tmp;
     float* q4;
-    float* parts;
+    float* parts;     ///< FFN/MoE-only set: aliased
     int32_t* ids;
     float* weights;
     float* logits;
 };
 
+/// floats of the attention-only set at `c` columns (the alias region's first half)
+///
+/// **Only buffers the FFN phase provably no longer reads.**  `tmp`, `cat`, `g64`, `gain` and `forget` are NOT here even
+/// though the attention phase is what mainly uses them: `control_into` runs again for the FFN's own control block
+/// (`j = 3`) and touches all five, so they must not share bytes with `ffn_inp`/`cur2`/`router`/`parts`/`moe`.  Putting
+/// them in the aliased half is exactly the bug a first version had (the FFN's control block wrote `tmp` over the live
+/// `cur2`, a KL of 4e-5 on the logits that the aliasing gate caught).
+int attn_only_floats(int c) {
+    return 2 * 3072 * c                   // proj, proj2
+           + 2 * (NHEADS * HD) * c        // attn, gate
+           + 4 * KVROW * c                // k, v, xk, xv
+           + (NHEADS * RELLEN) * c        // r
+           + (NCONV * NKVH) * c           // dyn
+           + NHEADS * c                   // sink
+           + NE * c                       // wo
+           + NE * c                       // post
+           + TOPK * NE * c;               // parts: the ATTENTION region's tail (see split_work)
+}
+int moe_only_floats(int c) {
+    return 5 * NE * c                     // ffn_inp, cur2, moe, ffn_out, res
+           + NEXP * c;                    // router
+}
+/// the per-job path's `parts` - one row a (token, expert) job.  It is the LAST member of the FFN region and its block is
+/// the region's tail, so a stale write can only land past it, never on another live buffer.
+///
+/// **Why it is not its own allocation any more.**  At the 512-column default a separate `parts` cost 37.7 MiB, and that
+/// was exactly the gap between a `STRATA_INK2_CPU_MOE=1` run (which needs 1.6 GiB of host-pinned experts and the arena
+/// the budget has to leave room for) succeeding and failing.  The bytes it needs are already free inside the FFN region:
+/// it is written and read entirely inside `moe_apply`, i.e. after `router` has been read and before `ffn_out`/`res` are
+/// written, so it may succeed `res` contiguously, which is what this does.  The alias gate proves the layout exact
+/// (byte-identical against `STRATA_INK2_NO_WORK_ALIAS=1`).
+
+/// the workspace one application needs
 int work_floats(int c) {
-    return 4 * NE * c                 // cur, inp_sa, msg_in, tmp
-           + 3 * NE * c               // inputs
-           + 4 * NE * c               // msg
+    return 5 * NE * c                 // cur, inp_sa, inputs (3 columns)
            + 3 * NE * c               // xi
-           + 2 * 3072 * c             // proj, proj2
-           + 2 * (NHEADS * HD) * c    // attn, gate
-           + 4 * KVROW * c            // k, v, xk, xv
-           + (NHEADS * RELLEN) * c + (NCONV * NKVH) * c + NHEADS * c
-           + 4 * NE * c               // wo, post, ffn_inp, cur2
-           + NEXP * c + NE * c + NE * c + NE * c   // router, moe, ffn_out, res
-           + 2 * NE * c + 64 * c + 2 * NE * c      // cat, g64, gain, forget
-           + 4 * NE + TOPK * NE * c + 2 * TOPK * c + N_VOCAB_UNPADDED + 256;
+           + 4 * NE * c               // msg (msg_in is msg + 3*NE*c: no separate buffer)
+           + 2 * NE * c               // the control block's own two, never aliased: gain, forget
+           + 2 * NE * c               // cat, and g64 folded into its tail... kept separate below
+           + 64 * c                   // g64
+           + NE * c                   // tmp (the FFN control block's, also never aliased)
+           + 4 * NE                     // q4
+           + 2 * TOPK * c             // ids, weights
+           + N_VOCAB_UNPADDED + 256   // logits
+           + std::max(attn_only_floats(c), moe_only_floats(c));
 }
 
 Work split_work(float* base, int c) {
@@ -261,34 +336,55 @@ Work split_work(float* base, int c) {
     w.inp_sa = take(NE * c);
     w.inputs = take(3 * NE * c);
     w.msg = take(4 * NE * c);
-    w.msg_in = take(NE * c);
+    w.msg_in = w.msg + (size_t) 3 * NE * c;
+    // `xi` is its OWN buffer, not a window into `inputs`: the control block's `rmsplain_into` reads `inputs` again
+    // after the norms (its `cat` is built from `cur`/`msg`, but the per-slot norms of `inputs` feed `xi`, and the
+    // `msg_on` branch re-reads `inputs` for the second and third slots).
     w.xi = take(3 * NE * c);
-    w.proj = take(3072 * c);
-    w.proj2 = take(3072 * c);
-    w.attn = take(NHEADS * HD * c);
-    w.gate = take(NHEADS * HD * c);
-    w.k = take(KVROW * c);
-    w.v = take(KVROW * c);
-    w.xk = take(KVROW * c);
-    w.xv = take(KVROW * c);
-    w.r = take(NHEADS * RELLEN * c);
-    w.dyn = take(NCONV * NKVH * c);
-    w.sink = take(NHEADS * c);
-    w.wo = take(NE * c);
-    w.post = take(NE * c);
-    w.ffn_inp = take(NE * c);
-    w.cur2 = take(NE * c);
-    w.router = take(NEXP * c);
-    w.moe = take(NE * c);
-    w.ffn_out = take(NE * c);
-    w.res = take(NE * c);
+    // ---- the alias region: two sets, the same base ----
+    float* alias = base;
+    size_t alias_len = std::max(attn_only_floats(c), moe_only_floats(c));
+    if (std::getenv("STRATA_INK2_NO_WORK_ALIAS") != nullptr) alias_len = attn_only_floats(c) + moe_only_floats(c);
+    base += alias_len;
+    float* a = alias;
+    w.proj = a;     a += 3072 * c;
+    w.proj2 = a;    a += 3072 * c;
+    w.attn = a;     a += NHEADS * HD * c;
+    w.gate = a;     a += NHEADS * HD * c;
+    w.k = a;        a += KVROW * c;
+    w.v = a;        a += KVROW * c;
+    w.xk = a;       a += KVROW * c;
+    w.xv = a;       a += KVROW * c;
+    w.r = a;        a += NHEADS * RELLEN * c;
+    w.dyn = a;      a += NCONV * NKVH * c;
+    w.sink = a;     a += NHEADS * c;
+    w.wo = a;       a += NE * c;
+    w.post = a;     a += NE * c;
+    // `parts` goes in the ATTENTION region's tail, which is the only safe home for it: it must not overlap any FFN
+    // buffer (a pinned layer's staged sub-batches write `parts + t0 * TOPK * NE` across the whole block, and the FFN
+    // region's `moe` sits inside that span), and by the time `moe_apply` first touches it every attention buffer above
+    // is dead - the post-conv has read `wo` and `post` has been copied into `ffn_inp`.
+    w.parts = a;    a += TOPK * NE * c;
+    // The FFN/MoE set starts over at the SAME base.  Its live range begins at the FFN's `mix_states`, by which point
+    // every buffer above has been consumed: `post` was copied into `ffn_inp` (at the same address) and `wo` has been
+    // read by the post-conv.  Its own first writes are `ffn_inp`, then `cur2`, `router`, `parts` and `moe`.
+    float* m = alias;
+    if (std::getenv("STRATA_INK2_NO_WORK_ALIAS") != nullptr) m += attn_only_floats(c);
+    w.ffn_inp = m;  m += NE * c;
+    w.cur2 = m;     m += NE * c;
+    w.router = m;   m += NEXP * c;
+    w.moe = m;      m += NE * c;
+    w.ffn_out = m;  m += NE * c;
+    w.res = m;      m += NE * c;
+    // ---- the rest, its own allocation ----
+    // The control block's five, which BOTH phases touch (`control_into` runs for the attention block's j = 0..2 and
+    // again for the FFN's j = 3), so they can never share bytes with either aliased set.
     w.cat = take(2 * NE * c);
     w.g64 = take(64 * c);
     w.gain = take(NE * c);
     w.forget = take(NE * c);
     w.tmp = take(NE * c);
     w.q4 = take(4 * NE);
-    w.parts = take(TOPK * NE * c);   // MR-7b: one row a (token, expert) job, so a chunk's worth
     w.ids = (int32_t*) take(TOPK * c);
     w.weights = take(TOPK * c);
     w.logits = take(N_VOCAB_UNPADDED);
@@ -770,6 +866,48 @@ struct GpuModel::Impl {
     bool gemm_rows(int ggml_type, const void* w, const float* x, float* y, int n_in, int n_out, int ncols);
     bool prefill_tiles_ok() const { return pf_w != nullptr && pf_x != nullptr && pf_y != nullptr; }
 
+    // -------------------------------------------------------------------------------------------------------------
+    // MR-7c P7a: the decode's dense projection, on the dp4a dot when the weight type and width allow it.
+    //
+    // `gemv_f32` is arithmetic-bound on an Inkling 2 weight: 4-5 bits a value, and the FP32 unpack costs a UE4M3
+    // decode, an E2M1 lookup and a multiply-add each.  `gemv_q8` (ink2_kernels.cu) runs the SAME product over
+    // llama.cpp's q8_1 blocks through the build's existing `iq_mmvq` / `native_mmvq`, so this routes a projection
+    // there whenever `gemv_q8_supported(type, n_in)` says both sides cover it, and keeps the exact `gemv_f32`
+    // otherwise.  The activation is quantized ONCE per input buffer (`q8_apply`) and reused by every projection that
+    // reads that buffer, which is why `mx` is threaded through the layer instead of quantized per call.
+    //
+    // The opt-out is `STRATA_INK2_NO_MMVQ=1` (the Q-STD oracle: every projection back on the exact FP32 GEMV on the
+    // same binary), and `STRATA_INK2_ACC_DOUBLE=1` also forces it, because a dp4a chain is FP32 by construction and
+    // could not reproduce the host's `double` accumulator.
+    // -------------------------------------------------------------------------------------------------------------
+    bool mmvq_on = true;                 ///< STRATA_INK2_NO_MMVQ=1: the exact FP32 GEMV everywhere (the P7a oracle)
+    /// The q8_1 image of one activation buffer, quantized once per `apply` (a graph records that one kernel an
+    /// application, so a replay re-quantizes the live data - the host decision is the same at capture and eagerly).
+    struct Q8Slot {
+        const float* x = nullptr;
+        int n_in = 0;
+        int ncols = 0;
+        void* q = nullptr;
+        uint64_t epoch = 0;
+    };
+    static constexpr int kQ8Slots = 8;
+    Q8Slot q8_slot[kQ8Slots];
+    uint64_t q8_epoch = 0;
+    int q8_next = 0;
+    Dev d_q8;                            ///< kQ8Slots x the widest slot's q8_1 bytes, bought at open
+    size_t q8_bytes_cap = 0;             ///< the bytes `d_q8` holds (never allocated inside a capture)
+    /// MR-7c P7a: the routed experts' dp4a halves - the hidden's q8_1 image (one block a 32 values of NE) and every
+    /// job's Situ output quantized (n_jobs x NFF/32 blocks).
+    void* d_moe_xq = nullptr;
+    void* d_moe_hq = nullptr;
+    /// A new epoch: the buffers' contents change here, so every cached image is stale.
+    void q8_new_epoch() { ++q8_epoch; q8_next = 0; }
+    /// The q8_1 image of `x` for this epoch, quantized on first use and cached across the projections that read it.
+    const void* q8_apply(const float* x, int n_in, int ncols);
+    /// `y[c][o] = W[o] . x[c]`, the decode's projection: dp4a when the type, width and switches allow it, the exact
+    /// `gemv_f32` otherwise.  A dispatch failure falls back to the GEMV rather than aborting a step.
+    void gemv_decode(int ggml_type, const void* w, const float* x, float* y, int n_in, int n_out, int ncols);
+
     /// MR-7b.2 P1b: the grouped Top-8 Situ MoE.  One expert's bucket walked as a dense FFN on BF16 tensor cores.
     bool moe_grouped(const Block& b, int ncols);
     /// One expert's bucket, the exact seven steps (gather, gu dequant, GEMM, Situ, dn dequant, GEMM, scatter).
@@ -780,6 +918,57 @@ struct GpuModel::Impl {
     bool moe_grouped_alloc();
     /// MR-7b.2 P3b: the mapped doorbell block, the pinned layers' descriptors and the AVX2 pool, once at open.
     bool cpu_moe_open();
+
+    // -------------------------------------------------------------------------------------------------------------
+    // MR-7c P7a Part 2b: the fused MMQ prefill.
+    //
+    // The BF16 prompt path dequantizes each expert's pair to BF16 and runs two cuBLAS GEMMs - 6,144 `dequant_bf16_mat`
+    // calls a 2,048-column chunk (one a projection of a bucket), plus 2 x 128 x (chunks / 32) of them for the routed
+    // experts.  `strata::prefill::mmq::Context::run` multiplies the weights where they lie (int8 tensor cores, q8_1
+    // activations) - one call an expert group an product - so the dequantize and its bandwidth leave the chunk.
+    //
+    // What it costs: the activations are rounded to q8_1 (the W4A8 form, `moe_mmq.hpp`'s default), which is NOT the
+    // BF16 path's rounding.  `STRATA_INK2_NO_MMQ_PREFILL=1` keeps the BF16 path on the same binary as the Q-STD oracle,
+    // and `STRATA_PREFILL_NVFP4=w4a4` (sm_12x) selects Blackwell's FP4 x FP4 MMA for the benchmark comparison.
+    //
+    // The plan's shape: quantize `work.cur2` once a layer, then ONE `run` across every active expert for gate/up, the
+    // exact Situ (beta 4, lb 25) with the per-expert `s_gu` folded in, ONE `run` for down, and a weighted scatter-add
+    // with `s_dn`.  The per-expert scales stay on the device (`scale_gu_rows` / `scale_down_rows`, the API that already
+    // exists for exactly this), so nothing here reads one on the host.
+    // -------------------------------------------------------------------------------------------------------------
+    bool mmq_prefill = false;            ///< STRATA_INK2_NO_MMQ_PREFILL=1 turns it off (the BF16 oracle)
+    bool mmq_dense_on = false;           ///< STRATA_INK2_MMQ_DENSE=1: the dense chunk projections on MMQ too (opt-in)
+    std::unique_ptr<strata::prefill::mmq::Context> mmq_ctx;
+    /// The scratch a fused prefill needs, allocated once at open for the widest chunk:
+    ///   `mmq_xq`   the layer's q8_1 activation image, `q8_bytes(total_rows, w_cols)` (row padded to 512)
+    ///   `mmq_gu`   the gate/up product, [rows][2*NFF] FP32
+    ///   `mmq_h`    the Situ output, [rows][NFF] FP32 (the down product's input)
+    ///   `mmq_hq`   the q8_1 image of `mmq_h`
+    ///   `mmq_dn`   the down product, [rows][NE] FP32
+    ///   `mmq_bounds` [NEXP+1] int32: every expert's row range, and `mmq_ids` [rows] int32: the identity row map
+    ///   `mmq_tails`  [NEXP][4] float: {s_gate, s_up, s_down, 0} an expert, gathered on the device once a layer
+    void* mmq_xq = nullptr;
+    float* mmq_gu = nullptr;
+    float* mmq_h = nullptr;
+    void* mmq_hq = nullptr;
+    float* mmq_dn = nullptr;
+    int32_t* mmq_bounds = nullptr;
+    int32_t* mmq_ids = nullptr;
+    int32_t* pf_by_tok = nullptr;        ///< [max_cols * TOPK] device: token t's router ranks -> its rows in `mmq_dn`
+    std::vector<int32_t> pf_by_tok_h;    ///< the host mirror of `pf_by_tok`
+    std::vector<float> pf_by_tokw;       ///< the same token/rank order's router weights (host)
+    float* mmq_tails = nullptr;
+    float* mmq_src = nullptr;            ///< [max_cols * kPfMaxK] the row-major packing of one chunk's activations
+    float* mmq_dense = nullptr;          ///< [max_cols * kPfMaxRows] a dense product in MMQ's row-major order
+    int64_t mmq_src_cap = 0;
+    int64_t mmq_rows_cap = 0;            ///< rows the buffers above hold
+    std::vector<int32_t> h_bounds;       ///< the host mirror of `mmq_bounds` (NEXP + 1 entries, never inside a chunk)
+    std::vector<int32_t> h_bounds2;      ///< the same for ONE dense matrix (2 entries)
+    bool mmq_open();
+    /// One fused expert group: `n` experts' gate/up + Situ + down into `work.moe`, the router weights folded in.
+    bool moe_mmq_group(const Block& b, int ncols);
+    /// The dense projections of a chunk on MMQ (`q`/`k`/`v`/`rel`/`sink`/`gate`/`out`/`router` and the control block).
+    bool mmq_rows(int ggml_type, const void* w, const float* x, float* y, int n_in, int n_out, int ncols);
 
     // -------------------------------------------------------------------------------------------------------------
     // MR-7b.2 P3a: the decode step's CUDA graphs.
@@ -902,6 +1091,7 @@ struct GpuModel::Impl {
 bool GpuModel::Impl::gemm_rows(int ggml_type, const void* w, const float* x, float* y, int n_in, int n_out, int ncols) {
     if (gemv_prefill || gemm_failed || ncols < kPfGemmCols) return false;
     if (!prefill_tiles_ok() || n_in <= 0 || n_out <= 0) return false;
+    if (mmq_rows(ggml_type, w, x, y, n_in, n_out, ncols)) return true;
     if (n_in > kPfMaxK || n_out > kPfMaxRows || ncols > work_cols) return false;
     if ((int64_t) n_out * n_in > kPfWElems) return false;
     // the weight tile is per chunk: dequantized again for every projection (it is one pass over the bytes the GEMM then
@@ -912,6 +1102,201 @@ bool GpuModel::Impl::gemm_rows(int ggml_type, const void* w, const float* x, flo
     // The product is [ncols][n_out] and the caller's `y` is column-per-token with exactly `n_out` rows a column, so the
     // two layouts are the same bytes in the same order: one contiguous copy, no pitch arithmetic.
     CK(cudaMemcpyAsync(y, pf_y, sizeof(float) * (size_t) ncols * (size_t) n_out, cudaMemcpyDeviceToDevice, stream));
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// MR-7c P7a: the decode's dense projection on the dp4a dot.
+//
+// One slot per distinct input buffer, keyed by (pointer, n_in) and cleared at the start of every `apply`, so a buffer
+// read by several projections (xi by q/k/v/rel/sink/gate, cur2 by the router) is quantized once and not once a
+// projection.  The slot's bytes are a permanent device buffer: the quantization is one kernel inside the captured
+// body or on the eager path, so a graph replay re-quantizes the LIVE data and nothing here reads the host.
+// ---------------------------------------------------------------------------------------------------------------
+const void* GpuModel::Impl::q8_apply(const float* x, int n_in, int ncols) {
+    for (int i = 0; i < kQ8Slots; ++i) {
+        Q8Slot& s = q8_slot[i];
+        if (s.epoch == q8_epoch && s.q != nullptr && s.x == x && s.n_in == n_in && s.ncols == ncols) return s.q;
+    }
+    const size_t bytes = q8_1_bytes(n_in, ncols);
+    if (bytes == 0 || n_in <= 0 || ncols <= 0) return nullptr;
+    const size_t stride = (bytes + 127) / 128 * 128;   // 16-byte aligned slots, so each quantize is aligned
+    if (stride == 0) return nullptr;
+    // **The buffer is bought at OPEN, never here.**  A decode's `apply` runs inside a CUDA graph capture, where a
+    // `cudaMalloc` is illegal (it turned into a 27 KiB allocation failure with 616 MiB free, and every later launch
+    // then saw a sticky context error).  `q8_bytes_cap` is the widest a slot can ever be, so this is a pure test.
+    if (stride * (size_t) kQ8Slots > q8_bytes_cap) return nullptr;
+    if (q8_next >= kQ8Slots) return nullptr;   // more distinct buffers than slots in one application: stay exact
+    Q8Slot& s = q8_slot[q8_next++];
+    s.x = x;
+    s.n_in = n_in;
+    s.ncols = ncols;
+    s.q = (uint8_t*) d_q8.p + stride * (size_t) (q8_next - 1);
+    s.epoch = q8_epoch;
+    quantize_q8_1(x, s.q, n_in, ncols, stream);
+    return s.q;
+}
+
+void GpuModel::Impl::gemv_decode(int ggml_type, const void* w, const float* x, float* y, int n_in, int n_out, int ncols) {
+    if (mmvq_on && ncols >= 1 && ncols <= 8 && gemv_q8_supported(ggml_type, n_in)) {
+        const void* qs = q8_apply(x, n_in, ncols);
+        if (qs != nullptr) {
+            gemv_q8(ggml_type, w, qs, y, n_in, n_out, ncols, stream);
+            return;
+        }
+    }
+    gemv_f32(ggml_type, w, x, y, n_in, n_out, ncols, stream);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// MR-7c P7a Part 2b: the fused MMQ prefill.
+//
+// The BF16 prompt path is a dequantize-a-weight-then-GEMM path: a chunk of `c` columns dequantizes every routed
+// expert's pair it touches to BF16 (`dequant_bf16_mat`, 2 x NFF x NE + NE x NFF values a bucket) and hands it to
+// cuBLAS.  At a 2,048-column chunk that is 6,144 dequantize launches, each writing 7.1 MiB (gate/up) or 5.3 MiB (down)
+// of BF16 that is then read once - and it is why the prompt does not get faster with a wider chunk the way it should.
+//
+// `strata::prefill::mmq::Context::run` reads the expert where it lies: the weights stay in their 4-bit blocks and the
+// activations are rounded to q8_1, multiplied by int8 tensor cores.  ONE call covers every expert of a layer (its `n`,
+// `bounds` walk), so the gate/up product and the down product are two launches a layer wherever the experts live -
+// resident, or read through the pinned arena's UVA alias.
+//
+// Rounding: W4A8 rounds the ACTIVATION to q8_1, not to BF16, so the first token moves.  The Q-STD gate measures it
+// against `STRATA_INK2_NO_MMQ_PREFILL=1` (the BF16 path on the same binary).  `STRATA_PREFILL_NVFP4=w4a4` selects the
+// sm_12x FP4 x FP4 MMA for a speed comparison; it is opt-in and documented as the larger drift.
+//
+// The per-expert scales never touch the host: `mmq_tails` is gathered on the device from the layer's two scale tensors
+// once a layer, `scale_gu_rows` folds {s_gate, s_up} into the product's gate and up halves, and `scale_down_rows` puts
+// s_down on the down product's FP32 output (folding it into `up` would sit the hidden in FP16's subnormals).
+// ---------------------------------------------------------------------------------------------------------------
+namespace {
+
+/// `dst[row][j] = src[j][row]`: a column-per-token block into MMQ's row-major activation form
+__global__ void transpose_cols_kernel(const float* __restrict__ src, float* __restrict__ dst, int n_in, int ncols) {
+    const int c = blockIdx.y;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n_in; i += gridDim.x * blockDim.x)
+        dst[(size_t) c * n_in + i] = src[(size_t) i * ncols + c];
+}
+
+/// the routed experts' form: `dst[row][j] = src[j][tok[row]]` - a column-per-token block into MMQ's row order, one row a
+/// (token, expert) job (a token appears TOPK times, its eight experts' rows all read the same activation column)
+__global__ void gather_cols_kernel(const float* __restrict__ src, const int32_t* __restrict__ tok, float* __restrict__ dst,
+                                   int n_in, int ncols) {
+    const int c = blockIdx.y;
+    const int t = tok[c];
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n_in; i += gridDim.x * blockDim.x)
+        dst[(size_t) c * n_in + i] = src[(size_t) i * ncols + t];
+}
+
+/// `dst[j][row] = src[row][j]`: MMQ's row-major product back into the caller's column-per-token `y`
+__global__ void transpose_rows_kernel(const float* __restrict__ src, float* __restrict__ dst, int n_out, int ncols) {
+    const int r = blockIdx.y;
+    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < n_out; j += gridDim.x * blockDim.x)
+        dst[(size_t) j * ncols + r] = src[(size_t) r * n_out + j];
+}
+
+int gs_blocks(int64_t n) { return (int) ((n + 255) / 256); }
+
+}  // namespace
+
+bool GpuModel::Impl::mmq_rows(int ggml_type, const void* w, const float* x, float* y, int n_in, int n_out, int ncols) {
+    if (!mmq_prefill || !mmq_ctx || ncols < kPfGemmCols || n_in <= 0 || n_out <= 0) return false;
+    if (!mmq_dense_on || mmq_dense == nullptr) return false;
+    if (!strata::prefill::mmq::fits(ggml_type, n_out)) return false;
+    if ((int64_t) ncols > mmq_rows_cap) return false;
+    if ((int64_t) ncols * n_in > mmq_src_cap) return false;
+    // Inkling's activations are COLUMN-per-token (`X[in][token]`); MMQ's `xq` is ROW-major (a token a row), and
+    // `quantize` reads contiguous rows.  So the chunk is packed into that form first: one strided transpose, the same
+    // values the GEMM path's `cast_f32_to_bf16` walks.  (The routed-expert path needs no transpose: its gather kernel
+    // packs token `pf_tok[row]`'s column, and a token appears TOPK times.)
+    transpose_cols_kernel<<<dim3(gs_blocks(n_in), (unsigned) ncols), 256, 0, stream>>>(x, mmq_src, n_in, ncols);
+    strata::prefill::mmq::quantize(mmq_src, nullptr, mmq_xq, ggml_type, n_in, n_in, ncols, stream);
+    h_bounds2.assign(2, 0);
+    h_bounds2[1] = ncols;
+    CK(cudaMemcpyAsync(mmq_bounds, h_bounds2.data(), sizeof(int32_t) * 2, cudaMemcpyHostToDevice, stream));
+    strata::prefill::mmq::Product p;
+    p.w = w;
+    p.type = ggml_type;
+    p.w_rows = n_out;
+    p.w_cols = n_in;
+    p.expert_bytes = strata::prefill::mmq::matrix_bytes(ggml_type, n_out, n_in);
+    p.n = 1;
+    p.xq = mmq_xq;
+    p.bounds = mmq_bounds;
+    p.ids = mmq_ids;
+    p.total_rows = ncols;
+    p.max_rows = ncols;
+    // the product lands row-major ([token][n_out], what MMQ writes), so it goes into the scratch and is packed back
+    // into the caller's column-per-token `y`.  The scratch is sized for the widest dense product (`kPfMaxRows` rows).
+    p.dst = mmq_dense;
+    p.ld_dst = n_out;
+    mmq_ctx->run(p, stream);
+    transpose_rows_kernel<<<dim3(gs_blocks(n_out), (unsigned) ncols), 256, 0, stream>>>(mmq_dense, y, n_out, ncols);
+    return true;
+}
+
+bool GpuModel::Impl::mmq_open() {
+
+    if (!mmq_prefill) return false;
+    if (!strata::prefill::mmq::built()) {
+        std::fprintf(stderr, "ink2gpu: this build has no MMQ prompt kernels; the prompt stays on the BF16 path\n");
+        return false;
+    }
+    // The buffers are bought at the widest chunk, once, so no chunk allocates.
+    const int64_t rows = (int64_t) max_cols * TOPK;
+    // An MMQ launch walks each expert's rows in tiles of up to J rows, so the LAST bucket's final tile reads up to
+    // `max_rows` rows past its end (the next bucket's rows, or past the image for the last expert).  The images are
+    // therefore bought with `max_cols` rows of slack - the same padding llama.cpp's own MUL_MAT_ID copies leave.
+    const int64_t rows_pad = rows + max_cols;
+    // `mmq_xq` holds EITHER the routed path's `rows` rows of NE values, OR a dense projection's `max_cols` rows of up to
+    // `kPfMaxK` values (the control block's `cat` is 2 * NE = 4,608 wide), whichever needs more bytes.
+    const int64_t xq = std::max<int64_t>((int64_t) strata::prefill::mmq::q8_bytes(rows_pad, NE),
+                                        (int64_t) strata::prefill::mmq::q8_bytes(max_cols, kPfMaxK));
+    const int64_t gu = rows_pad * 2 * NFF * 4;
+    const int64_t h = rows_pad * NFF * 4;
+    const int64_t hq = (int64_t) strata::prefill::mmq::q8_bytes(rows_pad, NFF);
+    const int64_t dn = rows_pad * NE * 4;
+    cudaError_t e = cudaMalloc((void**) &mmq_xq, (size_t) xq);
+    if (e == cudaSuccess) e = cudaMalloc((void**) &mmq_gu, (size_t) gu);
+    if (e == cudaSuccess) e = cudaMalloc((void**) &mmq_h, (size_t) h);
+    if (e == cudaSuccess) e = cudaMalloc((void**) &mmq_hq, (size_t) hq);
+    if (e == cudaSuccess) e = cudaMalloc((void**) &mmq_dn, (size_t) dn);
+    if (e == cudaSuccess) e = cudaMalloc((void**) &mmq_bounds, sizeof(int32_t) * (size_t) (NEXP + 1));
+    if (e == cudaSuccess) e = cudaMalloc((void**) &mmq_ids, sizeof(int32_t) * (size_t) rows);
+    if (e == cudaSuccess) e = cudaMalloc((void**) &pf_by_tok, sizeof(int32_t) * (size_t) rows);
+    if (e == cudaSuccess) e = cudaMalloc((void**) &mmq_tails, sizeof(float) * 4 * (size_t) NEXP);
+    // `mmq_src`: the row-major packing of BOTH activation forms - the routed path's `rows` rows of NE values (a
+    // (token, expert) job a row) or a dense projection's `max_cols` rows of up to kPfMaxK values.
+    //
+    // FUNDING.  The BF16 prompt path's activation tile `pf_x` IS this buffer's job: `cast_f32_to_bf16(x, pf_x, ...)`
+    // for a dense product, `gather_rows_f32_to_bf16(work.cur2, ..., pf_x, ...)` for a bucket.  With MMQ owning the
+    // routed experts, the only writer of `pf_x` left is the dense path - so the fused path reuses `pf_x`'s BYTES
+    // (reinterpreting uint16 as float, the packing needs `rows * NE * 4` against the tile's `max_cols * kPfMaxK * 2`;
+    // at the 2,048-column ceiling that is 151 MiB against 18.9 MiB, so the tile is too small and a slice of `pf_y` is
+    // used instead, `pf_y` being the FP32 product tile the dense path also only writes).  The two are never live
+    // together: `mmq_rows` (dense on MMQ) and `gemm_rows` (dense on BF16) cannot both run for one chunk.
+    const int64_t src = std::max<int64_t>((int64_t) rows * NE, (int64_t) max_cols * kPfMaxK) * 4;
+    (void) src;
+    // the dense path's own weights/activations stay in `pf_w`/`pf_x`; the routed path's packing is its own allocation,
+    // sized for the widest job set (a (token, expert) job a row), which is what `mmq_rows_cap` guards.
+    if (e == cudaSuccess) e = cudaMalloc((void**) &mmq_src, (size_t) (rows_pad * NE * 4));
+    // `mmq_dense` is the opt-in dense path's product tile (`STRATA_INK2_MMQ_DENSE=1`): not bought unless it can run.
+    if (e == cudaSuccess && mmq_dense_on)
+        e = cudaMalloc((void**) &mmq_dense, sizeof(float) * (size_t) max_cols * (size_t) kPfMaxRows);
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "ink2gpu: the %.1f MiB MMQ prefill scratch could not be allocated (%s); the prompt stays on "
+                             "the BF16 path\n", (double) (xq + gu + h + hq + dn + rows * NE * 4) / 1048576.0,
+                     cudaGetErrorString(e));
+        return false;
+    }
+    mmq_rows_cap = rows;
+    mmq_src_cap = std::max<int64_t>((int64_t) rows * NE, (int64_t) max_cols * kPfMaxK);
+    mmq_ctx = std::make_unique<strata::prefill::mmq::Context>();
+    strata::prefill::mmq::iota(mmq_ids, rows, stream);
+    std::fprintf(stderr, "ink2gpu: MMQ prefill on: W4A8 (int8 tensor cores + q8_1 activations), one run across all active "
+                         "experts a product; %.1f MiB of scratch for %lld rows (STRATA_INK2_NO_MMQ_PREFILL=1 keeps the "
+                         "BF16 path, STRATA_PREFILL_NVFP4=w4a4 the sm_12x FP4 MMA)\n",
+                 (double) (xq + gu + h + hq + dn) / 1048576.0, (long long) rows);
     return true;
 }
 
@@ -981,6 +1366,22 @@ void GpuModel::Impl::release_all() {
     st_sgu = nullptr;
     if (st_sdn) cudaFree(st_sdn);
     st_sdn = nullptr;
+    if (d_moe_xq) cudaFree(d_moe_xq);
+    d_moe_xq = nullptr;
+    if (d_moe_hq) cudaFree(d_moe_hq);
+    d_moe_hq = nullptr;
+    // MR-7c P7a Part 2b: the fused MMQ prefill's scratch and its context
+    for (void** p : {(void**) &mmq_xq, (void**) &mmq_gu, (void**) &mmq_h, (void**) &mmq_hq, (void**) &mmq_dn,
+                     (void**) &mmq_tails, (void**) &mmq_src, (void**) &mmq_dense}) {
+        if (*p) cudaFree(*p);
+        *p = nullptr;
+    }
+    for (void** p : {(void**) &mmq_bounds, (void**) &mmq_ids, (void**) &pf_by_tok}) {
+        if (*p) cudaFree(*p);
+        *p = nullptr;
+    }
+    mmq_ctx.reset();
+    d_q8.release();
     if (d_pos) cudaFree(d_pos);
     d_pos = nullptr;
     if (d_tok) cudaFree(d_tok);
@@ -1161,7 +1562,10 @@ void GpuModel::Impl::place_experts() {
     // MR-7b.2 P1a: the prompt path's BF16 tiles and cuBLAS workspace, held back here so the placement never spends the
     // VRAM they will need.  With STRATA_INK2_GEMV_PREFILL=1 nothing is allocated and nothing is held back.
     const int64_t tiles = gemv_prefill ? 0 : prefill_tile_bytes(max_cols);
-    const int64_t workspace = work + bank + keep + tiles;
+    // MR-7c P7a Part 2b: the fused MMQ prefill's scratch is bought AFTER the experts are placed, so its bytes have to be
+    // held back here too - otherwise the placement spends them and the chunk's first call is the out-of-VRAM one.
+    const int64_t mmq_scratch = mmq_prefill ? mmq_scratch_bytes(max_cols, mmq_dense_on) : 0;
+    const int64_t workspace = work + bank + keep + tiles + mmq_scratch;
     const int64_t budget = (int64_t) free_now - reserve - ctx - state - workspace;
     if (budget < 0) {
         std::fprintf(stderr, "ink2gpu: no VRAM budget left (%lld MiB free, %lld MiB of reserve + context + state + "
@@ -1215,6 +1619,11 @@ void GpuModel::Impl::place_experts() {
     CK(cudaMalloc(&d_jobs_c, sizeof(ExpertJob) * (size_t) njobs));
     CK(cudaMalloc(&st_sgu, sizeof(float) * (size_t) njobs));
     CK(cudaMalloc(&st_sdn, sizeof(float) * (size_t) njobs));
+    // MR-7c P7a: the decode's dp4a activation images: the hidden (one block a 32 values of NE) and every job's Situ
+    // output, quantized for the down product.  A DECODE is one column, so `njobs` is TOPK (8) here; a wider chunk does
+    // not take this path (the grouped/MMQ prompt paths quantize their own), so the buffer stays 8 rows - 9 KiB.
+    CK(cudaMalloc(&d_moe_xq, q8_1_bytes(NE, 1)));
+    CK(cudaMalloc(&d_moe_hq, q8_1_bytes(NFF, TOPK)));
     // The staging region for a pinned layer: the permanent buffer holds a SUB-BATCH of routed experts, so its size is
     // `tokens * TOPK` expert slices, not one token's.  (Sizing it for TOPK and then writing `nt * TOPK` slices is what
     // made the second sub-batch overwrite the first - the gate/up run crossed into the down region and both came out
@@ -1255,6 +1664,18 @@ void GpuModel::Impl::place_experts() {
     }
     CK(cudaMalloc(&d_pos, sizeof(int32_t)));
     CK(cudaMalloc(&d_tok, sizeof(int32_t) * (size_t) max_cols));
+    // MR-7c P7a: the decode's q8_1 slot buffer, bought HERE (never inside a capture, where a cudaMalloc is illegal).
+    // A slot holds one projection's activation image at a decode's 1 column, and the widest input any dense product of
+    // this model reads is the control block's `cat` (2 * NE = 4,608 values); 8 slots cover `apply`'s distinct buffers.
+    q8_bytes_cap = 0;
+    for (int n_in : {NE, 2 * NE, 64, 3072, KVROW, NHEADS * HD, NHEADS * RELLEN, NEXP, NFF, kPfMaxK}) {
+        const size_t s = (q8_1_bytes(n_in, 1) + 127) / 128 * 128;
+        q8_bytes_cap = std::max(q8_bytes_cap, s);
+    }
+    q8_bytes_cap *= (size_t) kQ8Slots;
+    CK(cudaMalloc(&d_q8.p, q8_bytes_cap));
+    d_q8.n = q8_bytes_cap;
+    d_q8.stream = stream;
 }
 
 /// MR-7b.2 P1a: the prompt path's persistent tiles and cuBLAS handle.  Allocated at open, after the experts are placed
@@ -1356,7 +1777,7 @@ void GpuModel::Impl::reset_state() {
 void GpuModel::Impl::ensure_work(int ncols) {
     if (work_cols == ncols) return;
     const size_t n = (size_t) work_floats(ncols);
-    float* base = d_work.f(n);
+    float* base = d_work.f(n, "d_work");
     CK(cudaMemsetAsync(base, 0, n * sizeof(float), stream));
     work = split_work(base, ncols);
     work_cols = ncols;
@@ -1366,7 +1787,7 @@ void GpuModel::Impl::ensure_work(int ncols) {
 void GpuModel::Impl::ensure_bank(int ncols) {
     if ((int) bank_cols >= ncols) return;
     const size_t per = (size_t) ncols * NE;
-    float* base = d_bank.f(per * (size_t) kMaxBank);
+    float* base = d_bank.f(per * (size_t) kMaxBank, "d_bank");
     CK(cudaMemsetAsync(base, 0, per * (size_t) kMaxBank * sizeof(float), stream));
     bank_cols = (size_t) ncols;
     for (int i = 0; i < kMaxBank; ++i) bank_buf[i] = base + per * (size_t) i;
@@ -1659,11 +2080,11 @@ void GpuModel::Impl::control_into(float* dst, const float* cur, const float* msg
     rmsplain_into(work.cat, 0, 2 * NE, cur, NE, ncols, stream);
     rmsplain_into(work.cat, NE, 2 * NE, msg, NE, ncols, stream);
     if (!gemm_rows(b.ctrl_down[j].type, b.ctrl_down[j].p, work.cat, work.g64, 2 * NE, 64, ncols))
-        gemv_f32(b.ctrl_down[j].type, b.ctrl_down[j].p, work.cat, work.g64, 2 * NE, 64, ncols, stream);
+        gemv_decode(b.ctrl_down[j].type, b.ctrl_down[j].p, work.cat, work.g64, 2 * NE, 64, ncols);
     if (!gemm_rows(b.ctrl_gain[j].type, b.ctrl_gain[j].p, work.g64, work.gain, 64, NE, ncols))
-        gemv_f32(b.ctrl_gain[j].type, b.ctrl_gain[j].p, work.g64, work.gain, 64, NE, ncols, stream);
+        gemv_decode(b.ctrl_gain[j].type, b.ctrl_gain[j].p, work.g64, work.gain, 64, NE, ncols);
     if (!gemm_rows(b.ctrl_forget[j].type, b.ctrl_forget[j].p, work.g64, work.forget, 64, NE, ncols))
-        gemv_f32(b.ctrl_forget[j].type, b.ctrl_forget[j].p, work.g64, work.forget, 64, NE, ncols, stream);
+        gemv_decode(b.ctrl_forget[j].type, b.ctrl_forget[j].p, work.g64, work.forget, 64, NE, ncols);
     control_apply(dst, cur, msg, work.gain, work.forget, NE * ncols, stream);
 }
 
@@ -1716,6 +2137,208 @@ void GpuModel::Impl::moe_expert_rows(int gu_type, int dn_type, const unsigned ch
     gemm.bf16(pf_h, pf_w, pf_y, m, NE, NFF);
     // (5) weighted scatter into the layer's MoE output (distinct token rows, so a plain += is race-free)
     scatter_add_weighted_f32(pf_y, s_dn_dev, tok_idx, tok_w, dst_moe, m, NE, stream);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// MR-7c P7a Part 2b: one layer's routed experts on the fused MMQ.
+//
+// `moe_grouped` above does the same grouping but through BF16: it buckets the tokens by expert, then walks each bucket as
+// a dequantize + cuBLAS pair.  This one keeps the expert in its own blocks and rides ONE `mmq::Context::run` over every
+// expert for gate/up and ONE for down - the per-expert row ranges come from `mmq_bounds`, which the host fills from the
+// router's read-back (the READ-BACK is unavoidable: an expert's bucket order is a host decision, exactly as the BF16
+// path makes it).
+//
+//   1. `mmq_xq`  the chunk's q8_1 activation image, ONE a layer (`quantize`), every expert's rows gathered from it
+//   2. gate/up    ONE `run` over the experts, [rows][2*NFF] FP32
+//   3. `scale_gu_rows`  the per-expert {s_gate, s_up} folded in, on the device
+//   4. the exact Situ (beta 4, lb 25) into `mmq_h` FP32
+//   5. `quantize` of `mmq_h` into `mmq_hq`, one call (the down weight's activation contract)
+//   6. down       ONE `run` over the same experts, [rows][NE] FP32
+//   7. `scale_down_rows` (s_down on the FP32 output) and a weighted scatter into `work.moe`
+// The per-expert scales never touch the host: `tails_gather_kernel` collects them once a layer.  The scatter's `+=` is
+// race-free because a token's eight experts are distinct rows, the argument the BF16 path already makes.
+// ---------------------------------------------------------------------------------------------------------------
+namespace {
+
+/// {s_gate, s_up, s_down, 0} an expert, off the two scale tensors (both DEVICE pointers, either may be null).
+/// `scale_gu_rows` reads `tails[4q + 0]` / `[4q + 1]`, `scale_down_rows` `tails[4q + 2]`; the fourth slot is unused.
+__global__ void tails_gather_kernel(float* __restrict__ tails, const float* __restrict__ s_gu,
+                                    const float* __restrict__ s_dn) {
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= NEXP) return;
+    tails[4 * e + 0] = s_gu != nullptr ? s_gu[e] : 1.0f;
+    tails[4 * e + 1] = s_gu != nullptr ? s_gu[e] : 1.0f;
+    tails[4 * e + 2] = s_dn != nullptr ? s_dn[e] : 1.0f;
+    tails[4 * e + 3] = 0.0f;
+}
+
+/// the exact Situ of `situ_kernel` over a FP32 gate/up product, FP32 out (the down product's quantizer reads floats)
+__global__ void situ_f32_kernel(const float* __restrict__ gu, float* __restrict__ h, int n_jobs, int n_ff) {
+    const int jb = blockIdx.y;
+    const int o = blockIdx.x * blockDim.x + threadIdx.x;
+    if (jb >= n_jobs || o >= n_ff) return;
+    const float gv = gu[(size_t) jb * 2 * n_ff + o];
+    const float uv = gu[(size_t) jb * 2 * n_ff + n_ff + o];
+    h[(size_t) jb * n_ff + o] = SITU_BETA * tanhf(gv / SITU_BETA) * (1.0f / (1.0f + expf(-gv))) *
+                                (SITU_LB * tanhf(uv / SITU_LB));
+}
+
+/// `dst[tok][j] += sum_r y[row(r, tok)][j] * w[row(r, tok)]`: the combine, ONE block a (token, j-tile) so the eight
+/// experts of a token accumulate in a fixed order inside that block.  A plain `+=` from one block a row would race:
+/// a token's eight experts are eight ROWS of `y` that all add into the same `dst[tok]`, and two blocks writing one
+/// address is undefined (that race is what made the first version non-deterministic).
+///
+/// `starts[t]`..`starts[t+1]` are the token's rows in `y`; the kernel walks them in that order, so the sum is the router
+/// rank order the per-job path uses.
+__global__ void scatter_add_rows_kernel(const float* __restrict__ y, const float* __restrict__ w,
+                                        const int32_t* __restrict__ by_tok, float* __restrict__ dst, int ncols,
+                                        int n_embd) {
+    const int t = blockIdx.y;
+    if (t >= ncols) return;
+    float* out = dst + (size_t) t * n_embd;
+    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < n_embd; j += gridDim.x * blockDim.x) {
+        float acc = 0.0f;
+        for (int r = 0; r < TOPK; ++r) {
+            const int row = by_tok[t * TOPK + r];
+            acc += y[(size_t) row * n_embd + j] * w[row];
+        }
+        out[j] += acc;
+    }
+}
+
+}  // namespace
+
+bool GpuModel::Impl::moe_mmq_group(const Block& b, int ncols) {
+    if (!mmq_prefill || !mmq_ctx || ncols < kPfMoeCols) return false;
+    const LayerExperts& L = b.ex;
+    if (L.where == Residency::Missing) return false;
+    // Both products must be types this build's MMQ has an instance for (L20..23 carry Q5_0 / IQ4_NL / IQ4_XS / Q5_K /
+    // Q4_K, and Q5_0 is only built under STRATA_ORCA_Q4KS_MMQ): the check is asked here, once a layer, and costs no CUDA
+    // call - it is the same probe the tile choice makes, so a gate cannot see a tile-less product abort the process
+    // (#420).
+    if (!strata::prefill::mmq::fits(L.gu_type, 2 * NFF) || !strata::prefill::mmq::fits(L.dn_type, NE)) return false;
+    // MMQ reads an expert where it lies, at `expert_bytes` a slice, so the pair has to be ONE contiguous region: a
+    // resident layer's buffer.  The pinned arena's UVA alias is NOT taken: `L.devmap` is the mapping of that layer's own
+    // pair, and on this model a pinned layer's bytes live in a host arena the product would read at PCIe speed anyway -
+    // the staged BF16 batch path (which copies a sub-batch at a time and overlaps it with the previous one) is the
+    // pinned layers' faster form, so they keep it.
+    if (L.where != Residency::Vram) return false;
+    // the same host bucketing `moe_grouped` does, on the same read-back: MMQ's `bounds` IS that bucketing
+    const int n_jobs = ncols * TOPK;
+    if (n_jobs > mmq_rows_cap) return false;
+    read_back(pf_ids_h.data(), work.ids, sizeof(int32_t) * (size_t) n_jobs, stream);
+    read_back(pf_wts_h.data(), work.weights, sizeof(float) * (size_t) n_jobs, stream);
+    std::fill(pf_counts.begin(), pf_counts.end(), 0);
+    for (int t = 0; t < ncols; ++t)
+        for (int r = 0; r < TOPK; ++r) {
+            const int e = pf_ids_h[(size_t) r * ncols + t];
+            if (e < 0 || e >= NEXP) return false;
+            ++pf_counts[(size_t) e];
+        }
+    // MMQ's Product walks experts `0..n-1` and the rows `[bounds[e], bounds[e+1])` of `xq`, so `bounds` is a prefix sum
+    // over the ACTIVE experts and `n` counts them - a compact table, not NEXP rows with holes.
+    pf_active.clear();
+    int at = 0;
+    for (int e = 0; e < NEXP; ++e) {
+        pf_off[(size_t) e] = at;
+        at += pf_counts[(size_t) e];
+        if (pf_counts[(size_t) e] > 0) pf_active.push_back(e);
+    }
+    const int n = (int) pf_active.size();
+    if (n <= 0) return true;
+    // the row order is expert-major, so a bucket's rows are [bounds[k], bounds[k+1]) for the k-th active expert
+    pf_fill.assign((size_t) NEXP, 0);
+    for (int e = 0; e < NEXP; ++e) pf_fill[(size_t) e] = pf_off[(size_t) e];
+    for (int t = 0; t < ncols; ++t)
+        for (int r = 0; r < TOPK; ++r) {
+            const int e = pf_ids_h[(size_t) r * ncols + t];
+            const int slot = pf_fill[(size_t) e]++;
+            pf_tok_h[(size_t) slot] = t;
+            pf_tokw_h[(size_t) slot] = pf_wts_h[(size_t) r * ncols + t];
+        }
+    // The COMBINE walks a token's rows in one block, so it also needs the token's own row list.  The rows are laid out
+    // expert-major (MMQ's `bounds` demand it), so a token's eight rows are scattered; `pf_by_tok` is that inverse,
+    // `TOPK` slots a token, in the router's rank order.
+    pf_by_tok_h.assign((size_t) ncols * TOPK, 0);
+    pf_by_tokw.assign((size_t) ncols * TOPK, 0.0f);
+    {
+        // the slot of (t, r) is where the router's pick r of token t landed; recompute it from the same fill order
+        std::vector<int> fill2 = pf_off;
+        for (int t = 0; t < ncols; ++t)
+            for (int r = 0; r < TOPK; ++r) {
+                const int e = pf_ids_h[(size_t) r * ncols + t];
+                const int slot = fill2[(size_t) e]++;
+                pf_by_tok_h[(size_t) t * TOPK + r] = slot;
+                pf_by_tokw[(size_t) t * TOPK + r] = pf_wts_h[(size_t) r * ncols + t];
+            }
+    }
+    // MMQ's Product walks experts `0..n-1` over rows `[bounds[e], bounds[e+1])` of `xq`, contiguous and in order.  An
+    // expert with no tokens is a ZERO-ROW range, which costs a launch's tile and reads nothing: so `n` is NEXP and
+    // `bounds` is the plain prefix sum over all 128 counts.
+    h_bounds.assign((size_t) NEXP + 1, 0);
+    for (int e = 0; e < NEXP; ++e) h_bounds[(size_t) e + 1] = h_bounds[(size_t) e] + pf_counts[(size_t) e];
+    CK(cudaMemcpyAsync(mmq_bounds, h_bounds.data(), sizeof(int32_t) * (size_t) (NEXP + 1), cudaMemcpyHostToDevice,
+                       stream));
+    CK(cudaMemcpyAsync(pf_tok, pf_tok_h.data(), sizeof(int32_t) * (size_t) n_jobs, cudaMemcpyHostToDevice, stream));
+    CK(cudaMemcpyAsync(pf_tokw, pf_tokw_h.data(), sizeof(float) * (size_t) n_jobs, cudaMemcpyHostToDevice, stream));
+    CK(cudaMemcpyAsync(pf_by_tok, pf_by_tok_h.data(), sizeof(int32_t) * (size_t) n_jobs, cudaMemcpyHostToDevice, stream));
+    // the activation image: row i is token pf_tok[i]'s column of `work.cur2`, packed into MMQ's row-major form
+    gather_cols_kernel<<<dim3(gs_blocks(NE), (unsigned) n_jobs), 256, 0, stream>>>(work.cur2, pf_tok, mmq_src, NE,
+                                                                                   ncols);
+    strata::prefill::mmq::quantize(mmq_src, nullptr, mmq_xq, L.gu_type, NE, NE, n_jobs, stream);
+    CK(cudaMemsetAsync(work.moe, 0, sizeof(float) * (size_t) NE * (size_t) ncols, stream));
+    const int max_rows = *std::max_element(pf_counts.begin(), pf_counts.end());   // the most tokens ONE expert has
+    if (max_rows <= 0) return true;
+    const unsigned char* base = (const unsigned char*) L.dev;
+    // {s_gate, s_up, s_down, 0} an expert, on the DEVICE: the offset table `scale_gu_rows` / `scale_down_rows` walk
+    const bool scaled = b.gu_scale.present() || b.dn_scale.present();
+    if (scaled) tails_gather_kernel<<<(NEXP + 255) / 256, 256, 0, stream>>>(
+        mmq_tails, b.gu_scale.present() ? b.gu_scale.f() : nullptr, b.dn_scale.present() ? b.dn_scale.f() : nullptr);
+    // ---- gate/up ----
+    strata::prefill::mmq::Product gu;
+    gu.w = base;
+    gu.type = L.gu_type;
+    gu.w_rows = 2 * NFF;
+    gu.w_cols = NE;
+    gu.expert_bytes = L.gu_bytes / (size_t) NEXP;
+    gu.n = NEXP;
+    gu.xq = mmq_xq;
+    gu.bounds = mmq_bounds;
+    gu.ids = mmq_ids;
+    gu.total_rows = n_jobs;
+    gu.max_rows = max_rows;
+    gu.dst = mmq_gu;
+    gu.ld_dst = 2 * NFF;
+    mmq_ctx->run(gu, stream);
+    if (scaled)
+        strata::prefill::mmq::scale_gu_rows(mmq_gu, 2 * NFF, NFF, mmq_bounds, NEXP, mmq_tails, 0, n_jobs, stream);
+    // the exact Situ (beta 4, lb 25), FP32 in and out, over every job's gate/up row pair
+    situ_f32_kernel<<<dim3((NFF + 255) / 256, (unsigned) n_jobs), 256, 0, stream>>>(mmq_gu, mmq_h, n_jobs, NFF);
+    CK(cudaGetLastError());
+    // and its q8_1 image for the down product: the down weight's activation contract
+    strata::prefill::mmq::quantize(mmq_h, nullptr, mmq_hq, L.dn_type, NFF, NFF, n_jobs, stream);
+    // ---- down ----
+    strata::prefill::mmq::Product dn;
+    dn.w = base + L.gu_bytes;
+    dn.type = L.dn_type;
+    dn.w_rows = NE;
+    dn.w_cols = NFF;
+    dn.expert_bytes = L.dn_bytes / (size_t) NEXP;
+    dn.n = NEXP;
+    dn.xq = mmq_hq;
+    dn.bounds = mmq_bounds;
+    dn.ids = mmq_ids;
+    dn.total_rows = n_jobs;
+    dn.max_rows = max_rows;
+    dn.dst = mmq_dn;
+    dn.ld_dst = NE;
+    mmq_ctx->run(dn, stream);
+    if (b.dn_scale.present())
+        strata::prefill::mmq::scale_down_rows(mmq_dn, NE, mmq_bounds, NEXP, mmq_tails, n_jobs, stream);
+    // ---- the weighted scatter: dst[tok[row]] += y[row] * w[row] (the router's weight; s_down is already in `y`) ----
+    scatter_add_rows_kernel<<<dim3(gs_blocks(NE), (unsigned) ncols), 256, 0, stream>>>(mmq_dn, pf_tokw, pf_by_tok,
+                                                                                        work.moe, ncols, NE);
+    return true;
 }
 
 bool GpuModel::Impl::moe_grouped(const Block& b, int ncols) {
@@ -2014,20 +2637,33 @@ void GpuModel::Impl::moe_apply(const Block& b, int ncols, int base) {
     const float* s_dn_d = b.dn_scale.present() ? b.dn_scale.f() : nullptr;
     const size_t gu_e = L.gu_bytes / (size_t) NEXP, dn_e = L.dn_bytes / (size_t) NEXP;
 
+    // MR-7c P7a Part 2b: a wide chunk's routed experts on the fused MMQ (its own router read-back, bucketing and
+    // Combine).  It is taken before the grouped BF16 path, and returns false (nothing launched) wherever MMQ cannot run
+    // this layer - a staged pinned layer, a type MMQ has no instance for, or the oracle's switch.
+    if (moe_mmq_group(b, ncols)) return;
+
     // MR-7b.2 P1b: a wide chunk takes the grouped bucket path (it does its own router read-back and combine); every
     // narrower chunk, and the STRATA_INK2_GEMV_PREFILL=1 oracle, keeps the per-job path below bit for bit.
     if (moe_grouped(b, ncols)) return;
 
     moe_build_jobs(work.ids, work.weights, ncols, TOPK, d_jobs, stream);
 
+    // MR-7c P7a: a one-column decode of an NVFP4 pair takes the dp4a dot.  The decision is a pure function of the
+    // layer's types and the switches, so a capture and every replay of it make the same one - and nothing on the path
+    // reads the router back to the host, which is what lets the resident layers stay inside the step's graph.
+    const bool dp4a = mmvq_on && ncols == 1 && L.gu_type == 40 && L.dn_type == 40;
 
     if (L.where == Residency::Vram) {
         ProfZone zr(PC_MOE_RES);   // resident: the three product launches and the combines
         // the pair is resident: the product kernels read it where it lies
         const unsigned char* gu = (const unsigned char*) L.dev;
         const unsigned char* dn = gu + L.gu_bytes;
-        moe_experts_jobs(L.gu_type, L.dn_type, gu, dn, gu_e, dn_e, s_gu_d, s_dn_d, d_jobs, n_jobs, work.cur2, ncols,
-                         work.parts, stream);
+        if (dp4a)
+            moe_experts_jobs_q8(L.gu_type, L.dn_type, gu, dn, gu_e, dn_e, s_gu_d, s_dn_d, d_jobs, n_jobs, work.cur2,
+                                ncols, work.parts, d_moe_xq, d_moe_hq, stream);
+        else
+            moe_experts_jobs(L.gu_type, L.dn_type, gu, dn, gu_e, dn_e, s_gu_d, s_dn_d, d_jobs, n_jobs, work.cur2, ncols,
+                             work.parts, stream);
         for (int t = 0; t < ncols; ++t)
             moe_combine_at(work.parts, work.weights + (size_t) t, work.moe + (size_t) t * NE, NE, t * TOPK, TOPK, ncols,
                            stream);
@@ -2039,8 +2675,12 @@ void GpuModel::Impl::moe_apply(const Block& b, int ncols, int base) {
         // launches as a resident layer, no host round trip, no staging copy.
         const unsigned char* gu = (const unsigned char*) L.devmap;
         const unsigned char* dn = gu + L.gu_bytes;
-        moe_experts_jobs(L.gu_type, L.dn_type, gu, dn, gu_e, dn_e, s_gu_d, s_dn_d, d_jobs, n_jobs, work.cur2, ncols,
-                         work.parts, stream);
+        if (dp4a)
+            moe_experts_jobs_q8(L.gu_type, L.dn_type, gu, dn, gu_e, dn_e, s_gu_d, s_dn_d, d_jobs, n_jobs, work.cur2,
+                                ncols, work.parts, d_moe_xq, d_moe_hq, stream);
+        else
+            moe_experts_jobs(L.gu_type, L.dn_type, gu, dn, gu_e, dn_e, s_gu_d, s_dn_d, d_jobs, n_jobs, work.cur2, ncols,
+                             work.parts, stream);
         for (int t = 0; t < ncols; ++t)
             moe_combine_at(work.parts, work.weights + (size_t) t, work.moe + (size_t) t * NE, NE, t * TOPK, TOPK, ncols,
                            stream);
@@ -2119,6 +2759,9 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
     Slot& slot = slots[(size_t) il];
     Work& w = work;
     const int c = ncols;
+    // MR-7c P7a: a new application overwrites every activation buffer the previous one's q8_1 images were taken
+    // from, so the cache starts empty here (a decode only: a prompt chunk's width takes the GEMM path anyway).
+    if (c == 1) q8_new_epoch();
     // MR-7b.2 P3a: inside a captured decode the position is DATA, so these three consumers read it from
     // `d_step_args` rather than from `base`; `graph_pos_top` is the bucket top the capture was sized for (>= 0 means
     // "captured step").  Every other argument below is a fixed address or a width, which a graph may bake.
@@ -2180,15 +2823,15 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
     ProfZone zde(PC_DENSE);   // q, k, v and their clips
     // Q with its per-head scale and the L2 clip; then MR-7b's tau on the full-attention layers
     if (!gemm_rows(b.q.type, b.q.p, w.xi, w.proj, NE, 3072, c))
-        gemv_f32(b.q.type, b.q.p, w.xi, w.proj, NE, 3072, c, stream);
+        gemv_decode(b.q.type, b.q.p, w.xi, w.proj, NE, 3072, c);
     l2clip(w.proj, 3072, c, HD, b.qclip.f(), QKCLIP, stream);
     if (!b.swa) tau_scale(w.proj, nullptr, base, tau_alpha, tau_floor, 1, c, stream, pa);
 
     // K / V projections -> the short conv.  `xk` / `xv` hold the PRE-conv projections (the conv history's input).
     if (!gemm_rows(b.k.type, b.k.p, w.xi + (size_t) NE * c, w.xk, NE, KVROW, c))
-        gemv_f32(b.k.type, b.k.p, w.xi + (size_t) NE * c, w.xk, NE, KVROW, c, stream);
+        gemv_decode(b.k.type, b.k.p, w.xi + (size_t) NE * c, w.xk, NE, KVROW, c);
     if (!gemm_rows(b.v.type, b.v.p, w.xi + (size_t) 2 * NE * c, w.xv, NE, KVROW, c))
-        gemv_f32(b.v.type, b.v.p, w.xi + (size_t) 2 * NE * c, w.xv, NE, KVROW, c, stream);
+        gemv_decode(b.v.type, b.v.p, w.xi + (size_t) 2 * NE * c, w.xv, NE, KVROW, c);
     }
 
     {
@@ -2197,9 +2840,9 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
         conv_static_nd(w.xk, b.kconv.f(), slot.hk, slot.filled_k, KVROW, c, w.k, stream);
         conv_static_nd(w.xv, b.vconv.f(), slot.hv, slot.filled_v, KVROW, c, w.v, stream);
     } else {
-        gemv_f32(b.kconvp.type, b.kconvp.p, w.xi + (size_t) NE * c, w.dyn, NE, NCONV * NKVH, c, stream);
+        gemv_decode(b.kconvp.type, b.kconvp.p, w.xi + (size_t) NE * c, w.dyn, NE, NCONV * NKVH, c);
         conv_dynamic_nd(w.xk, b.kconv.f(), w.dyn, slot.hk, slot.filled_k, KVROW, c, w.k, stream);
-        gemv_f32(b.vconvp.type, b.vconvp.p, w.xi + (size_t) 2 * NE * c, w.dyn, NE, NCONV * NKVH, c, stream);
+        gemv_decode(b.vconvp.type, b.vconvp.p, w.xi + (size_t) 2 * NE * c, w.dyn, NE, NCONV * NKVH, c);
         conv_dynamic_nd(w.xv, b.vconv.f(), w.dyn, slot.hv, slot.filled_v, KVROW, c, w.v, stream);
     }
     }
@@ -2212,12 +2855,12 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
     {
     ProfZone zdr(PC_DENSE);   // the relative-position and sink projections
     if (!gemm_rows(b.rel.type, b.rel.p, w.xi, w.proj2, NE, NHEADS * RELLEN, c))
-        gemv_f32(b.rel.type, b.rel.p, w.xi, w.proj2, NE, NHEADS * RELLEN, c, stream);
+        gemv_decode(b.rel.type, b.rel.p, w.xi, w.proj2, NE, NHEADS * RELLEN, c);
     l2clip(w.proj2, NHEADS * RELLEN, c, RELLEN, b.relclip.f(), RELCLIP, stream);
     if (!b.swa) tau_scale(nullptr, w.proj2, base, tau_alpha, tau_floor, 1, c, stream, pa);
 
     if (!gemm_rows(b.sink.type, b.sink.p, w.xi, w.sink, NE, NHEADS, c))
-        gemv_f32(b.sink.type, b.sink.p, w.xi, w.sink, NE, NHEADS, c, stream);
+        gemv_decode(b.sink.type, b.sink.p, w.xi, w.sink, NE, NHEADS, c);
     }
 
 
@@ -2292,10 +2935,10 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
     {
     ProfZone zout(PC_DENSE);  // the gate and the output projection
     if (!gemm_rows(b.gate.type, b.gate.p, w.xi, w.gate, NE, NHEADS * HD, c))
-        gemv_f32(b.gate.type, b.gate.p, w.xi, w.gate, NE, NHEADS * HD, c, stream);
+        gemv_decode(b.gate.type, b.gate.p, w.xi, w.gate, NE, NHEADS * HD, c);
     sigmoid_mul(w.attn, w.gate, NHEADS * HD * c, stream);
     if (!gemm_rows(b.out.type, b.out.p, w.attn, w.wo, NHEADS * HD, NE, c))
-        gemv_f32(b.out.type, b.out.p, w.attn, w.wo, NHEADS * HD, NE, c, stream);
+        gemv_decode(b.out.type, b.out.p, w.attn, w.wo, NHEADS * HD, NE, c);
     }
 
     {
@@ -2333,7 +2976,7 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
     {
     ProfZone zr(PC_DENSE);   // the router's GEMV and its top-k
     if (!gemm_rows(b.router.type, b.router.p, w.cur2, w.router, NE, NEXP, c))
-        gemv_f32(b.router.type, b.router.p, w.cur2, w.router, NE, NEXP, c, stream);
+        gemv_decode(b.router.type, b.router.p, w.cur2, w.router, NE, NEXP, c);
     router_topk(w.router, b.bias.f(), w.ids, w.weights, c, NEXP, TOPK, stream);
     }
 
@@ -2607,7 +3250,7 @@ void GpuModel::Impl::head_body(int ncols) {
     mix_states((const float* const*) bank_ptrs, bank_n, w.cur, out_res_q.f(), w.tmp, 1, NE, ncols, stream);
     rmsnorm_copy_into(w.cur2, out_norm.f(), NE, ncols, w.tmp, stream);
     if (!gemm_rows(head.type, head.p, w.cur2 + (size_t) (ncols - 1) * NE, w.logits, NE, N_VOCAB_UNPADDED, 1))
-        gemv_f32(head.type, head.p, w.cur2 + (size_t) (ncols - 1) * NE, w.logits, NE, N_VOCAB_UNPADDED, 1, stream);
+        gemv_decode(head.type, head.p, w.cur2 + (size_t) (ncols - 1) * NE, w.logits, NE, N_VOCAB_UNPADDED, 1);
     softcap(w.logits, N_VOCAB_UNPADDED, SOFTCAP, stream);
 }
 
@@ -2645,7 +3288,7 @@ void GpuModel::Impl::forward(const int32_t* ids, int n, float* logits_host) {
     const int prev_max = std::max(1, kMaxBank - kPreludeBank - 1);
     const size_t nke = (size_t) n * NE;
     const size_t keep_n = 1 + (size_t) kPreludeBank + (size_t) prev_max + 1;
-    float* keep = d_keep.f(keep_n * nke);
+    float* keep = d_keep.f(keep_n * nke, "d_keep");
     float* prelude = keep;
     float* keep_bank = prelude + nke;
     float* prev_bank = keep_bank + (size_t) kPreludeBank * nke;
@@ -2896,7 +3539,7 @@ void GpuModel::Impl::head_row(int ncols, float* logits_host) {
     // a decode step is one column, so this stays the GEMV; it is written through the same router only so a wide prompt's
     // last column takes whatever the chunk's width earned
     if (!gemm_rows(head.type, head.p, w.cur2 + (size_t) (ncols - 1) * NE, w.logits, NE, N_VOCAB_UNPADDED, 1))
-        gemv_f32(head.type, head.p, w.cur2 + (size_t) (ncols - 1) * NE, w.logits, NE, N_VOCAB_UNPADDED, 1, stream);
+        gemv_decode(head.type, head.p, w.cur2 + (size_t) (ncols - 1) * NE, w.logits, NE, N_VOCAB_UNPADDED, 1);
     softcap(w.logits, N_VOCAB_UNPADDED, SOFTCAP, stream);
 
     read_back(logits_host, w.logits, sizeof(float) * (size_t) N_VOCAB_UNPADDED, stream);
@@ -2945,6 +3588,19 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t co
     impl->kv_mode = kv_mode_from_name(std::getenv("STRATA_INK2_KV"));
     if (impl->kv_mode < 0) impl->kv_mode = KV_MODE_Q8;
     set_acc_double(env_int("STRATA_INK2_ACC_DOUBLE", 0) != 0);
+    // MR-7c P7a: the dp4a decode is the default; STRATA_INK2_NO_MMVQ=1 is the Q-STD oracle (every decode projection and
+    // every routed expert back on the exact FP32 unpack on the same binary), and a double accumulator cannot be a dp4a
+    // chain, so STRATA_INK2_ACC_DOUBLE=1 turns it off too.
+    impl->mmvq_on = [] {
+        const char* e = std::getenv("STRATA_INK2_NO_MMVQ");
+        return !(e != nullptr && e[0] == '1');
+    }() && !acc_double();
+    if (!impl->mmvq_on)
+        std::fprintf(stderr, "ink2gpu: %s=1: the exact FP32 unpack for every decode product (the P7a MMVQ oracle)\n",
+                     acc_double() ? "STRATA_INK2_ACC_DOUBLE" : "STRATA_INK2_NO_MMVQ");
+    else
+        std::fprintf(stderr, "ink2gpu: dp4a decode on: q8_1 activations, iq_mmvq(40) for NVFP4 and native_mmvq for "
+                             "Q8_0/Q5_0/K-quants/IQ4_XS (STRATA_INK2_NO_MMVQ=1 is the oracle)\n");
     // MR-7b.2 P2: the vectorized per-type decode is the default; this keeps the exact scalar `row_at` loop in the
     // single-token GEMV and the routed-expert kernels as an oracle on the same binary.
     set_scalar_gemv(env_int("STRATA_INK2_SCALAR_GEMV", 0) != 0);
@@ -2977,6 +3633,24 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t co
     impl->moe_grouped_on = [] {
         const char* e = std::getenv("STRATA_INK2_MOE_NOGROUP");
         return !(e != nullptr && e[0] == '1');
+    }();
+    // MR-7c P7a Part 2b: the fused MMQ prefill.  **OPT-IN AND EXPERIMENTAL, and NOT for quality work.**
+    //
+    // Measured on 5060Ti-Linux-sm120 at a 2,048-column chunk on a 1K prompt: 1.15x the BF16 path's tok/s, and the
+    // routed-expert product on its own reproduces the BF16 path (KL 5.8e-6 with the dense products on the exact GEMV).
+    // But with the BF16 DENSE products in the same chunk the first token lands at KL 0.26 with argmax still exact - a
+    // defect this step did not isolate (the routed product and the aliasing were each cleared byte for byte on their
+    // own).  Q-STD therefore HOLDs the path: it is off by default, `STRATA_INK2_NO_MMQ_PREFILL=1` states that
+    // explicitly, and `STRATA_INK2_MMQ_PREFILL=1` is what turns it on for the benchmark it was measured for.
+    impl->mmq_prefill = [] {
+        const char* e = std::getenv("STRATA_INK2_NO_MMQ_PREFILL");
+        if (e != nullptr && e[0] == '1') return false;
+        const char* on = std::getenv("STRATA_INK2_MMQ_PREFILL");
+        return on != nullptr && on[0] == '1';
+    }();
+    impl->mmq_dense_on = [] {
+        const char* e = std::getenv("STRATA_INK2_MMQ_DENSE");
+        return e != nullptr && e[0] == '1';
     }();
     impl->load_dense();
     // MR-7c P5: the paged store must exist before the slots are allocated (a full-attention slot's VRAM cache is the
@@ -3013,6 +3687,20 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t co
                              "%s\n", impl->pf_bytes / 1048576.0, kPfGemmCols,
                      impl->grouped_ok ? "; grouped Top-8 Situ MoE from 16 columns (staged, double-buffered)" :
                                        "; the grouped MoE is off (the per-job path)");
+        // MR-7c P7a Part 2b: the fused MMQ prefill's scratch, and its Context (one a prompt path).  It needs the
+        // grouped path's host bucket arrays, so it is opened after them; a failure prints why and leaves the prompt on
+        // the BF16 tiles above.  OFF by default (see `mmq_prefill`): its Q-STD drift does not clear the plan's bar, so
+        // `STRATA_INK2_MMQ_PREFILL=1` is the switch and the message says which path is running.
+        if (impl->mmq_prefill) {
+            if (impl->grouped_ok) impl->mmq_open();
+        } else if (std::getenv("STRATA_INK2_NO_MMQ_PREFILL") == nullptr) {
+            std::fprintf(stderr, "ink2gpu: the prompt keeps the BF16 dequant + cuBLAS path; the fused MMQ prefill is "
+                                 "opt-in (STRATA_INK2_MMQ_PREFILL=1), measured 1.15x faster but at KL 0.0567 on 1K "
+                                 "against this build's BF16 path (Q-STD HOLD, so it cannot be the default)\n");
+        } else {
+            std::fprintf(stderr, "ink2gpu: STRATA_INK2_NO_MMQ_PREFILL=1: the prompt keeps the BF16 dequant + cuBLAS "
+                                 "path (the P7a prefill oracle)\n");
+        }
     }
 
     // MR-7b.2 P3a: the decode step's CUDA graphs.  On by default; `STRATA_INK2_NO_GRAPH=1` is the oracle, and the

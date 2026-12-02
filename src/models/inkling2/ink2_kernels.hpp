@@ -200,6 +200,13 @@ void embed_rows(int ggml_type, const void* table, size_t row_bytes, const int32_
 size_t q8_1_bytes(int n_in, int ncols);
 void quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, void* stream);
 void gemv_f32(int ggml_type, const void* w, const float* x, float* y, int n_in, int n_out, int ncols, void* stream);
+/// MR-7c P7a: the dp4a decode.  `quantize_q8_1` writes llama.cpp's q8_1 block (fp16 d, fp16 sum, 32 int8), which is the
+/// activation contract of BOTH `strata::kernels::iq_mmvq` (NVFP4, type 40) and `strata::kernels::native_mmvq` (Q8_0 /
+/// Q5_0 / K-quants / IQ4_XS).  `gemv_q8` is the launcher over those two existing public kernels: it decodes each
+/// weight value once per 4-value dp4a instead of once per FP32 multiply-add, so the decode products stop being
+/// arithmetic-bound.  Its summation order is the dp4a chain's, not `gemv_f32`'s, so a gate that compares the two is
+/// Q-STD PASS-NUMERICAL; `gemv_q8_supported` is false for every type or width the two kernels cannot take, and the
+/// caller then keeps the exact `gemv_f32` (F16 / BF16 / F32, a 64-wide control projection of a K-quant, ncols > 8).
 bool gemv_q8_supported(int ggml_type, int n_in) noexcept;
 void gemv_q8(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 
@@ -220,6 +227,14 @@ struct ExpertJob {
 void moe_experts_jobs(int gu_type, int dn_type, const void* gu_w, const void* dn_w, size_t gu_stride, size_t dn_stride,
                       const float* s_gu, const float* s_dn, const ExpertJob* jobs, int n_jobs, const float* x,
                       int ncols, float* parts, void* stream);
+/// MR-7c P7a: the CUDA-graph-safe dp4a MoE decode.  The same jobs, the same Situ and the same per-expert scales, but
+/// each product runs the q8_1 dp4a dot (`gemv_q8`'s kernels) instead of the FP32 unpack: the hidden is quantized to q8_1
+/// once in `x_q8_1` and every job reads it, so nothing here reads router ids on the host - a captured decode can call
+/// it.  `gu_type` / `dn_type` must both be NVFP4 and `ncols` must be 1; the caller keeps the per-job kernel otherwise.
+/// `x_q8_1` is `q8_1_bytes(NE, 1)` and `h_q8_1` is `q8_1_bytes(NFF, n_jobs)`, both caller-owned device buffers.
+void moe_experts_jobs_q8(int gu_type, int dn_type, const void* gu_w, const void* dn_w, size_t gu_stride,
+                         size_t dn_stride, const float* s_gu, const float* s_dn, const ExpertJob* jobs, int n_jobs,
+                         const float* x, int ncols, float* parts, void* x_q8_1, void* h_q8_1, void* stream);
 /// y[o] = sum_r weights[r] * parts[first + r][o] (double, as the host's `acc += (double) v * w`)
 void moe_combine_at(const float* parts, const float* weights, float* y, int n_out, int first, int topk, int wstride,
                     void* stream);
