@@ -965,6 +965,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(strata_inkling2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
   target_link_libraries(strata_inkling2 PUBLIC strata_runtime strata_artifact strata_warnings ${_strata_gpu_runtime_target})
+  # MR-7c P5: Inkling 2 registers its eight full-attention slots in the model-agnostic paged-sparse KV store, so the
+  # module that owns the store (strata_memory) is linked here.  The dependency goes one way (a model calls the store;
+  # the store knows no model), and strata_memory does not depend on this target, so there is no cycle.
+  target_link_libraries(strata_inkling2 PUBLIC strata_memory)
   # MR-7b.2 P1a: the prompt path's batched products go through strata::prefill::Gemm (cuBLAS, BF16 in / FP32 out), so a
   # prefill chunk is a handful of tensor-core GEMMs instead of T GEMVs a weight.  That brings cuBLAS in through
   # strata_prefill's PUBLIC link (${_strata_gpu_blas_target}); strata_prefill does not depend on this target, so there
@@ -987,6 +991,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(ink2_spill_bench src/models/inkling2/ink2_spill_bench.cu)
   target_include_directories(ink2_spill_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
   target_link_libraries(ink2_spill_bench PRIVATE strata_inkling2 ${_strata_gpu_runtime_target})
+  # MR-7c P5: the Split-K FlashDecoding attention against the legacy full-attention kernel on one set of synthetic
+  # q/k/v - the kernel-level parity gate, so a 1e-5 attention difference cannot be confused with the 48-layer forward's
+  # amplification.  It runs on the GPU (a model is not needed), so it skips cleanly on a box without CUDA.
+  add_executable(ink2_attn_parity tests/models/ink2_attn_parity.cu)
+  target_include_directories(ink2_attn_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
+  target_link_libraries(ink2_attn_parity PRIVATE strata_inkling2 ${_strata_gpu_runtime_target})
+  add_test(NAME ink2_attn_parity COMMAND ink2_attn_parity)
+  set_tests_properties(ink2_attn_parity PROPERTIES TIMEOUT 300)
   # Q36-T TP2: the fused SwiGLU + q8_1 kernel reproduces kernels built with --use_fast_math, so it is built the same way
   set_source_files_properties(src/models/qwen36/q36_swq.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
   target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include

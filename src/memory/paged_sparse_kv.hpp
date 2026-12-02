@@ -96,6 +96,10 @@ struct PagedKvCfg {
     int local_tail_tokens = 0;
     size_t hot_cache_bytes = 0;
     int top_k_pages = 8;
+    /// MR-7c P5: the query rows one union must hold.  0 means PAGED_KV_MAX_ROWS (a decode up to eight rows, a
+    /// speculative step).  A single-row decode sets 1 and pays for one row's union instead of eight - which is what
+    /// makes the union capacity (and the scratch slots priced with it) affordable at 1M tokens.
+    int union_rows = 0;
 };
 
 int64_t paged_kv_channels(const PagedKvCfg& c);     // n_kv_heads * head_dim
@@ -129,11 +133,17 @@ void paged_select_free(PagedSelect& out);
 /// The device-side selection arguments: the graph-safe form of (q, seq_len, M, top_k).  A caller that wants a graph
 /// owns one allocation of this struct, writes it once per step at a fixed address, and calls select_and_gather_dev.
 /// `q` is a device pointer to [PAGED_KV_MAX_ROWS][n_q_heads][head_dim] f32.
+///
+/// `include_tiers` (MR-7c P5) adds the always-resident sink and local-tail pages to the union whatever their score, so
+/// an attention over the union is exact inside the local window the model's own bias covers - the tiers are mandatory
+/// context, and a page that scores low because it is recent must still be present.  The mask marks them for every
+/// active row.  It is data on the device path like the other four values, so a captured graph can switch it on.
 struct PagedSelectArgs {
     const float* q = nullptr;
     int seq_len = 0;
     int m = 0;
     int top_k = 0;
+    int include_tiers = 0;
 };
 
 class PagedSparseKv {
@@ -210,6 +220,17 @@ class PagedSparseKv {
                            cudaStream_t s = nullptr);
     void select_and_gather_dev(int layer_idx, const PagedSelectArgs* d_args, PagedSelect& out,
                                cudaStream_t s = nullptr);
+
+    /// MR-7c P5: land a caller's OWN page list (device int32 ids) and write `out`'s pointers, so a block-sparse prefill
+    /// can attend to `select_pages_for_block`'s pages without a second index pass.  The list is put in ascending page
+    /// order (a small list is sorted; a large one is the caller's responsibility to pass ascending) so a consumer sees
+    /// keys in the dense order, `out` receives it as its selection, every active row's mask set, and the VRAM pointer a
+    /// page.  A page that is resident is a hit; a cold one is gathered once.  Host-synchronizes (a prefill call, outside
+    /// any captured decode).
+    int gather_pages(int layer_idx, const int32_t* d_page_ids, int n, PagedSelect& out, cudaStream_t s = nullptr);
+    /// The same for the contiguous page range [first, first+count): what a prefill below its sparse threshold attends
+    /// to (every page), in the store's own ascending order.  Returns the count gathered.
+    int gather_page_range(int layer_idx, int first, int count, PagedSelect& out, cudaStream_t s = nullptr);
 
     // (f) the block-sparse prefill hook: `d_q_block` is [n_tokens][n_q_heads][head_dim] f32 on the device.  Returns
     // the number of page ids written to `d_out_ids` (device, capacity >= top_k) - the block's top-k pages by the

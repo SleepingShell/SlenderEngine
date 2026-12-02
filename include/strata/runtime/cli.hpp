@@ -33,6 +33,17 @@ struct EngineOpts {
     /// MR-7b: Inkling's accumulator width: "float" (default) or "double" (the host forward's, the oracle).  Empty means
     /// the environment's (STRATA_INK2_ACC_DOUBLE) or float.
     std::string inkling_acc;
+    /// MR-7c P5: Inkling's paged-sparse full-attention KV.  `inkling_sparse_kv` opts in (the environment's
+    /// STRATA_INK2_SPARSE_KV=1 is the same switch); `inkling_sparse_topk` is "all"/"0" for every page or a page count
+    /// (default 16384 tokens = 256 pages of 64); `inkling_sparse_kv_fmt` is q8_q4 (default) / q8_q8 / q4_q4 / f32;
+    /// `inkling_sparse_hot_mib` the hot LRU (default 512 MiB); `inkling_sparse_prefill_threshold` the token count above
+    /// which a prefill goes block-sparse (default 65536).  `inkling_no_flash_attn` keeps the legacy full-attention
+    /// kernel (the Split-K oracle: STRATA_INK2_NO_FLASH_ATTN=1 is the same switch).
+    bool inkling_sparse_kv = false;
+    bool inkling_no_flash_attn = false;
+    std::string inkling_sparse_topk, inkling_sparse_kv_fmt;
+    int inkling_sparse_hot_mib = 512;
+    int64_t inkling_sparse_prefill_threshold = 65536;
 };
 
 /// 0 = parsed, 2 = usage (printed).  `--tokens @file` reads the ids from the file.

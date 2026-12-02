@@ -46,6 +46,7 @@
 #include "ink2_residency.hpp"
 #include "ink2_cpu_moe.hpp"
 #include "memory/detail.hpp"
+#include "memory/paged_sparse_kv.hpp"
 
 #include <strata/prefill/gemm.hpp>
 
@@ -676,6 +677,45 @@ struct GpuModel::Impl {
     int tau_floor = 8192;
     float tau_alpha = 0.1f;
 
+    // -------------------------------------------------------------------------------------------------------------
+    // MR-7c P5: the full-attention KV in the paged store, the Split-K FlashDecoding kernel, and the block-sparse
+    // prefill.  The eight full-attention physical layers (5, 11, 17, 23, visited through their logical slots) keep
+    // their identity as `full_layer_of[il]`; their KV goes to the store instead of the slot's own VRAM cache.
+    //
+    // The store's page pool holds every position; VRAM holds the sink, the local tail and the hot LRU, so the VRAM a
+    // context needs stops growing with `--max-context`.  A decode selects the union of sink + tail + top-K pages
+    // (`select_and_gather_dev`, one device-resident args struct, no host read: it captures) and the flash kernel
+    // attends to `d_selected`/`d_ptrs` directly.  The step's own key is not in the store yet (a captured decode
+    // appends after the replay), so it is passed as the live row.
+    // -------------------------------------------------------------------------------------------------------------
+    SparseCfg sparse;
+    std::unique_ptr<strata::memory::PagedSparseKv> store;
+    int full_layer_of[NLOG] = {};      ///< the store's layer index for a full-attention logical slot, -1 otherwise
+    int n_full_slots = 0;
+    int store_page_size = 64;
+    int store_channels = 0;
+    int64_t store_page_k_bytes = 0;
+    std::vector<int> store_slots;      ///< the logical slots whose KV lives in the store
+    strata::memory::PagedSelect sel{};  ///< the decode's union (one row)
+    strata::memory::PagedSelectArgs* d_sel_args = nullptr;
+    /// The HOST side of `d_sel_args`.  It is a member, not a local, because a captured decode records the memcpy's host
+    /// address: a stack temporary would be gone by the replay, and the kernel would then read garbage (that is what
+    /// made the second sparse run of one prompt fault intermittently).
+    strata::memory::PagedSelectArgs h_sel_args{};
+    float* d_sel_q = nullptr;          ///< [1][NHEADS][HD]: this column's q, laid out for the selector's rows
+    float* d_flash_partial = nullptr;  ///< the Split-K partials, one decode column
+    int flash_splits_cap = 0;
+    float* d_sparse_k = nullptr;       ///< one page of K f32, the append's source
+    float* d_sparse_v = nullptr;
+    float* d_kvscratch = nullptr;      ///< [NLOG][2][KVROW]: a decode's own K/V row, appended after the step
+    int64_t store_keys = 0;            ///< tokens appended to the store
+    int32_t* d_store_pages = nullptr;  ///< a prefill's page list (select_pages_for_block's output)
+    int64_t sparse_kv_vram = 0, sparse_kv_host = 0;
+    bool flash_attn = true;
+    float* d_prefill_q = nullptr;      ///< [max_cols][NHEADS][HD]: a block-sparse prefill's queries, per head
+    size_t prefill_q_cap = 0;
+    std::vector<float> h_page_k, h_page_v;
+
     ~Impl() { release_all(); }
 
     void release_all();
@@ -693,6 +733,29 @@ struct GpuModel::Impl {
 
     void forward(const int32_t* ids, int n, float* logits_host);
     void apply(int il, int ip, int ncols, int base);
+    // MR-7c P5: the store's side of one full-attention slot's write, and the two attention forms over it.
+    bool sparse_open();
+    bool sparse_full_slot(int il) const { return store != nullptr && il >= 0 && il < NLOG && full_layer_of[il] >= 0; }
+    void sparse_append(int il, const float* d_k, const float* d_v, int pos, cudaStream_t s);
+    void sparse_attention(int il, int ncols, int base, bool captured, float* q, float* r, const float* sink,
+                          float* attn);
+    void sparse_prefill_attention(int il, int ncols, int base, float* q, float* r, const float* sink, float* attn);
+    /// The Split-K partials, grown to `splits` columns ONCE and never freed inside a run: a queued kernel may still
+    /// read the old buffer, so a regrow drains the stream first (and only ever happens outside a capture).
+    bool ensure_flash_partial(int splits) {
+        if (splits <= flash_splits_cap && d_flash_partial != nullptr) return true;
+        if (d_flash_partial) {
+            CK(cudaStreamSynchronize(stream));
+            cudaFree(d_flash_partial);
+            d_flash_partial = nullptr;
+            flash_splits_cap = 0;
+        }
+        CK(cudaMalloc((void**) &d_flash_partial, attention_partial_floats(splits, 1) * sizeof(float)));
+        flash_splits_cap = splits;
+        return true;
+    }
+    /// The decode's own key into the store, once per step and OUTSIDE any graph: one append a full-attention slot.
+    void flush_sparse(int pos);
     void control_into(float* dst, const float* cur, const float* msg, const Block& b, int j, int ncols);
     void moe_apply(const Block& b, int ncols, int base);
     void head_row(int ncols, float* logits_host);
@@ -948,6 +1011,16 @@ void GpuModel::Impl::release_all() {
         cudaStreamDestroy(copy_stream);
     }
     copy_stream = nullptr;
+    // MR-7c P5: the paged store (it owns a pinned pool and its own VRAM tiers) and the sparse buffers
+    if (store) {
+        strata::memory::paged_select_free(sel);
+        store.reset();
+    }
+    for (void** p : {(void**) &d_sel_args, (void**) &d_sel_q, (void**) &d_flash_partial, (void**) &d_sparse_k,
+                     (void**) &d_sparse_v, (void**) &d_store_pages, (void**) &d_prefill_q, (void**) &d_kvscratch}) {
+        if (*p) cudaFree(*p);
+        *p = nullptr;
+    }
     if (stream) cudaStreamDestroy(stream);
     stream = nullptr;
 }
@@ -1073,6 +1146,9 @@ void GpuModel::Impl::place_experts() {
         const bool swa = !(phys == 5 || phys == 11 || phys == 17 || phys == 23);
         int cap = WINDOW;
         if (!swa) cap = std::max(kFullCapFloor, env_int("STRATA_INK2_FULL_CAP", kFullCapFloor));
+        // MR-7c P5: under the paged store a full-attention slot allocates no cache (its KV lives in the pinned pool),
+        // so the context reservation is the store's bounded tiers and not `--max-context` x the cache.
+        if (!swa && sparse.sparse_kv) cap = 0;
         state += 2 * (int64_t) kv_bytes(kv_mode, KVROW, cap);
         state += 2 * (int64_t) (NCONV - 1) * KVROW * sizeof(float);
         state += 2 * (int64_t) (NCONV - 1) * NE * sizeof(float);
@@ -1211,6 +1287,9 @@ bool GpuModel::Impl::prefill_tiles_alloc() {
 
 void GpuModel::Impl::init_slots() {
     slots.resize((size_t) NLOG);
+    n_full_slots = 0;
+    for (int il = 0; il < NLOG; ++il) full_layer_of[il] = -1;
+    store_slots.clear();
     for (int il = 0; il < NLOG; ++il) {
         Slot& s = slots[(size_t) il];
         const int phys = il < NPHYS ? il : CORE0 + (il - NPHYS) % (CORE1 - CORE0);
@@ -1221,9 +1300,17 @@ void GpuModel::Impl::init_slots() {
             const int cap = env_int("STRATA_INK2_FULL_CAP", kFullCapFloor);
             if (cap > s.cap) s.cap = cap;
         }
-        CK(cudaMalloc(&s.ck, kv_bytes(kv_mode, KVROW, s.cap)));
-        CK(cudaMalloc(&s.cv, kv_bytes(kv_mode, KVROW, s.cap)));
-        state_bytes += 2 * kv_bytes(kv_mode, KVROW, s.cap);
+        // MR-7c P5: a full-attention slot whose KV lives in the paged store owns no VRAM cache of its own (the store
+        // holds the sink, tail and hot tiers), so `ctx` no longer prices its growth at all.
+        if (!s.swa && store) {
+            full_layer_of[il] = n_full_slots++;
+            store_slots.push_back(il);
+            s.cap = 0;
+        } else {
+            CK(cudaMalloc(&s.ck, kv_bytes(kv_mode, KVROW, s.cap)));
+            CK(cudaMalloc(&s.cv, kv_bytes(kv_mode, KVROW, s.cap)));
+            state_bytes += 2 * kv_bytes(kv_mode, KVROW, s.cap);
+        }
         const size_t hkv = (size_t) (NCONV - 1) * KVROW * sizeof(float);
         const size_t hne = (size_t) (NCONV - 1) * NE * sizeof(float);
         CK(cudaMalloc(&s.hk, hkv));
@@ -1247,6 +1334,11 @@ void GpuModel::Impl::reset_state() {
     graphs_invalidate("reset_state");
     pos = 0;
     msg_on = false;
+    // MR-7c P5: the store is cleared too (its host pool, index, tiers and counters all go back to a fresh sequence)
+    if (store) {
+        store->reset(stream);
+        store_keys = 0;
+    }
     for (auto& s : slots) {
         if (s.cap > 0) {
             CK(cudaMemsetAsync(s.ck, 0, kv_bytes(kv_mode, KVROW, s.cap), stream));
@@ -1284,7 +1376,7 @@ void GpuModel::Impl::ensure_bank(int ncols) {
 }
 
 void GpuModel::Impl::ensure_cap(Slot& s, int need) {
-    if (s.swa || need < s.cap) return;
+    if (s.swa || s.cap <= 0 || need < s.cap) return;   // a store-backed full-attention slot owns no cache (cap 0)
     const int want = strata::core::ctx_grow_cap(s.cap, kFullCapFloor, need, ctx);
     if (want <= s.cap) return;   // the cells this run serves are already allocated (or the slot is at the floor)
     // MR-7b.2 P3a: a reallocation moves `s.ck`/`s.cv`, which a cached graph recorded as an argument - so the graphs go
@@ -1310,9 +1402,254 @@ void GpuModel::Impl::ensure_cap(Slot& s, int need) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// MR-7c P5: the paged-sparse full-attention KV, its two attention forms, and the block-sparse prefill.
+//
+// Registration is geometry only, as P4 designed it: Inkling's eight full-attention slots are one table row
+// (n_full_layers = 8, n_kv_heads = 8, n_q_heads = 16, head_dim = 128, page_size = 64, sink 512, tail 2,048), and the
+// 40 x 1,024-token sliding-window slots are untouched in their local VRAM rings.  Nothing in the store knows Inkling:
+// the rel-bias, the virtual zero sink and the GGUF tau stay in `ink2_kernels.cu` / this file, which is the module
+// boundary P5 must keep.
+//
+// VRAM at 1M tokens: the page pool is pinned host RAM (8 x 16,384 pages x 139,264 B = 17.0 GiB), and VRAM holds the
+// sink (8 pages) + tail (32 pages) + hot LRU (the flag, 512 MiB) + the union's scratch slots + the index.  At the
+// default top-K of 256 pages the scratch is 256 x 8 x 139,264 B = 272 MiB, and the index 8 x 16,384 x (2 x 1,024 + 40)
+// = 274 MiB: a context that used to need 1M cells x 8 slots of q8_0 cache fits in about a gibibyte of VRAM plus the
+// hot cache, whatever `--max-context` says.
+// ---------------------------------------------------------------------------------------------------------------
+bool GpuModel::Impl::sparse_open() {
+    if (!sparse.sparse_kv) return true;
+    strata::memory::PagedKvCfg c{};
+    c.n_full_layers = 8;
+    c.n_kv_heads = NKVH;
+    c.n_q_heads = NHEADS;
+    c.head_dim = HD;
+    c.page_size = sparse.page_size > 0 ? sparse.page_size : 64;
+    c.max_tokens = (int) std::max<int64_t>(ctx, (int64_t) NLOG * 1024);
+    c.kv_fmt_k = (strata::memory::KvFmt) sparse.kv_k;
+    c.kv_fmt_v = (strata::memory::KvFmt) sparse.kv_v;
+    c.sink_tokens = sparse.sink_tokens;
+    c.local_tail_tokens = sparse.local_tail_tokens;
+    // `hot_cache_bytes` is PER LAYER in the store (its LRU is one a layer), so the flag's budget is divided across the
+    // eight full-attention layers: `--inkling-sparse-hot-mib 512` means 512 MiB of hot cache for the whole store, not
+    // 4 GiB, which is what "VRAM stays bounded" has to mean on a 16 GB card.
+    const int hot_layers = std::max(1, 8);
+    c.hot_cache_bytes = ((size_t) sparse.hot_mib << 20) / (size_t) hot_layers;
+    if (c.top_k_pages < 1) c.top_k_pages = 1;
+    // The union must hold the mandatory tiers AND the ranked pages.  It must ALSO hold every page a prefill below the
+    // sparse threshold can see: the threshold is what bounds that list, so `prefill_threshold / page_size` pages is the
+    // worst case (`--inkling-sparse-prefill-threshold` is the user's knob, and the store's VRAM price follows it).
+    const int tier_pages = strata::memory::paged_kv_sink_pages(c) + strata::memory::paged_kv_tail_pages(c);
+    const int prefill_all_pages = (int) std::max<int64_t>(1, (sparse.prefill_threshold + c.page_size - 1) / c.page_size);
+    // `--inkling-sparse-topk` names TOKENS (default 16,384 = 256 pages of P=64), so the page count is that over the page
+    // size; 0 means "all pages" (the exact-parity gate's form).
+    const int ranked = sparse.sparse_topk > 0 ? std::max(1, sparse.sparse_topk / c.page_size) : paged_kv_pages(c);
+    // ... but the union's pages are ALSO its scratch slots (one a layer), so its size is VRAM the expert placement loses.
+    // The cap keeps a 262K-1M run's store small: below `kPrefillUnionCap` pages a prefill sees every page (exact); above
+    // it the page list is capped to the union, which is the block-sparse behaviour the threshold exists for.  256 pages
+    // covers an 8-16K all-pages prefill exactly and leaves the hot cache and the index the rest of the budget.
+    constexpr int kPrefillUnionCap = 256;
+    const int64_t union_pages = (int64_t) std::max(ranked, std::min(prefill_all_pages, kPrefillUnionCap)) + tier_pages;
+    const int64_t capped = std::min<int64_t>(union_pages, paged_kv_pages(c));
+    c.top_k_pages = (int) std::max<int64_t>(1, capped);
+    c.union_rows = 1;   // a decode is one row; the union and its scratch slots are priced for one
+    store_page_size = c.page_size;
+    store_channels = (int) strata::memory::paged_kv_channels(c);
+    store_page_k_bytes = strata::memory::paged_kv_page_k_bytes(c);
+    sparse_kv_host = (int64_t) strata::memory::paged_kv_host_pool_bytes(c);
+    sparse_kv_vram = (int64_t) strata::memory::paged_kv_vram_bytes(c);
+    const int64_t vram_free = [&] {
+        size_t f = 0, t = 0;
+        CK(cudaMemGetInfo(&f, &t));
+        return (int64_t) f;
+    }();
+    std::fprintf(stderr,
+                 "ink2gpu: paged-sparse KV on: %d full-attention layers, %dx%d heads x %d, page %d, %d pages a layer "
+                 "(%lld tokens); K %s / V %s; sink %d + tail %d tokens, hot %zu MiB total, top-K %d pages\n",
+                 c.n_full_layers, c.n_kv_heads, c.n_q_heads, c.head_dim, c.page_size,
+                 strata::memory::paged_kv_pages(c), (long long) c.max_tokens,
+                 strata::memory::kv_fmt_name(c.kv_fmt_k), strata::memory::kv_fmt_name(c.kv_fmt_v), c.sink_tokens,
+                 c.local_tail_tokens, (size_t) sparse.hot_mib, c.top_k_pages);
+    std::fprintf(stderr,
+                 "ink2gpu: paged-sparse KV price: pinned host RAM %.2f GiB, store VRAM %.1f MiB (of %lld MiB free)\n",
+                 (double) sparse_kv_host / 1073741824.0, (double) sparse_kv_vram / 1048576.0,
+                 (long long) (vram_free >> 20));
+    if (sparse_kv_vram > vram_free) {
+        std::fprintf(stderr, "ink2gpu: the paged-sparse store needs %.1f MiB of VRAM but %lld MiB is free\n",
+                     (double) sparse_kv_vram / 1048576.0, (long long) (vram_free >> 20));
+        return false;
+    }
+    try {
+        store = std::make_unique<strata::memory::PagedSparseKv>(c, stream);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "ink2gpu: the paged-sparse store could not be opened: %s\n", e.what());
+        store.reset();
+        return false;
+    }
+    strata::memory::paged_select_init(sel, c, 1, stream);
+    if (sel.max_selected <= 0) {
+        std::fprintf(stderr, "ink2gpu: the paged-sparse store selected no union capacity\n");
+        store.reset();
+        return false;
+    }
+    CK(cudaMalloc((void**) &d_sel_args, sizeof(strata::memory::PagedSelectArgs)));
+    CK(cudaMemsetAsync(d_sel_args, 0, sizeof(strata::memory::PagedSelectArgs), stream));
+    CK(cudaMalloc((void**) &d_sel_q, (size_t) NHEADS * HD * sizeof(float)));
+    CK(cudaMalloc((void**) &d_sparse_k, (size_t) store_page_size * store_channels * sizeof(float)));
+    CK(cudaMalloc((void**) &d_sparse_v, (size_t) store_page_size * store_channels * sizeof(float)));
+    CK(cudaMalloc((void**) &d_store_pages, (size_t) std::max(1, c.top_k_pages) * sizeof(int32_t)));
+    return true;
+}
+
+/// One full-attention slot's chunk of keys into the store: the page's K/V as f32 rows, appended at its fill.
+void GpuModel::Impl::sparse_append(int il, const float* d_k, const float* d_v, int pos, cudaStream_t s) {
+    if (!sparse_full_slot(il)) return;
+    const int page = pos / store_page_size;
+    const int within = pos % store_page_size;
+    // The kernel wrote this column's K/V row into the store's f32 page staging, then `append_page` quantizes it into the
+    // pinned pool at the page's fill offset.  The staging buffers are one column (the caller's K is column-per-token
+    // with KVROW rows a column, exactly the page's row layout).
+    (void) within;
+    try {
+        store->append_page(full_layer_of[il], page, d_k, d_v, 1, s);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "ink2gpu: paged-sparse append failed at slot %d, position %d: %s\n", il, pos, e.what());
+        std::exit(1);
+    }
+}
+
+/// The decode/prefill attention of one full-attention slot under the store.  Eagerly it selects, then attends; captured
+/// (`captured` true) both calls read the step's position from `d_step_args` and neither touches the host.
+void GpuModel::Impl::sparse_attention(int il, int ncols, int base, bool captured, float* q, float* r,
+                                      const float* sink, float* attn) {
+    if (!sparse_full_slot(il)) return;
+    const int layer = full_layer_of[il];
+    const strata::memory::KvFmt fk = store->cfg().kv_fmt_k, fv = store->cfg().kv_fmt_v;
+    const int mk = fk == strata::memory::KvFmt::Q8_0 ? KV_MODE_Q8
+                   : fk == strata::memory::KvFmt::Q4_0 ? KV_MODE_Q4
+                                                       : KV_MODE_F32;
+    const int mv = fv == strata::memory::KvFmt::Q8_0 ? KV_MODE_Q8
+                   : fv == strata::memory::KvFmt::Q4_0 ? KV_MODE_Q4
+                                                       : KV_MODE_F32;
+    // the step's own K/V row (column-0 of this call) is the live key: it is not in the store until `flush_sparse` runs
+    const float* live_k = d_kvscratch + (size_t) il * 2 * KVROW;
+    const float* live_v = live_k + KVROW;
+    for (int c = 0; c < ncols; ++c) {
+        // the selector reads [M][n_q_heads][head_dim] f32; this one column's q is exactly one row of that layout
+        CK(cudaMemcpyAsync(d_sel_q, q + (size_t) c * (size_t) (NHEADS * HD), (size_t) NHEADS * HD * sizeof(float),
+                           cudaMemcpyDeviceToDevice, stream));
+        strata::memory::PagedSelectArgs& a = h_sel_args;   // the member: a capture bakes this host address
+        a = strata::memory::PagedSelectArgs{};
+        a.q = d_sel_q;
+        a.seq_len = base + c;   // the positions the store holds (a captured replay ignores it: `args->pos` wins)
+        a.m = 1;
+        a.top_k = sparse.sparse_topk > 0 ? std::max(1, sparse.sparse_topk / store_page_size)
+                                        : store->pages_per_layer();
+        a.include_tiers = 1;
+        CK(cudaMemcpyAsync(d_sel_args, &a, sizeof(a), cudaMemcpyHostToDevice, stream));
+        store->select_and_gather_dev(layer, d_sel_args, sel, stream);
+        const int splits = attention_splits((int64_t) base + c + 1);
+        // one split needs no partial buffer and no combine kernel: it starts at the sink exactly as a merged single
+        // split would, so the common short-context case is one launch and no extra memory traffic
+        float* partial = splits > 1 ? d_flash_partial : nullptr;
+        if (captured) {
+            attention_paged_captured(mk, mv, q + (size_t) c * (size_t) (NHEADS * HD), live_k, live_v,
+                                     r + (size_t) c * (size_t) (NHEADS * RELLEN), sink + (size_t) c * NHEADS,
+                                     blocks[(size_t) slots[(size_t) il].phys].relbias.f(), sel.d_selected, sel.d_ptrs,
+                                     sel.d_n, store_page_size, (int) store_page_k_bytes, store_channels, d_step_args, 1,
+                                     splits, partial, attn + (size_t) c * (size_t) (NHEADS * HD), stream);
+        } else {
+            attention_paged(mk, mv, q + (size_t) c * (size_t) (NHEADS * HD), live_k, live_v,
+                            r + (size_t) c * (size_t) (NHEADS * RELLEN), sink + (size_t) c * NHEADS,
+                            blocks[(size_t) slots[(size_t) il].phys].relbias.f(), sel.d_selected, sel.d_ptrs, sel.d_n,
+                            store_page_size, (int) store_page_k_bytes, store_channels, base + c, (int) store_keys, 1,
+                            splits, partial, attn + (size_t) c * (size_t) (NHEADS * HD), stream);
+        }
+    }
+}
+
+/// A prefill chunk over the store: below the sparse threshold every used page is passed, so the numbers are the dense
+/// path's; above it the block hook picks `sink + tail + top-K` from the same INT8 index, which is what makes 128K-1M
+/// prefill linear in the chunk (times the window count) instead of quadratic in the sequence.
+///
+/// Causality is monotone in the position, so the LAST column of the chunk can see a superset of every earlier column's
+/// keys.  The chunk therefore takes one page list - every page visible at its end, or the block hook's union - and the
+/// kernel itself tests `key_pos <= pos` per column.  The list is walked in windows of the union's capacity, so the
+/// memory is bounded by the union, not by the sequence.
+void GpuModel::Impl::sparse_prefill_attention(int il, int ncols, int base, float* q, float* r, const float* sink,
+                                              float* attn) {
+    if (!sparse_full_slot(il)) return;
+    const int layer = full_layer_of[il];
+    const int64_t seq = (int64_t) base + ncols;   // keys visible after this chunk has been appended
+    const int used_pages = (int) std::min<int64_t>((seq + store_page_size - 1) / store_page_size,
+                                                   store->pages_per_layer());
+    const bool block_sparse = sparse.sparse_topk > 0 && seq > sparse.prefill_threshold;
+    const strata::memory::KvFmt fk = store->cfg().kv_fmt_k, fv = store->cfg().kv_fmt_v;
+    const int mk = fk == strata::memory::KvFmt::Q8_0 ? KV_MODE_Q8
+                   : fk == strata::memory::KvFmt::Q4_0 ? KV_MODE_Q4
+                                                       : KV_MODE_F32;
+    const int mv = fv == strata::memory::KvFmt::Q8_0 ? KV_MODE_Q8
+                   : fv == strata::memory::KvFmt::Q4_0 ? KV_MODE_Q4
+                                                       : KV_MODE_F32;
+    std::vector<int32_t> pages;
+    if (block_sparse) {
+        const size_t need = (size_t) ncols * (size_t) (NHEADS * HD);
+        if (prefill_q_cap < need) {
+            if (d_prefill_q) cudaFree(d_prefill_q);
+            CK(cudaMalloc((void**) &d_prefill_q, need * sizeof(float)));
+            prefill_q_cap = need;
+        }
+        // the hook reads [tokens][n_q_heads][head_dim]; this chunk is column-per-token (each column's heads are
+        // contiguous), so one contiguous copy is the same bytes and no transpose is needed.
+        CK(cudaMemcpyAsync(d_prefill_q, q, need * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        const int topk = sparse.sparse_topk > 0 ? std::max(1, sparse.sparse_topk / store_page_size) : 1;
+        const int got = store->select_pages_for_block(layer, d_prefill_q,
+                                                      std::min(ncols, strata::memory::PAGED_KV_MAX_BLOCK), (int) seq,
+                                                      topk, d_store_pages, stream);
+        pages.resize((size_t) std::max(0, got));
+        if (!pages.empty())
+            CK(cudaMemcpyAsync(pages.data(), d_store_pages, pages.size() * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                               stream));
+        CK(cudaStreamSynchronize(stream));
+    } else {
+        pages.resize((size_t) used_pages);
+        for (int p = 0; p < used_pages; ++p) pages[(size_t) p] = p;
+    }
+    // One union, one launch: the store's selection capacity is sized for the largest list this run's prefill can need
+    // (`prefill_threshold` pages below the threshold, the block hook's top-K above it), so a chunk never walks the list
+    // in windows - which is what keeps the numbers the dense path's and the code one gather plus one kernel.
+    if (!pages.empty()) {
+        const size_t take = std::min<size_t>((size_t) sel.max_selected, pages.size());
+        if (block_sparse && pages.size() > take)
+            std::fprintf(stderr, "ink2gpu: prefill page list %zu is above the union's %zu; attending to the first %zu\n",
+                         pages.size(), take, take);
+        CK(cudaMemcpyAsync(d_store_pages, pages.data(), take * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        const int gathered = store->gather_pages(layer, d_store_pages, (int) take, sel, stream);
+        if (gathered > 0) {
+            for (int c = 0; c < ncols; ++c) {
+                attention_paged_window(mk, mv, q + (size_t) c * (size_t) (NHEADS * HD),
+                                       r + (size_t) c * (size_t) (NHEADS * RELLEN), sink + (size_t) c * NHEADS,
+                                       blocks[(size_t) slots[(size_t) il].phys].relbias.f(), sel.d_selected,
+                                       sel.d_ptrs, sel.d_n, store_page_size, (int) store_page_k_bytes, store_channels,
+                                       base + c, (int) seq, nullptr, 1, 0, 3,
+                                       attn + (size_t) c * (size_t) (NHEADS * HD), stream);
+            }
+        }
+    }
+}
+
+void GpuModel::Impl::flush_sparse(int pos) {
+    if (!store) return;
+    for (int il : store_slots) {
+        const float* ks = d_kvscratch + (size_t) il * 2 * KVROW;
+        const float* vs = ks + KVROW;
+        sparse_append(il, ks, vs, pos, stream);
+    }
+    store_keys = std::max<int64_t>(store_keys, (int64_t) pos + 1);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // One application (the host's `run_layer`, over `ncols` columns at positions base..base+ncols-1)
 // ---------------------------------------------------------------------------------------------------------------
-
 /// `cat` is what the host calls it: `[rmsplain(cur) ; rmsplain(msg)]` stacked on the ROW axis, so a column is
 /// `2*NE` values with `cur` first.  `rmsplain`/`rmsnorm` stride a column by `ne0`, so writing the two halves into one
 /// `2*NE * ncols` buffer at `0` and `NE*ncols` gives `[2][ncols][NE]`, not `[ncols][2*NE]` - and `gemv_f32` reads the
@@ -1886,11 +2223,49 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
 
     {
     ProfZone za(b.swa ? PC_ATTN_SWA : PC_ATTN_FULL);   // the slot's kv_store and attention
-    if (pa == nullptr) {
+    if (!b.swa && sparse_full_slot(il)) {
+        // MR-7c P5: this slot's KV lives in the paged store.
+        //   * a DECODE attends first (the step's own key arrives as the live row) and copies its K/V into the slot's
+        //     scratch; `forward` appends it to the store after the step, outside any graph - the store's append does
+        //     host bookkeeping, and a captured body can only record kernels.
+        //   * a PREFILL appends its whole chunk FIRST, so the causal test in the attention has the keys it needs.
+        const int64_t n_k = (int64_t) base + (pa != nullptr ? graph_pos_top : base + c - 1) + 1;
+        const int splits = attention_splits(n_k);
+        ensure_flash_partial(splits);
+        if (c > 1) {
+            for (int cc = 0; cc < c; ++cc)
+                sparse_append(il, w.k + (size_t) cc * KVROW, w.v + (size_t) cc * KVROW, base + cc, stream);
+            store_keys = std::max<int64_t>(store_keys, (int64_t) base + c);
+            sparse_prefill_attention(il, c, base, w.proj, w.proj2, w.sink, w.attn);
+        } else {
+            // The step's own K/V is the LIVE key the attention needs (the store holds 0..pos-1), so it goes into the
+            // scratch FIRST and the attention reads it from there; `flush_sparse` then appends the same bytes after the
+            // step (outside any graph).  Copying it afterwards - the obvious order - makes the step attend to the
+            // previous step's row, a one-token drift that 48 layers amplify into a wide logit band.
+            float* ks = d_kvscratch + ((size_t) il * 2 + 0) * KVROW;
+            float* vs = d_kvscratch + ((size_t) il * 2 + 1) * KVROW;
+            CK(cudaMemcpyAsync(ks, w.k, sizeof(float) * KVROW, cudaMemcpyDeviceToDevice, stream));
+            CK(cudaMemcpyAsync(vs, w.v, sizeof(float) * KVROW, cudaMemcpyDeviceToDevice, stream));
+            sparse_attention(il, c, base, pa != nullptr, w.proj, w.proj2, w.sink, w.attn);
+        }
+    } else if (pa == nullptr) {
         ensure_cap(slot, base + c - 1);
         kv_store(kv_mode, slot.ck, slot.cv, w.k, w.v, base, nullptr, c, b.swa ? 1 : 0, slot.cap, stream);
-        attention_n(kv_mode, w.proj, slot.ck, slot.cv, w.proj2, w.sink, b.relbias.f(), base, nullptr, c, b.swa ? 1 : 0,
-                    slot.cap, w.attn, stream);
+        if (!b.swa && flash_attn) {
+            // MR-7c P5 (a): the dense Split-K FlashDecoding over this slot's own VRAM cache
+            const int64_t n_k = (int64_t) base + c;
+            const int splits = attention_splits(n_k);
+            ensure_flash_partial(splits);
+            for (int cc = 0; cc < c; ++cc)
+                attention_flash(kv_mode, w.proj + (size_t) cc * (size_t) (NHEADS * HD), slot.ck, slot.cv,
+                                w.proj2 + (size_t) cc * (size_t) (NHEADS * RELLEN), w.sink + (size_t) cc * NHEADS,
+                                b.relbias.f(), base + cc, nullptr, 1, b.swa ? 1 : 0, splits,
+                                splits > 1 ? d_flash_partial : nullptr, w.attn + (size_t) cc * (size_t) (NHEADS * HD),
+                                stream);
+        } else {
+            attention_n(kv_mode, w.proj, slot.ck, slot.cv, w.proj2, w.sink, b.relbias.f(), base, nullptr, c,
+                        b.swa ? 1 : 0, slot.cap, w.attn, stream);
+        }
     } else {
         // P3a: the captured form.  The KV row's position is `d_step_args` (the kernel already read it from `pos_d`; the
         // host base is passed as 0 so a stale argument can never be mistaken for the real position), the growth bound
@@ -1899,10 +2274,18 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
         const int key_pos = graph_pos_top;
         const int lo = b.swa ? (key_pos - RELEXT + 1 > 0 ? key_pos - RELEXT + 1 : 0) : 0;
         const int n_k = key_pos - lo + 1;
-        const int tiled = n_k > kAttnSinglePass ? 1 : 0;
-        const size_t smem = tiled ? (size_t) kAttnTile * 2 * sizeof(float) : attention_smem(n_k);
-        attention_captured(kv_mode, w.proj, slot.ck, slot.cv, w.proj2, w.sink, b.relbias.f(), d_step_args, key_pos, smem,
-                           tiled, c, b.swa ? 1 : 0, w.attn, stream);
+        if (!b.swa && flash_attn) {
+            // the captured form of the dense Split-K kernel: the position is `d_step_args`, the split count is the
+            // bucket's (graph_prepare sized it), and no host value is read at replay
+            const int splits = attention_splits((int64_t) key_pos + 1);
+            attention_flash_captured(kv_mode, w.proj, slot.ck, slot.cv, w.proj2, w.sink, b.relbias.f(), d_step_args, 1,
+                                     splits, splits > 1 ? d_flash_partial : nullptr, w.attn, stream);
+        } else {
+            const int tiled = n_k > kAttnSinglePass ? 1 : 0;
+            const size_t smem = tiled ? (size_t) kAttnTile * 2 * sizeof(float) : attention_smem(n_k);
+            attention_captured(kv_mode, w.proj, slot.ck, slot.cv, w.proj2, w.sink, b.relbias.f(), d_step_args, key_pos,
+                               smem, tiled, c, b.swa ? 1 : 0, w.attn, stream);
+        }
     }
     }
 
@@ -2155,7 +2538,16 @@ bool GpuModel::Impl::graph_run(int kind, int il0, int count, int bucket, const s
 /// workspace is already the widest a decode uses.  A no-op when the step is eager.
 void GpuModel::Impl::graph_prepare(int64_t pos_top) {
     if (pos_top < 0) return;
-    for (auto& s : slots) ensure_cap(s, (int) pos_top);
+    for (int il = 0; il < NLOG; ++il) {
+        if (sparse_full_slot(il)) continue;   // MR-7c P5: the store's context is bounded, nothing to grow
+        ensure_cap(slots[(size_t) il], (int) pos_top);
+    }
+    // MR-7c P5: the Split-K partial buffer for the bucket's top position, so a replay never allocates.  The store's
+    // page pool is sized once at open (it is a ring over `max_tokens`), so nothing else on this path can grow.
+    if (flash_attn && (store != nullptr || !slots.empty())) {
+        const int splits = attention_splits(pos_top + 1);
+        ensure_flash_partial(splits);
+    }
 }
 
 /// The three passes' loop core, exactly as `forward` ran them inline before P3a: the prelude's bank restored per pass,
@@ -2340,6 +2732,9 @@ void GpuModel::Impl::forward(const int32_t* ids, int n, float* logits_host) {
         if (prof_step) g_prof.close_step(stream);
         g_zone = false;
         pos += n;
+        // MR-7c P5: the step's own key into the store, outside the graph (a store append is host bookkeeping around
+        // kernels, and the attention already read the key from the scratch row).  A prefill appended its chunk itself.
+        if (n == 1) flush_sparse(base);
         return;
     }
 
@@ -2437,6 +2832,8 @@ void GpuModel::Impl::forward(const int32_t* ids, int n, float* logits_host) {
     if (prof_step) g_prof.close_step(stream);
     g_zone = false;
     pos += n;
+    // MR-7c P5: a decode's own key into the store, after the step and outside any captured body
+    if (n == 1) flush_sparse(base);
 }
 
 /// MR-7b.2 P3a: the maximal run of consecutive VRAM-resident applications from `il` on.  A pinned (or missing) layer
@@ -2516,11 +2913,26 @@ GpuModel::~GpuModel() = default;
 
 std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t context, const TauParams& tau,
                                          std::string& err) {
+    return open(gm, context, tau, SparseCfg{}, err);
+}
+
+std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t context, const TauParams& tau,
+                                         const SparseCfg& sparse_cfg, std::string& err) {
     auto impl = std::make_unique<Impl>();
     impl->gm = &gm;
     impl->ctx = context > 0 ? context : kDefaultContext;
     impl->tau_floor = tau.floor >= 1 ? tau.floor : 8192;
     impl->tau_alpha = tau.alpha >= 0.0f ? tau.alpha : 0.1f;
+    impl->sparse = sparse_cfg;
+    // MR-7c P5: STRATA_INK2_NO_FLASH_ATTN=1 keeps the legacy full-attention kernel on the same binary as the oracle a
+    // parity gate compares the Split-K one against (`--inkling-sparse-kv` decides the store, separately).
+    impl->flash_attn = [] {
+        const char* e = std::getenv("STRATA_INK2_NO_FLASH_ATTN");
+        return !(e != nullptr && e[0] == '1');
+    }();
+    if (!impl->flash_attn)
+        std::fprintf(stderr, "ink2gpu: STRATA_INK2_NO_FLASH_ATTN=1: the legacy full-attention kernel (the Split-K "
+                             "oracle)\n");
     const cudaError_t e = cudaStreamCreateWithFlags(&impl->stream, cudaStreamNonBlocking);
     if (e != cudaSuccess) {
         err = std::string("ink2gpu: the CUDA stream could not be created: ") + cudaGetErrorString(e);
@@ -2567,10 +2979,24 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t co
         return !(e != nullptr && e[0] == '1');
     }();
     impl->load_dense();
+    // MR-7c P5: the paged store must exist before the slots are allocated (a full-attention slot's VRAM cache is the
+    // store's job under it) and after the dense weights (its VRAM price is checked against what is still free).
+    bool sparse_ok = true;
+    if (impl->sparse.sparse_kv) {
+        sparse_ok = impl->sparse_open();
+        if (!sparse_ok) {
+            err = "the paged-sparse KV store could not be opened (see the lines above)";
+            return nullptr;
+        }
+    }
     impl->place_experts();
     impl->init_slots();
     impl->ensure_work(impl->max_cols);
     impl->ensure_bank(impl->max_cols);
+    if (impl->store) {
+        CK(cudaMalloc((void**) &impl->d_kvscratch, (size_t) NLOG * 2 * KVROW * sizeof(float)));
+        CK(cudaMemsetAsync(impl->d_kvscratch, 0, (size_t) NLOG * 2 * KVROW * sizeof(float), impl->stream));
+    }
     // the prompt tiles go last: place_experts already held their bytes back out of the expert budget
     const bool tiles = !impl->gemv_prefill && impl->prefill_tiles_alloc();
     if (impl->gemv_prefill)
@@ -2624,6 +3050,10 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t co
     // P3a's path, and a step captured without it falls back to P3a's three graphs.  It is opened whatever
     // `STRATA_INK2_NO_GRAPH` says, so the doorbell can also be measured on the eager path.
     impl->cpu_moe_open();
+
+    // MR-7c P5: the flash partials for the widest key range this run can take (a decode's splits, sized once at open so
+    // no step or captured body ever grows the buffer; the store's decode and the dense kernel share it).
+    if (impl->flash_attn) impl->ensure_flash_partial(attention_splits(std::max<int64_t>(impl->ctx, kFullCapFloor)));
 
     const cudaError_t sync = cudaDeviceSynchronize();
     if (sync != cudaSuccess) {
@@ -2717,6 +3147,30 @@ void GpuModel::vram(size_t& dense, size_t& experts, size_t& state, size_t& stagi
 }
 
 void GpuModel::residency(std::string& note) const { note = impl_->res.note(); }
+
+void GpuModel::sparse_vram(size_t& host_pinned, size_t& vram) const {
+    host_pinned = (size_t) impl_->sparse_kv_host;
+    vram = (size_t) impl_->sparse_kv_vram;
+}
+
+void GpuModel::sparse_note(std::string& note) const {
+    note.clear();
+    if (!impl_->store) return;
+    char buf[512];
+    const auto& c = impl_->store->cfg();
+    char topk[32];
+    if (impl_->sparse.sparse_topk > 0) std::snprintf(topk, sizeof(topk), "%d", impl_->sparse.sparse_topk);
+    else std::snprintf(topk, sizeof(topk), "all");
+    std::snprintf(buf, sizeof(buf),
+                  "paged-sparse KV: %d full-attention layers, page %d, %d pages a layer, K %s / V %s, sink %d + tail %d "
+                  "tokens, hot %d slots, top-K %s pages, prefill sparse above %lld tokens, pinned host %.2f GiB, store "
+                  "VRAM %.1f MiB",
+                  c.n_full_layers, c.page_size, impl_->store->pages_per_layer(), strata::memory::kv_fmt_name(c.kv_fmt_k),
+                  strata::memory::kv_fmt_name(c.kv_fmt_v), c.sink_tokens, c.local_tail_tokens, impl_->store->hot_slots(),
+                  topk, (long long) impl_->sparse.prefill_threshold, (double) impl_->sparse_kv_host / 1073741824.0,
+                  (double) impl_->sparse_kv_vram / 1048576.0);
+    note = buf;
+}
 
 size_t GpuModel::pinned_experts() const { return impl_->res.pinned_experts(); }
 

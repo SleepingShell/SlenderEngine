@@ -33,6 +33,28 @@ struct TauParams {
 /// returns it to a fresh sequence without reloading the weights.
 class GpuModel {
 public:
+    /// MR-7c P5: where the eight full-attention slots' KV lives, and how far back they look.
+    ///   * `sparse_kv` false (the default): the existing VRAM cache per full-attention slot, `--max-context` cells deep.
+    ///   * `sparse_kv` true: `strata::memory::PagedSparseKv` - the pinned host page pool holds the whole cache, VRAM
+    ///     keeps the sink, the local tail and a hot LRU, so the VRAM context reservation stays bounded at any
+    ///     `--max-context` (up to 1M).
+    ///   * `sparse_topk` is the page union the decode attends to (`0` = every page: the exact-parity gate); `hot_mib`
+    ///     the hot LRU's budget; `prefill_threshold` the token count above which a prefill goes block-sparse.
+    ///   * `kv_kv` is the store's own (K, V) format pair, independent of the SWA slots' `--inkling-kv` mode.
+    ///   * `flash` is the Split-K FlashDecoding kernel (default on; `STRATA_INK2_NO_FLASH_ATTN=1` is the legacy oracle).
+    struct SparseCfg {
+        bool sparse_kv = false;
+        bool flash = true;
+        int sparse_topk = 0;        ///< pages the decode union attends to; 0 = all
+        int page_size = 64;
+        int sink_tokens = 512;
+        int local_tail_tokens = 2048;
+        size_t hot_mib = 512;
+        int64_t prefill_threshold = 65536;
+        int kv_k = 1;               ///< KV_MODE_Q8 (the store's q8_0)
+        int kv_v = 2;               ///< KV_MODE_Q4 (the store's q4_0)
+    };
+
     /// Load the dense weights from `gm`, place the experts (the loop core resident, the outer layers as far as the
     /// budget allows, the rest in one pinned arena), and allocate the 48 slots' state.  `context` is the run's
     /// `--max-context`: the most cells the full-attention slots may grow to (the sliding ones are a fixed window);
@@ -40,6 +62,9 @@ public:
     /// `err` gets a sentence on failure.
     static std::unique_ptr<GpuModel> open(const strata::GgufModel& gm, int64_t context, const TauParams& tau,
                                           std::string& err);
+    /// MR-7c P5: the same, with the full-attention KV placement and the flash/paged switches named explicitly.
+    static std::unique_ptr<GpuModel> open(const strata::GgufModel& gm, int64_t context, const TauParams& tau,
+                                          const SparseCfg& sparse, std::string& err);
 
     ~GpuModel();
     GpuModel(const GpuModel&) = delete;
@@ -57,6 +82,10 @@ public:
 
     /// Bytes of VRAM this model holds: the dense weights, the resident experts, the 48 slots' state, the staging.
     void vram(size_t& dense, size_t& experts, size_t& state, size_t& staging) const;
+    /// MR-7c P5: the paged store's price, when one is open: the pinned host pool and the store's VRAM tiers.
+    void sparse_vram(size_t& host_pinned, size_t& vram) const;
+    /// MR-7c P5: one line on the sparse placement (store geometry, tiers, the page union), empty when off.
+    void sparse_note(std::string& note) const;
     /// One line on the placement (which layers are resident, how much is pinned).
     void residency(std::string& note) const;
     /// Bytes of expert weights in the pinned host arena.

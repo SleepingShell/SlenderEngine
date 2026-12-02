@@ -1849,9 +1849,9 @@ public:
     /// (MR-6) instead of the GPU one - the oracle for MR-7a's gates, `--inkling-cpu` or STRATA_INK2_CPU=1.  `ctx`: the
     /// cells this run serves (`--max-context`, read by inkling2_open); 0 keeps the model's own ceiling.
     InkSession(std::shared_ptr<const strata::GgufModel> gm, bool replay, bool cpu, int64_t ctx, int tau_floor,
-               float tau_alpha)
+               float tau_alpha, const strata::ink2gpu::GpuModel::SparseCfg& sparse = {})
         : gm_(std::move(gm)), c_(*gm_), replay_(replay), cpu_(cpu), ctx_(ctx > 0 ? ctx : kMaxTokens),
-          tau_floor_(tau_floor), tau_alpha_(tau_alpha) {
+          tau_floor_(tau_floor), tau_alpha_(tau_alpha), sparse_(sparse) {
         c_.tau_floor = tau_floor_;
         c_.tau_alpha = tau_alpha_;
         c_.load();
@@ -1951,7 +1951,7 @@ private:
         strata::ink2gpu::TauParams tp;
         tp.floor = tau_floor_;
         tp.alpha = tau_alpha_;
-        gpu_ = strata::ink2gpu::GpuModel::open(*gm_, ctx_, tp, err);
+        gpu_ = strata::ink2gpu::GpuModel::open(*gm_, ctx_, tp, sparse_, err);
         if (!gpu_) {
             std::fprintf(stderr, "strata-q36: inkling2: the GPU path is unavailable (%s); using the host forward\n",
                          err.c_str());
@@ -1970,6 +1970,15 @@ private:
                      (dense + experts + staging + state) / 1073741824.0,
                      (double) gpu_->pinned_experts() / 1073741824.0);
         std::fprintf(stderr, "strata-q36: %s\n", note.c_str());
+        if (sparse_.sparse_kv) {
+            size_t host_pinned = 0, store_vram = 0;
+            gpu_->sparse_vram(host_pinned, store_vram);
+            std::string snote;
+            gpu_->sparse_note(snote);
+            if (!snote.empty()) std::fprintf(stderr, "strata-q36: %s\n", snote.c_str());
+            (void) host_pinned;
+            (void) store_vram;
+        }
     }
 
     bool run() {
@@ -1989,6 +1998,7 @@ private:
     std::unique_ptr<strata::ink2gpu::GpuModel> gpu_;   ///< MR-7a: the device path (null: host, or replay)
     bool replay_ = false;
     bool cpu_ = false;
+    strata::ink2gpu::GpuModel::SparseCfg sparse_;   ///< MR-7c P5: the paged-sparse / Split-K configuration
     std::vector<int> ids_;
     std::vector<float> logits_;
     std::vector<int32_t> held_;
@@ -2003,8 +2013,9 @@ public:
 class InkBackend final : public strata::runtime::ModelBackend {
 public:
     InkBackend(std::shared_ptr<const strata::GgufModel> gm, bool replay, bool cpu, int64_t ctx, int tau_floor,
-               float tau_alpha)
-        : gm_(std::move(gm)), replay_(replay), cpu_(cpu), ctx_(ctx), tau_floor_(tau_floor), tau_alpha_(tau_alpha) {}
+               float tau_alpha, const strata::ink2gpu::GpuModel::SparseCfg& sparse = {})
+        : gm_(std::move(gm)), replay_(replay), cpu_(cpu), ctx_(ctx), tau_floor_(tau_floor), tau_alpha_(tau_alpha),
+          sparse_(sparse) {}
 
     const strata::runtime::BackendInfo& info() const override {
         static const strata::runtime::BackendInfo i{"inkling2", "Inkling 2 Mini"};
@@ -2016,7 +2027,7 @@ public:
 
     strata::runtime::Session* session(int slot) override {
         if (slot != 0) return nullptr;
-        if (!s_) s_ = std::make_unique<InkSession>(gm_, replay_, cpu_, ctx_, tau_floor_, tau_alpha_);
+        if (!s_) s_ = std::make_unique<InkSession>(gm_, replay_, cpu_, ctx_, tau_floor_, tau_alpha_, sparse_);
         return s_.get();
     }
     void reset_all() override {
@@ -2035,6 +2046,7 @@ private:
     int64_t ctx_ = 0;
     int tau_floor_ = ink2::TAU_FLOOR;   ///< MR-7b.2 P1a: the GGUF's log_scale_floor / log_scale_alpha (or their defaults)
     float tau_alpha_ = ink2::TAU_ALPHA;
+    strata::ink2gpu::GpuModel::SparseCfg sparse_;   ///< MR-7c P5
     std::unique_ptr<InkSession> s_;
 
 public:
@@ -2110,9 +2122,79 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
             setenv("STRATA_INK2_ACC_DOUBLE", acc == "double" ? "1" : "0", 1);
 #endif
         }
+        // MR-7c P5: the Split-K kernel's oracle.  The flag lands where the device model reads the switch, exactly as
+        // --inkling-kv does, so the flag and STRATA_INK2_NO_FLASH_ATTN=1 cannot disagree.
+        if (strata::runtime::has_flag(req.argc, req.argv, "--inkling-no-flash-attn")) {
+#if defined(_WIN32)
+            _putenv_s("STRATA_INK2_NO_FLASH_ATTN", "1");
+#else
+            setenv("STRATA_INK2_NO_FLASH_ATTN", "1", 1);
+#endif
+        }
+        // MR-7c P5: the paged-sparse full-attention KV, the Split-K kernel and the block-sparse prefill.  Every switch
+        // lands where the device model already looks (the environment), so the flags and the env cannot disagree.
+        strata::ink2gpu::GpuModel::SparseCfg sparse_cfg;
+        const char* skv_env = std::getenv("STRATA_INK2_SPARSE_KV");
+        sparse_cfg.sparse_kv = strata::runtime::has_flag(req.argc, req.argv, "--inkling-sparse-kv") ||
+                               (skv_env != nullptr && *skv_env && std::strcmp(skv_env, "0") != 0);
+        {
+            const std::string v = arg_of("--inkling-sparse-topk");
+            if (!v.empty()) {
+                if (v != "all" && v != "0" && std::strtol(v.c_str(), nullptr, 10) <= 0) {
+                    err = "--inkling-sparse-topk takes a page count, all or 0 (got " + v + ")";
+                    return nullptr;
+                }
+                sparse_cfg.sparse_topk = (v == "all" || v == "0") ? 0 : std::atoi(v.c_str());
+            } else if (const char* e = std::getenv("STRATA_INK2_SPARSE_TOPK")) {
+                const std::string t(e);
+                sparse_cfg.sparse_topk = (t == "all" || t == "0") ? 0 : std::atoi(e);
+            } else {
+                sparse_cfg.sparse_topk = 16384 / 64;   // 256 pages of P=64, the flag's documented default
+            }
+            const std::string f = arg_of("--inkling-sparse-kv-fmt");
+            const std::string fmt = !f.empty() ? f : (std::getenv("STRATA_INK2_SPARSE_KV_FMT") != nullptr
+                                                          ? std::getenv("STRATA_INK2_SPARSE_KV_FMT")
+                                                          : std::string("q8_q4"));
+            if (fmt == "q8_q4") {
+                sparse_cfg.kv_k = 1;   // KV_MODE_Q8: the store's q8_0
+                sparse_cfg.kv_v = 2;   // KV_MODE_Q4: the store's q4_0
+            } else if (fmt == "q8_q8") {
+                sparse_cfg.kv_k = 1;
+                sparse_cfg.kv_v = 1;
+            } else if (fmt == "q4_q4") {
+                sparse_cfg.kv_k = 2;
+                sparse_cfg.kv_v = 2;
+            } else if (fmt == "f32") {
+                sparse_cfg.kv_k = 0;
+                sparse_cfg.kv_v = 0;
+            } else {
+                err = "--inkling-sparse-kv-fmt takes q8_q4, q8_q8, q4_q4 or f32 (got " + fmt + ")";
+                return nullptr;
+            }
+            const std::string h = arg_of("--inkling-sparse-hot-mib");
+            sparse_cfg.hot_mib = !h.empty() ? (size_t) std::atoll(h.c_str())
+                                            : (size_t) std::atoll(std::getenv("STRATA_INK2_SPARSE_HOT_MIB") != nullptr
+                                                                      ? std::getenv("STRATA_INK2_SPARSE_HOT_MIB")
+                                                                      : "512");
+            const std::string t = arg_of("--inkling-sparse-prefill-threshold");
+            sparse_cfg.prefill_threshold = !t.empty() ? std::atoll(t.c_str())
+                                                      : (std::getenv("STRATA_INK2_SPARSE_PREFILL_THRESHOLD") != nullptr
+                                                             ? std::atoll(std::getenv("STRATA_INK2_SPARSE_PREFILL_THRESHOLD"))
+                                                             : 65536);
+            if (sparse_cfg.prefill_threshold < 0) sparse_cfg.prefill_threshold = 0;
+            if (sparse_cfg.sparse_kv && !sparse_cfg.sparse_topk)
+                std::fprintf(stderr, "inkling2: --inkling-sparse-kv with top-K all: every used page is attended to "
+                                     "(the exact-parity form)\n");
+            if (sparse_cfg.sparse_kv)
+                std::fprintf(stderr,
+                             "inkling2: paged-sparse KV on (topk %s pages, %s, hot %zu MiB, prefill sparse > %lld "
+                             "tokens)\n",
+                             sparse_cfg.sparse_topk > 0 ? std::to_string(sparse_cfg.sparse_topk).c_str() : "all",
+                             fmt.c_str(), sparse_cfg.hot_mib, (long long) sparse_cfg.prefill_threshold);
+        }
         return std::make_unique<InkBackend>(std::move(gm), replay, cpu,
                                             strata::runtime::context_from_args(req.argc, req.argv, kInkDefaultContext),
-                                            tau.floor, tau.alpha);
+                                            tau.floor, tau.alpha, sparse_cfg);
     } catch (const std::exception& e) {
         err = e.what();
         return nullptr;

@@ -448,7 +448,9 @@ int paged_kv_hot_slots(const PagedKvCfg& c) {
     return (int) (n < p ? n : p);
 }
 int paged_kv_max_union(const PagedKvCfg& c) {
-    const int64_t n = (int64_t) c.top_k_pages * PAGED_KV_MAX_ROWS;
+    const int rows = c.union_rows > 0 ? (c.union_rows < PAGED_KV_MAX_ROWS ? c.union_rows : PAGED_KV_MAX_ROWS)
+                                      : PAGED_KV_MAX_ROWS;
+    const int64_t n = (int64_t) c.top_k_pages * rows;
     const int p = paged_kv_pages(c);
     return (int) (n < p ? n : p);
 }
@@ -515,7 +517,7 @@ struct DSelect {
     int seq_len;
     int m;
     int top_k;
-    int reserved;
+    int include_tiers;   // MR-7c P5: sink + local tail are always in the union (mandatory context)
     // ---- bound layout
     int n_q_heads;
     int n_kv_heads;
@@ -526,6 +528,8 @@ struct DSelect {
     int max_union;
     int mask_rows;
     int mask_stride;
+    int sink_pages;     // MR-7c P5: the resident tiers an `include_tiers` selection always keeps
+    int tail_pages;
     float* d_scores;     // [PAGED_KV_MAX_ROWS][pages]
     int32_t* d_row_sel;  // [rows][max_union]
     int32_t* d_union;    // [max_union]
@@ -612,22 +616,37 @@ __global__ void k_topk(const DSelect* d) {
 
 /// One thread: the rows' union ascending (rows * k entries at most) and each row's mask over it.  The mask is built by
 /// exact membership of that row's own top-k, so a row's set under M > 1 is the same set it gets alone at M = 1.
+///
+/// `include_tiers` (MR-7c P5) adds the store's always-resident pages - the sink and the current local tail - before any
+/// ranked page, whatever their score, and marks them for every active row.  They are mandatory context, not candidates:
+/// a caller that attends only to the union must see the whole local window or its attention is not the model's.  The
+/// union stays within `max_union` (the tiers are inserted first, so a capped union drops the lowest-ranked pages).
 __global__ void k_union(const DSelect* d) {
     if (blockIdx.x || threadIdx.x) return;
     const int k = d_row_k(d);
     int n = 0;
     int32_t* u = d->d_union;
+    const int used = d_pages_used(d);
+    const int tail_start = used > d->tail_pages ? used - d->tail_pages : 0;
+    auto insert = [&](int32_t p) {
+        int at = 0;
+        while (at < n && u[at] < p) ++at;
+        if (at < n && u[at] == p) return;
+        if (n >= d->max_union) return;
+        for (int t = n; t > at; --t) u[t] = u[t - 1];
+        u[at] = p;
+        ++n;
+    };
+    if (d->include_tiers) {
+        for (int p = 0; p < d->sink_pages && p < used; ++p) insert(p);
+        for (int p = tail_start; p < used; ++p) insert(p);
+    }
     for (int r = 0; r < d->m; ++r) {
         const int32_t* sel = d->d_row_sel + (int64_t) r * d->max_union;
         for (int j = 0; j < k; ++j) {
             const int32_t p = sel[j];
             if (p < 0) continue;
-            int at = 0;
-            while (at < n && u[at] < p) ++at;
-            if (at < n && u[at] == p) continue;
-            for (int t = n; t > at; --t) u[t] = u[t - 1];
-            u[at] = p;
-            ++n;
+            insert(p);
         }
     }
     if (d->d_mask) {
@@ -638,6 +657,10 @@ __global__ void k_union(const DSelect* d) {
                 uint8_t m = 0;
                 if (active && j < n) {
                     for (int t = 0; t < k; ++t) m |= (uint8_t) (sel[t] == u[j]);
+                    if (d->include_tiers) {
+                        const int32_t p = u[j];
+                        if (p < d->sink_pages || (p >= tail_start && p < used)) m = 1;
+                    }
                 }
                 d->d_mask[(int64_t) r * d->mask_stride + j] = m;
             }
@@ -669,6 +692,22 @@ __global__ void k_touch(const int32_t* ids, int n, DLayer L) {
     if (page < 0) return;
     __shared__ ShLand sh;
     land_page(L, page, 0, kClaimPriority, &sh, nullptr);
+}
+
+/// One thread a slot: every page of a caller's own list is selected by every active row (the shared-window case).
+__global__ void k_mask_all(const DSelect* d) {
+    const int n = d->d_n[0];
+    const int64_t total = (int64_t) d->mask_rows * d->mask_stride;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (int64_t) blockDim.x * gridDim.x) {
+        const int r = (int) (i / d->mask_stride), j = (int) (i % d->mask_stride);
+        d->d_mask[i] = (uint8_t) ((r < d->m && j < n) ? 1 : 0);
+    }
+}
+
+/// One thread a slot: `ids[i] = first + i`, the contiguous page range a prefill below its sparse threshold attends to.
+__global__ void k_page_range(int32_t* ids, int first, int n) {
+    const int i = (int) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) ids[i] = first + i;
 }
 
 /// One thread: the block's row top-k union, ranked by the rows' aggregate score, the top-k of it written out.
@@ -828,6 +867,8 @@ struct PagedSparseKv::Impl {
         d.max_union = out.max_selected;
         d.mask_rows = out.max_rows;
         d.mask_stride = out.max_selected;
+        d.sink_pages = sink_pages;
+        d.tail_pages = tail_pages;
         d.d_scores = d_scores;
         d.d_row_sel = d_row_sel;
         d.d_union = out.d_selected;
@@ -1314,7 +1355,71 @@ void PagedSparseKv::select_and_gather_dev(int layer_idx, const PagedSelectArgs* 
     ++m.h_gathers;
 }
 
+// ------------------------------------------------------------------------------------------------ caller page list
+int PagedSparseKv::gather_pages(int layer_idx, const int32_t* d_page_ids, int n, PagedSelect& out, cudaStream_t s) {
+    Impl& m = *impl_;
+    if (layer_idx < 0 || layer_idx >= m.c.n_full_layers) throw std::invalid_argument("paged_sparse_kv: layer");
+    if (n < 0) throw std::invalid_argument("paged_sparse_kv: negative page count");
+    if (n > 0 && !d_page_ids) throw std::invalid_argument("paged_sparse_kv: page ids are null");
+    if (out.max_selected <= 0 || !out.d_selected) throw std::invalid_argument("paged_sparse_kv: PagedSelect unset");
+    if (!m.mapped) throw std::runtime_error("paged_sparse_kv: this device cannot map host memory (UVA)");
+    cudaStream_t st = s ? s : m.s;
+    if (!m.bound || m.bound_out != &out) m.bind(out, st);
+    if (n > out.max_selected) n = out.max_selected;
+    if (n > 0 && n <= 4096) {   // a block-sparse union is a few hundred pages; sort it so the key order is dense
+        std::vector<int32_t> h((size_t) n);
+        CK(cudaMemcpyAsync(h.data(), d_page_ids, (size_t) n * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        std::sort(h.begin(), h.end());
+        if (n > out.max_selected) n = out.max_selected;
+        CK(cudaMemcpyAsync(m.d_union, h.data(), (size_t) n * 4, cudaMemcpyHostToDevice, st));
+        d_page_ids = m.d_union;
+    }
+
+    const size_t cap = (size_t) out.max_selected;
+    CK(cudaMemsetAsync(out.d_selected, 0xff, (size_t) cap * 4, st));
+    CK(cudaMemsetAsync(out.d_ptrs, 0, (size_t) cap * 8, st));
+    CK(cudaMemsetAsync(out.d_mask, 0, (size_t) out.max_rows * cap, st));
+    CK(cudaMemsetAsync(out.d_n, 0, 4, st));
+    // the caller's list is its own selection: copy it in (the union kernel is not involved - a page list needs no
+    // ranking) and gather each entry; a repeated id gathers the same page again, which is a hit on the second pass.
+    if (n > 0) CK(cudaMemcpyAsync(out.d_selected, d_page_ids, (size_t) n * 4, cudaMemcpyDeviceToDevice, st));
+    CK(cudaMemcpyAsync(out.d_n, &n, 4, cudaMemcpyHostToDevice, st));
+    const int64_t cells = (int64_t) out.max_rows * cap;
+    k_mask_all<<<(unsigned) std::max<int64_t>(1, std::min<int64_t>((cells + 255) / 256, 1024)), 256, 0, st>>>(m.d_select);
+    k_gather<<<(unsigned) (cap > 0 ? cap : 1), 256, 0, st>>>(m.d_select, m.layer(layer_idx));
+    int32_t got = 0;
+    CK(cudaMemcpyAsync(&got, out.d_n, 4, cudaMemcpyDeviceToHost, st));
+    CK(cudaStreamSynchronize(st));
+    ++m.h_gathers;
+    return (int) got;
+}
+
+int PagedSparseKv::gather_page_range(int layer_idx, int first, int count, PagedSelect& out, cudaStream_t s) {
+    Impl& m = *impl_;
+    if (layer_idx < 0 || layer_idx >= m.c.n_full_layers) throw std::invalid_argument("paged_sparse_kv: layer");
+    if (first < 0) first = 0;
+    if (out.max_selected <= 0 || !out.d_selected) throw std::invalid_argument("paged_sparse_kv: PagedSelect unset");
+    if (!m.mapped) throw std::runtime_error("paged_sparse_kv: this device cannot map host memory (UVA)");
+    cudaStream_t st = s ? s : m.s;
+    if (!m.bound || m.bound_out != &out) m.bind(out, st);
+    if (count > out.max_selected) count = out.max_selected;
+    if (count > m.pages - first) count = m.pages - first;
+    if (count <= 0) return 0;
+    const size_t cap = (size_t) out.max_selected;
+    CK(cudaMemsetAsync(out.d_ptrs, 0, (size_t) cap * 8, st));
+    CK(cudaMemsetAsync(out.d_mask, 0, (size_t) out.max_rows * cap, st));
+    k_page_range<<<(unsigned) ((count + 255) / 256), 256, 0, st>>>(out.d_selected, first, count);
+    CK(cudaMemcpyAsync(out.d_n, &count, 4, cudaMemcpyHostToDevice, st));
+    const int64_t cells = (int64_t) out.max_rows * cap;
+    k_mask_all<<<(unsigned) std::max<int64_t>(1, std::min<int64_t>((cells + 255) / 256, 1024)), 256, 0, st>>>(m.d_select);
+    k_gather<<<(unsigned) cap, 256, 0, st>>>(m.d_select, m.layer(layer_idx));
+    ++m.h_gathers;
+    return count;
+}
+
 // ------------------------------------------------------------------------------------------------ block prefill hook
+
 int PagedSparseKv::select_pages_for_block(int layer_idx, const float* d_q_block, int n_tokens, int seq_len, int top_k,
                                           int32_t* d_out_ids, cudaStream_t s) {
     Impl& m = *impl_;

@@ -1758,6 +1758,515 @@ void attention_captured(int mode, const float* q, const void* ck, const void* cv
                                                (cudaStream_t) stream);
 }
 
+// ===============================================================================================================
+// MR-7c P5: Split-K FlashDecoding (dense), the paged-sparse form of it, and the block-sparse long prefill.
+//
+// The MR-7a/7b kernels carry one key by one thread doing the whole 128-value dot serially, so a 32K decode spent
+// 39.58 ms a step in `attn_full8` on the 4070 Ti - 128x the arithmetic a key needs.  Here a warp carries one key, four
+// dims a lane, and the XOR reduction leaves every lane with the dot; the keys are walked in tiles with the reference's
+// online softmax, the key range is split over `splits` blocks, and a combine kernel merges the splits with the same
+// sink convention the tiled kernel has (m starts at 0, l at 1).  Every Inkling-specific expression - `attn_rel_bias`,
+// the virtual zero sink, the GGUF `tau` (applied by the caller) - is this file's, unchanged.
+//
+// Summation order changes (lanes, tiles, splits), so a flash result is the tiled kernel's to rounding, never claimed
+// bit-identical: `STRATA_INK2_NO_FLASH_ATTN=1` keeps the legacy kernel on the same binary as the oracle.
+// ===============================================================================================================
+namespace {
+
+constexpr int kFlashWarps = 8;
+constexpr int kFlashThreads = kFlashWarps * 32;   // one warp a key; threads 0..127 own the head dimension
+/// The keys one block scores at a time.  It is the BLOCK's thread count, not half of it: every thread must own at most
+/// one score slot, because `sc`/`pr` are indexed by `threadIdx.x` in the strided loops below (a 128-slot tile under a
+/// 256-thread block would have threads 128..255 write past the shared array - an illegal access, not a wrong number).
+constexpr int kFlashTile = kFlashThreads;
+constexpr float kFlashNegInf = -3.0e38f;
+
+template <class Acc>
+__device__ __forceinline__ Acc acc_exp(Acc x) {
+    return (Acc) expf((float) x);
+}
+template <>
+__device__ __forceinline__ double acc_exp<double>(double x) {
+    return exp(x);
+}
+
+template <class Acc>
+__device__ __forceinline__ Acc acc_sqrt_hd() {
+    return (Acc) 11.313708498984761;   // sqrt(HD) = sqrt(128), one constant a compile-time type selects
+}
+
+template <class Acc>
+__device__ __forceinline__ Acc warp_sum(Acc v) {
+    for (int off = 16; off; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    return v;
+}
+
+/// the four dims one lane owns of `q . k`, for the ink2 KV cache's layouts (q8_0 and q4_0 are `kv_read_at`'s).
+/// `dim` is the HEAD's dimension (0..HD, four a lane) and `off` is the KV row's channel offset of this query head's
+/// kv head (kvh * HD): the two are different numbers, because `q` holds one head's HD values while the row is the whole
+/// KVROW.
+template <int Mode>
+__device__ __forceinline__ float kv_dot4(const float* __restrict__ qh, const unsigned char* __restrict__ row, int off,
+                                         int dim) {
+    if (Mode == KV_MODE_F32) {
+        const float* p = reinterpret_cast<const float*>(row) + off + dim;
+        return qh[dim] * p[0] + qh[dim + 1] * p[1] + qh[dim + 2] * p[2] + qh[dim + 3] * p[3];
+    }
+    if (Mode == KV_MODE_Q8) {
+        const unsigned char* b = row + (size_t) ((off + dim) >> 5) * 34;
+        const float d = __half2float(*reinterpret_cast<const __half*>(b));
+        const signed char* q = reinterpret_cast<const signed char*>(b + 2);
+        const int j = (off + dim) & 31;
+        // the scale multiplies each ELEMENT, exactly as `kv_read_at` returns it: factoring it out of the sum would be
+        // a different rounding of every term (it showed up as a 1.6-wide difference against the oracle on q8_0 KV)
+        return qh[dim] * (d * (float) q[j]) + qh[dim + 1] * (d * (float) q[j + 1]) +
+               qh[dim + 2] * (d * (float) q[j + 2]) + qh[dim + 3] * (d * (float) q[j + 3]);
+    }
+    const unsigned char* b = row + (size_t) ((off + dim) >> 5) * 18;
+    const float d = __half2float(*reinterpret_cast<const __half*>(b));
+    const unsigned char* q = b + 2;
+    const int j = (off + dim) & 31;
+    float code[4];
+    for (int t = 0; t < 4; ++t) {
+        const int idx = j + t;
+        const unsigned char byte = q[idx % 16];
+        code[t] = (float) ((idx < 16) ? (int) (byte & 0x0F) : (int) (byte >> 4)) - 8.0f;  // ink2's biased nibble
+    }
+    return qh[dim] * (d * code[0]) + qh[dim + 1] * (d * code[1]) + qh[dim + 2] * (d * code[2]) +
+           qh[dim + 3] * (d * code[3]);
+}
+
+/// the same, for the paged store's layouts: its Q4_0 is the nibble's own two's-complement value (see
+/// memory/paged_sparse_kv.cu's k_quant_q4_0), not the ink2 cache's biased one, and its Q8_0 is byte-identical to it.
+template <int Mode>
+__device__ __forceinline__ float pkv_dot4(const float* __restrict__ qh, const unsigned char* __restrict__ row, int off,
+                                          int dim) {
+    if (Mode == KV_MODE_F32) {
+        const float* p = reinterpret_cast<const float*>(row) + off + dim;
+        return qh[dim] * p[0] + qh[dim + 1] * p[1] + qh[dim + 2] * p[2] + qh[dim + 3] * p[3];
+    }
+    if (Mode == KV_MODE_Q8) {
+        const unsigned char* b = row + (size_t) ((off + dim) >> 5) * 34;
+        const float d = __half2float(*reinterpret_cast<const __half*>(b));
+        const signed char* q = reinterpret_cast<const signed char*>(b + 2);
+        const int j = (off + dim) & 31;
+        return qh[dim] * (d * (float) q[j]) + qh[dim + 1] * (d * (float) q[j + 1]) +
+               qh[dim + 2] * (d * (float) q[j + 2]) + qh[dim + 3] * (d * (float) q[j + 3]);
+    }
+    const unsigned char* b = row + (size_t) ((off + dim) >> 5) * 18;
+    const float d = __half2float(*reinterpret_cast<const __half*>(b));
+    const unsigned char* q = b + 2;
+    const int j = (off + dim) & 31;
+    float code[4];
+    for (int t = 0; t < 4; ++t) {
+        const int idx = j + t;
+        const unsigned char byte = q[idx % 16];
+        code[t] = (float) ((idx < 16) ? ((int) (int8_t) (byte << 4) >> 4) : ((int) (int8_t) (byte & 0xF0) >> 4));
+    }
+    return qh[dim] * (d * code[0]) + qh[dim + 1] * (d * code[1]) + qh[dim + 2] * (d * code[2]) +
+           qh[dim + 3] * (d * code[3]);
+}
+
+/// one value of the paged store's V row
+template <int Mode>
+__device__ __forceinline__ float pkv_read_at(const unsigned char* row, int i) {
+    if (Mode == KV_MODE_F32) return reinterpret_cast<const float*>(row)[i];
+    if (Mode == KV_MODE_Q8) {
+        const unsigned char* b = row + (size_t) (i / 32) * 34;
+        return __half2float(*reinterpret_cast<const __half*>(b)) * (float) (int) ((const signed char*) b)[2 + (i % 32)];
+    }
+    const unsigned char* b = row + (size_t) (i / 32) * 18;
+    const int j = i % 32;
+    const unsigned char byte = b[2 + (j % 16)];
+    const int q = (j < 16) ? (int) (int8_t) (byte << 4) >> 4 : (int) (int8_t) (byte & 0xF0) >> 4;
+    return __half2float(*reinterpret_cast<const __half*>(b)) * (float) q;
+}/// one tile's online-softmax bookkeeping, the reference tiled kernel's expressions: the running max (from 0 where the
+/// caller seeded the sink), the correction `exp(m_old - m_new)`, the tile's probabilities and its denominator, then
+/// `l = l*corr + sum` and `acc *= corr` (the caller adds its keys after this returns, in ascending order).  Every thread
+/// runs the same reductions, so `corr`, `m_run` and `l_run` are identical across the block.
+template <class Acc>
+__device__ __forceinline__ float flash_tile_weights(float* sc, float* pr, int nt, float& m_run, Acc& l_run, Acc& acc,
+                                                    float* red, float* ssm) {
+    const int lane = (int) threadIdx.x & 31, warp = (int) threadIdx.x >> 5;
+    __syncthreads();
+    float v = m_run;
+    for (int j = (int) threadIdx.x; j < nt; j += kFlashThreads) v = fmaxf(v, sc[j]);
+    for (int off = 16; off; off >>= 1) v = fmaxf(v, __shfl_down_sync(0xFFFFFFFFu, v, off));
+    if (lane == 0) red[warp] = v;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float m = m_run;
+        for (int i = 0; i < kFlashWarps; ++i) m = fmaxf(m, red[i]);
+        *ssm = m;
+    }
+    __syncthreads();
+    const float mn = *ssm;
+    const float corr = expf(m_run - mn);
+    for (int j = (int) threadIdx.x; j < nt; j += kFlashThreads) pr[j] = expf(sc[j] - mn);
+    __syncthreads();
+    float ls = 0.0f;
+    for (int j = (int) threadIdx.x; j < nt; j += kFlashThreads) ls += pr[j];
+    for (int off = 16; off; off >>= 1) ls += __shfl_down_sync(0xFFFFFFFFu, ls, off);
+    if (lane == 0) red[warp] = ls;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float s = 0.0f;
+        for (int i = 0; i < kFlashWarps; ++i) s += red[i];
+        *ssm = s;   // the max is spent; the slot carries the sum now
+    }
+    __syncthreads();
+    l_run = l_run * (Acc) corr + (Acc) *ssm;
+    acc = acc * (Acc) corr;
+    m_run = mn;
+    return corr;
+}
+
+/// the split-K decode/prefill body.  `paged` selects the key source: 0 = the dense VRAM cache, 1 = the store's gathered
+/// pages (`ids`/`ptrs`/`npages`, ascending, the union `PagedSparseKv` wrote).  `Store` picks the KV byte layout
+/// (the store's Q4_0 differs from the ink2 cache's).  `partial` null = one split, write the normalised result to `attn`;
+/// otherwise every split writes (m, l, acc[HD]) and the combine merges them.
+template <int KMode, int VMode, bool Store, class Acc>
+__global__ void attention_flash_kernel(const float* __restrict__ q, const float* __restrict__ live_k,
+                                       const float* __restrict__ live_v, const unsigned char* __restrict__ ck,
+                                       const unsigned char* __restrict__ cv, const float* __restrict__ r,
+                                       const float* __restrict__ sink, const float* __restrict__ relbias,
+                                       const StepArgs* __restrict__ args, int pos_in, int store_keys_in, int paged,
+                                       const int32_t* __restrict__ ids, const uint64_t* __restrict__ ptrs,
+                                       const int32_t* __restrict__ npages, int P, int page_k_bytes, int channels,
+                                       int qperkv, int splits, void* partial, void* carry, int carry_mode,
+                                       float* __restrict__ attn) {
+    const int split = (int) blockIdx.x, h = (int) blockIdx.y, col = (int) blockIdx.z;
+    const int pos = args != nullptr ? args->pos + col : pos_in + col;
+    // the store holds positions 0..store_keys-1; a decode appends its own row after the step, so that row arrives as
+    // `live_k`/`live_v` and is the only key not yet in the store.  A prefill appends its whole chunk first, so the
+    // visibility test (key_pos <= pos) is what makes it causal.
+    const int sk = paged ? (args != nullptr ? args->pos : store_keys_in) : 0;
+    const int n_k = paged ? sk + (live_k != nullptr ? 1 : 0) : pos + 1;
+    const int split_len = (n_k + splits - 1) / splits;
+    const int s0 = split * split_len;
+    int s1 = s0 + split_len;
+    if (s1 > n_k) s1 = n_k;
+    const int kvh = h / qperkv;
+    const float* qh = q + (size_t) col * (size_t) (NHEADS * HD) + (size_t) h * HD;
+    const float* rh = r + (size_t) col * (size_t) (NHEADS * RELLEN) + (size_t) h * RELLEN;
+    const float sk_sink = sink[(size_t) col * NHEADS + h];
+    const int lane = (int) threadIdx.x & 31, warp = (int) threadIdx.x >> 5;
+    const int kv_off = kvh * HD;   // this query head's kv head, as a channel offset in a KV row
+    __shared__ float sc[kFlashTile], pr[kFlashTile], red[kFlashWarps], ssm;
+    Acc* carry_cell = carry != nullptr
+                          ? reinterpret_cast<Acc*>(carry) +
+                                (((size_t) col * NHEADS + h) * (size_t) (HD + 2))
+                          : nullptr;
+
+    // The sink's place in the running state.  A SPLIT starts empty (the combine seeds the sink itself, exactly once);
+    // a single call and a window OPEN start AT the sink - (m = 0, l = exp(0 - 0)) - which is the reference tiled
+    // kernel's convention; a window CONTINUEs from the carry.  Getting this wrong drops the virtual zero sink and
+    // shifts every probability (it showed as a 0.18-wide attention difference on a one-window walk).
+    const bool opens = carry == nullptr || carry_mode == 1 || carry_mode == 3;
+    float m_run = (partial != nullptr || (carry != nullptr && !opens)) ? kFlashNegInf : 0.0f;
+    Acc l_run = (partial != nullptr || (carry != nullptr && !opens)) ? (Acc) 0 : (Acc) 1;
+    Acc acc = (Acc) 0;
+    if (carry != nullptr && !opens) {
+        // every thread reads the same carry cell, so the block starts where the last window left off
+        m_run = (float) carry_cell[0];
+    }
+    const size_t krow_bytes = kv_row_bytes_dev<KMode>(KVROW);   // the ink2 cache's row (paged uses `channels`)
+    const size_t vrow_dense = kv_row_bytes_dev<VMode>(KVROW);
+    const size_t prow_bytes = (size_t) (channels / 32) * (KMode == KV_MODE_F32 ? 128u : (KMode == KV_MODE_Q8 ? 34u : 18u));
+    const size_t vrow_bytes = (size_t) (channels / 32) * (VMode == KV_MODE_F32 ? 128u : (VMode == KV_MODE_Q8 ? 34u : 18u));
+    if (carry != nullptr && !opens) {
+        l_run = carry_cell[1];
+        if ((int) threadIdx.x < HD) acc = carry_cell[2 + (size_t) threadIdx.x];
+    }
+
+    if (paged != 0) {
+        const int np = npages != nullptr ? *npages : 0;
+        for (int pi = 0; pi < np; ++pi) {
+            const int32_t page = ids[pi];
+            if (page < 0) continue;
+            const int base_k = page * P;
+            if (base_k >= s1) break;                       // ascending ids: nothing later can be in this split
+            int cnt = sk - base_k;
+            if (cnt > P) cnt = P;
+            if (cnt <= 0) continue;
+            int a = base_k < s0 ? s0 : base_k;
+            int b = base_k + cnt;
+            if (b > s1) b = s1;
+            if (b > pos + 1) b = pos + 1;                  // causal: a key is visible at or before this column
+            if (a >= b) continue;
+            const unsigned char* kbase = reinterpret_cast<const unsigned char*>((uintptr_t) ptrs[pi]);
+            const unsigned char* vbase = kbase + (size_t) page_k_bytes;
+            const int nt = b - a;
+            for (int t = a + warp; t < b; t += kFlashWarps) {
+                const int tt = t - a;
+                const unsigned char* krow = kbase + (size_t) (t - base_k) * prow_bytes;
+                const float dot = warp_sum(pkv_dot4<KMode>(qh, krow, kvh * HD, lane * 4));
+                if (lane == 0) {
+                    const int dist = pos - t;
+                    const int row = (dist >= 0 && dist < RELEXT) ? dist : RELEXT;
+                    const float* rb = relbias + (size_t) row * RELLEN;
+                    Acc bias = (Acc) 0;
+                    for (int k = 0; k < RELLEN; ++k) bias += (Acc) rb[k] * (Acc) rh[k];
+                    sc[tt] = (float) ((Acc) dot / acc_sqrt_hd<Acc>() + bias - (Acc) sk_sink);
+                }
+            }
+            flash_tile_weights<Acc>(sc, pr, nt, m_run, l_run, acc, red, &ssm);
+            if ((int) threadIdx.x < HD && a < b) {
+                const int d = (int) threadIdx.x;
+                for (int t = a; t < b; ++t) {
+                    const int tt = t - a;
+                    const unsigned char* vrow = vbase + (size_t) (t - base_k) * vrow_bytes;
+                    acc += (Acc) pr[tt] * (Acc) pkv_read_at<VMode>(vrow, kvh * HD + d);
+                }
+            }
+        }
+        // the live row: the one key this step produced and has not appended yet.  Every thread takes part (the tile
+        // reduction's __syncthreads is in flash_tile_weights); only warp 0 computes the dot.
+        if (live_k != nullptr && sk >= s0 && sk < s1 && pos <= sk) {
+            if (warp == 0) {
+                // the live row is one KVROW of f32 (the step's own K), read at this head's kv offset
+                const float* krow = live_k + (size_t) (kvh * HD) + (size_t) (lane * 4);
+                const int dim = lane * 4;
+                float dot = qh[dim] * krow[0] + qh[dim + 1] * krow[1] + qh[dim + 2] * krow[2] +
+                            qh[dim + 3] * krow[3];
+                dot = warp_sum(dot);
+                if (lane == 0) {
+                    const int dist = pos - sk;
+                    const int row = (dist >= 0 && dist < RELEXT) ? dist : RELEXT;
+                    const float* rb = relbias + (size_t) row * RELLEN;
+                    Acc bias = (Acc) 0;
+                    for (int k = 0; k < RELLEN; ++k) bias += (Acc) rb[k] * (Acc) rh[k];
+                    sc[0] = (float) ((Acc) dot / acc_sqrt_hd<Acc>() + bias - (Acc) sk_sink);
+                }
+            }
+            flash_tile_weights<Acc>(sc, pr, 1, m_run, l_run, acc, red, &ssm);
+            if ((int) threadIdx.x < HD) acc += (Acc) pr[0] * (Acc) live_v[kvh * HD + (int) threadIdx.x];
+        }
+    } else {
+        for (int t0 = s0; t0 < s1; t0 += kFlashTile) {
+            const int t1 = (t0 + kFlashTile < s1) ? t0 + kFlashTile : s1;
+            const int nt = t1 - t0;
+            for (int j = t0 + warp; j < t1; j += kFlashWarps) {
+                const unsigned char* krow = ck + (size_t) j * krow_bytes;
+                const float dot = warp_sum(kv_dot4<KMode>(qh, krow, kvh * HD, lane * 4));
+                if (lane == 0) {
+                    const int dist = pos - j;
+                    const int row = (dist >= 0 && dist < RELEXT) ? dist : RELEXT;
+                    const float* rb = relbias + (size_t) row * RELLEN;
+                    Acc bias = (Acc) 0;
+                    for (int k = 0; k < RELLEN; ++k) bias += (Acc) rb[k] * (Acc) rh[k];
+                    sc[j - t0] = (float) ((Acc) dot / acc_sqrt_hd<Acc>() + bias - (Acc) sk_sink);
+                }
+            }
+            flash_tile_weights<Acc>(sc, pr, nt, m_run, l_run, acc, red, &ssm);
+            if ((int) threadIdx.x < HD) {
+                const int d = (int) threadIdx.x;
+                for (int j = t0; j < t1; ++j) {
+                    const unsigned char* vrow = cv + (size_t) j * vrow_dense;
+                    acc += (Acc) pr[j - t0] * (Acc) kv_read_at<VMode>(vrow, kvh * HD + d);
+                }
+            }
+        }
+    }
+
+    const size_t out_col = ((size_t) col * NHEADS + h) * (size_t) HD;
+    if (partial == nullptr && carry == nullptr) {
+        if ((int) threadIdx.x < HD) attn[out_col + (size_t) threadIdx.x] = (float) (acc / l_run);
+        return;
+    }
+    if (carry != nullptr) {   // a window: the running state goes back to the carry cell, not to a result
+        if (threadIdx.x == 0) {
+            carry_cell[0] = (Acc) m_run;
+            carry_cell[1] = l_run;
+        }
+        if ((int) threadIdx.x < HD) {
+            carry_cell[2 + (size_t) threadIdx.x] = acc;
+            // the last window normalises and leaves the column's result in `attn`
+            if (carry_mode == 3) attn[out_col + (size_t) threadIdx.x] = (float) (acc / l_run);
+        }
+        return;
+    }
+    Acc* p = reinterpret_cast<Acc*>(partial) +
+             (((size_t) col * NHEADS + h) * (size_t) splits + (size_t) split) * (size_t) (HD + 2);
+    if (threadIdx.x == 0) {
+        p[0] = (Acc) m_run;
+        p[1] = l_run;
+    }
+    if ((int) threadIdx.x < HD) p[2 + (size_t) threadIdx.x] = acc;
+}
+
+/// the split merge: ascending split order, the sink seeded as the reference seeds it (m = 0, l = 1)
+template <class Acc>
+__global__ void flash_combine_kernel(const void* partial, int splits, float* __restrict__ attn) {
+    const int h = (int) blockIdx.x, col = (int) blockIdx.y, d = (int) threadIdx.x;
+    const Acc* p = reinterpret_cast<const Acc*>(partial);
+    Acc m = (Acc) 0, l = (Acc) 1, acc = (Acc) 0;
+    for (int s = 0; s < splits; ++s) {
+        const Acc* ps = p + (((size_t) col * NHEADS + h) * (size_t) splits + (size_t) s) * (size_t) (HD + 2);
+        const Acc ms = ps[0], ls = ps[1];
+        if (!(ls > (Acc) 0)) continue;
+        const Acc mn = m > ms ? m : ms;
+        const Acc corr = acc_exp<Acc>(m - mn), cs = acc_exp<Acc>(ms - mn);
+        if (d < HD) acc = acc * corr + ps[2 + (size_t) d] * cs;
+        l = l * corr + ls * cs;
+        m = mn;
+    }
+    if (d < HD) attn[((size_t) col * NHEADS + h) * (size_t) HD + (size_t) d] = (float) (acc / l);
+}
+
+template <int KMode, int VMode, bool Store, class Acc>
+void flash_launch(const float* q, const float* live_k, const float* live_v, const unsigned char* ck,
+                  const unsigned char* cv, const float* r, const float* sink, const float* relbias,
+                  const StepArgs* args, int pos_in, int store_keys, int paged, const int32_t* ids,
+                  const uint64_t* ptrs, const int32_t* npages, int P, int page_k_bytes, int channels, int splits,
+                  void* partial, void* carry, int carry_mode, float* attn, int ncols, cudaStream_t s) {
+    const int ns = splits > 0 ? splits : 1;
+    const dim3 grid((unsigned) ns, NHEADS, (unsigned) (ncols > 0 ? ncols : 1));
+    attention_flash_kernel<KMode, VMode, Store, Acc><<<grid, kFlashThreads, 0, s>>>(
+        q, live_k, live_v, ck, cv, r, sink, relbias, args, pos_in, store_keys, paged, ids, ptrs, npages, P,
+        page_k_bytes, channels, NHEADS / NKVH, ns, partial, carry, carry_mode, attn);
+    ink2_launch();
+    if (partial != nullptr) {
+        flash_combine_kernel<Acc><<<dim3(NHEADS, (unsigned) (ncols > 0 ? ncols : 1)), HD, 0, s>>>(partial, ns, attn);
+        ink2_launch();
+    }
+}
+
+template <int KMode, int VMode>
+void flash_launch_acc(const float* q, const float* live_k, const float* live_v, const unsigned char* ck,
+                      const unsigned char* cv, const float* r, const float* sink, const float* relbias,
+                      const StepArgs* args, int pos_in, int store_keys, int paged, const int32_t* ids,
+                      const uint64_t* ptrs, const int32_t* npages, int P, int page_k_bytes, int channels, int splits,
+                      void* partial, void* carry, int carry_mode, float* attn, int ncols, cudaStream_t s) {
+    // the store's Q4_0 layout differs from the ink2 cache's (two's-complement nibbles vs biased), so the key reader is
+    // chosen by the paged flag as well as by the format; Q8_0 and F32 are the same bytes in both.
+    const bool store = paged != 0;
+    if (g_acc_double) {
+        if (store)
+            flash_launch<KMode, VMode, true, double>(q, live_k, live_v, ck, cv, r, sink, relbias, args, pos_in,
+                                                     store_keys, paged, ids, ptrs, npages, P, page_k_bytes, channels,
+                                                     splits, partial, carry, carry_mode, attn, ncols, s);
+        else
+            flash_launch<KMode, VMode, false, double>(q, live_k, live_v, ck, cv, r, sink, relbias, args, pos_in,
+                                                      store_keys, paged, ids, ptrs, npages, P, page_k_bytes, channels,
+                                                      splits, partial, carry, carry_mode, attn, ncols, s);
+    } else {
+        if (store)
+            flash_launch<KMode, VMode, true, float>(q, live_k, live_v, ck, cv, r, sink, relbias, args, pos_in,
+                                                    store_keys, paged, ids, ptrs, npages, P, page_k_bytes, channels,
+                                                    splits, partial, carry, carry_mode, attn, ncols, s);
+        else
+            flash_launch<KMode, VMode, false, float>(q, live_k, live_v, ck, cv, r, sink, relbias, args, pos_in,
+                                                     store_keys, paged, ids, ptrs, npages, P, page_k_bytes, channels,
+                                                     splits, partial, carry, carry_mode, attn, ncols, s);
+    }
+}
+
+/// (mk, mv) are KV_MODE_* / KvFmt values (0 f32, 1 q8_0, 2 q4_0)
+void flash_dispatch(int mk, int mv, const float* q, const float* live_k, const float* live_v, const unsigned char* ck,
+                    const unsigned char* cv, const float* r, const float* sink, const float* relbias,
+                    const StepArgs* args, int pos_in, int store_keys, int paged, const int32_t* ids,
+                    const uint64_t* ptrs, const int32_t* npages, int P, int page_k_bytes, int channels, int splits,
+                    void* partial, void* carry, int carry_mode, float* attn, int ncols, cudaStream_t s) {
+    const int k = mk < 0 ? KV_MODE_F32 : mk, v = mv < 0 ? KV_MODE_F32 : mv;
+    if (k == KV_MODE_Q8 && v == KV_MODE_Q8)
+        flash_launch_acc<KV_MODE_Q8, KV_MODE_Q8>(q, live_k, live_v, ck, cv, r, sink, relbias, args, pos_in, store_keys,
+                                                 paged, ids, ptrs, npages, P, page_k_bytes, channels, splits, partial,
+                                                 carry, carry_mode, attn, ncols, s);
+    else if (k == KV_MODE_Q8 && v == KV_MODE_Q4)
+        flash_launch_acc<KV_MODE_Q8, KV_MODE_Q4>(q, live_k, live_v, ck, cv, r, sink, relbias, args, pos_in, store_keys,
+                                                 paged, ids, ptrs, npages, P, page_k_bytes, channels, splits, partial,
+                                                 carry, carry_mode, attn, ncols, s);
+    else if (k == KV_MODE_Q4 && v == KV_MODE_Q4)
+        flash_launch_acc<KV_MODE_Q4, KV_MODE_Q4>(q, live_k, live_v, ck, cv, r, sink, relbias, args, pos_in, store_keys,
+                                                 paged, ids, ptrs, npages, P, page_k_bytes, channels, splits, partial,
+                                                 carry, carry_mode, attn, ncols, s);
+    else if (k == KV_MODE_Q4 && v == KV_MODE_F32)
+        flash_launch_acc<KV_MODE_Q4, KV_MODE_F32>(q, live_k, live_v, ck, cv, r, sink, relbias, args, pos_in, store_keys,
+                                                  paged, ids, ptrs, npages, P, page_k_bytes, channels, splits, partial,
+                                                  carry, carry_mode, attn, ncols, s);
+    else if (k == KV_MODE_F32 && v == KV_MODE_F32)
+        flash_launch_acc<KV_MODE_F32, KV_MODE_F32>(q, live_k, live_v, ck, cv, r, sink, relbias, args, pos_in,
+                                                   store_keys, paged, ids, ptrs, npages, P, page_k_bytes, channels,
+                                                   splits, partial, carry, carry_mode, attn, ncols, s);
+    else
+        flash_launch_acc<KV_MODE_Q8, KV_MODE_F32>(q, live_k, live_v, ck, cv, r, sink, relbias, args, pos_in, store_keys,
+                                                  paged, ids, ptrs, npages, P, page_k_bytes, channels, splits, partial,
+                                                  carry, carry_mode, attn, ncols, s);
+}
+
+}  // namespace
+
+int attention_splits(int64_t n_k) {
+    if (n_k <= (int64_t) kFlashSplitKeys) return 1;
+    int64_t s = (n_k + kFlashSplitKeys - 1) / kFlashSplitKeys;
+    if (s > (int64_t) kFlashMaxSplits) s = kFlashMaxSplits;
+    return (int) s;
+}
+
+size_t attention_partial_floats(int splits, int ncols) {
+    const int64_t s = splits > 0 ? splits : 1, c = ncols > 0 ? ncols : 1;
+    int64_t n = s * c * (int64_t) NHEADS * (int64_t) (HD + 2);
+    if (acc_double()) n *= 2;
+    return (size_t) n;
+}
+
+void attention_flash(int mode, const float* q, const void* ck, const void* cv, const float* r, const float* sink,
+                     const float* relbias, int base, const int32_t* pos_d, int ncols, int swa, int splits,
+                     float* partial, float* attn, void* stream) {
+    (void) swa;
+    (void) pos_d;   // the eager path's position is the host `base` (the captured form is below)
+    if (ncols <= 0) return;
+    flash_dispatch(mode, mode, q, nullptr, nullptr, (const unsigned char*) ck, (const unsigned char*) cv, r, sink,
+                   relbias, nullptr, base, 0, 0, nullptr, nullptr, nullptr, 0, 0, 0, splits, partial, nullptr, 0, attn,
+                   ncols, (cudaStream_t) stream);
+}
+
+void attention_flash_captured(int mode, const float* q, const void* ck, const void* cv, const float* r,
+                              const float* sink, const float* relbias, const StepArgs* args, int ncols, int splits,
+                              float* partial, float* attn, void* stream) {
+    if (ncols <= 0) return;
+    flash_dispatch(mode, mode, q, nullptr, nullptr, (const unsigned char*) ck, (const unsigned char*) cv, r, sink,
+                   relbias, args, 0, 0, 0, nullptr, nullptr, nullptr, 0, 0, 0, splits, partial, nullptr, 0, attn, ncols,
+                   (cudaStream_t) stream);
+}
+
+void attention_paged(int mk, int mv, const float* q, const float* live_k, const float* live_v, const float* r,
+                     const float* sink, const float* relbias, const int32_t* ids, const uint64_t* ptrs,
+                     const int32_t* n, int page_size, int page_k_bytes, int channels, int qbase, int store_keys,
+                     int ncols, int splits, float* partial, float* attn, void* stream) {
+    if (ncols <= 0) return;
+    flash_dispatch(mk, mv, q, live_k, live_v, nullptr, nullptr, r, sink, relbias, nullptr, qbase, store_keys, 1, ids,
+                   ptrs, n, page_size, page_k_bytes, channels, splits, partial, nullptr, 0, attn, ncols,
+                   (cudaStream_t) stream);
+}
+
+void attention_paged_captured(int mk, int mv, const float* q, const float* live_k, const float* live_v,
+                              const float* r, const float* sink, const float* relbias, const int32_t* ids,
+                              const uint64_t* ptrs, const int32_t* n, int page_size, int page_k_bytes, int channels,
+                              const StepArgs* args, int ncols, int splits, float* partial, float* attn,
+                              void* stream) {
+    if (ncols <= 0) return;
+    flash_dispatch(mk, mv, q, live_k, live_v, nullptr, nullptr, r, sink, relbias, args, 0, 0, 1, ids, ptrs, n,
+                   page_size, page_k_bytes, channels, splits, partial, nullptr, 0, attn, ncols, (cudaStream_t) stream);
+}
+
+// The block-sparse long prefill: one column's queries over the pages the caller gathered, causally, in one launch.  The
+// caller (the GPU model) sizes the store's union for the largest list a prefill can need, so there is no window walk and
+// no merge - the page list IS the column's key set, and `mode` 3 opens the running state at the sink and normalises.
+void attention_paged_window(int mk, int mv, const float* q, const float* r, const float* sink, const float* relbias,
+                            const int32_t* ids, const uint64_t* ptrs, const int32_t* n, int page_size,
+                            int page_k_bytes, int channels, int qbase, int store_keys, void* partial, int splits,
+                            int slot, int mode, float* attn, void* stream) {
+    (void) partial;
+    (void) splits;
+    (void) slot;
+    (void) mode;
+    flash_dispatch(mk, mv, q, nullptr, nullptr, nullptr, nullptr, r, sink, relbias, nullptr, qbase, store_keys, 1, ids,
+                   ptrs, n, page_size, page_k_bytes, channels, 1, nullptr, nullptr, 0, attn, 1,
+                   (cudaStream_t) stream);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The output head, and the depth mix
 // ---------------------------------------------------------------------------------------------------------------

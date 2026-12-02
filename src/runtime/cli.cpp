@@ -67,6 +67,16 @@ int parse_engine_args(int argc, char** argv, EngineOpts& o) {
         // a gate script pins them; the flag is the more specific request, so it wins).
         else if (a == "--inkling-kv" && i + 1 < argc) o.inkling_kv = argv[++i];
         else if (a == "--inkling-acc" && i + 1 < argc) o.inkling_acc = argv[++i];
+        // MR-7c P5: the paged-sparse full-attention KV, its format/top-K/hot budget, the block-sparse prefill's
+        // threshold, and the Split-K kernel (default on; STRATA_INK2_NO_FLASH_ATTN=1 is its oracle).  Parsed here so
+        // the shared command line accepts them in every mode, serve included; the Inkling 2 factory reads them.
+        else if (a == "--inkling-sparse-kv") o.inkling_sparse_kv = true;
+        else if (a == "--inkling-sparse-topk" && i + 1 < argc) o.inkling_sparse_topk = argv[++i];
+        else if (a == "--inkling-sparse-kv-fmt" && i + 1 < argc) o.inkling_sparse_kv_fmt = argv[++i];
+        else if (a == "--inkling-sparse-hot-mib" && i + 1 < argc) o.inkling_sparse_hot_mib = std::atoi(argv[++i]);
+        else if (a == "--inkling-sparse-prefill-threshold" && i + 1 < argc)
+            o.inkling_sparse_prefill_threshold = std::atoll(argv[++i]);
+        else if (a == "--inkling-no-flash-attn") o.inkling_no_flash_attn = true;
         else if (o.serve_mode && a.rfind("--", 0) == 0) {
             // serve passes the config's args plus a few of its own: one this engine does not have is said and skipped
             // (with its value), not fatal

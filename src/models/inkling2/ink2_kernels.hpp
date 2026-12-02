@@ -257,6 +257,75 @@ constexpr int kAttnSinglePass = 4096;
 constexpr int kAttnTile = 1024;
 
 // ---------------------------------------------------------------------------------------------------------------
+// MR-7c P5: Split-K FlashDecoding over the full-attention layers, and the paged-sparse form of it.
+//
+// The MR-7a/7b kernels compute every key's score with every thread doing the whole 128-value dot, i.e. 128x the
+// arithmetic a key needs (measured: `attn_full8` 39.58 ms of a 127.60 ms 32K step on the 4070 Ti).  This is the same
+// arithmetic with the dot split across the warp's lanes (4 values a lane, an XOR reduction so every lane ends with the
+// sum), the keys walked in tiles of `kFlashTile`, and the key range split over `splits` blocks whose (m, l, acc)
+// triples a second kernel merges in ascending split order.  `attn_rel_bias`, the virtual zero sink and the GGUF `tau`
+// are the SAME expressions the tiled kernel uses - this file owns them, as it owns every other Inkling-specific one.
+//
+// The sink is where the single-pass kernel puts it: the combine starts at (m = 0, l = 1), i.e. `exp(0 - 0)` is the
+// sink's denominator term, and a split's own accumulator starts empty (m = -inf, l = 0).
+//
+// Summation order changes (a split's keys are summed by lane and the splits are merged by log-sum-exp), so the result
+// is the tiled kernel's to rounding, not bit for bit: `STRATA_INK2_NO_FLASH_ATTN=1` keeps the legacy kernel on the
+// same binary as the oracle a parity gate compares against.
+// ---------------------------------------------------------------------------------------------------------------
+/// the keys one split covers (a decode's 32K is 16 splits)
+constexpr int kFlashSplitKeys = 2048;
+/// the most splits a launch uses (a 1M-token decode's key range would otherwise launch hundreds of empty blocks)
+constexpr int kFlashMaxSplits = 64;
+/// the keys one block scores at a time: the block's thread count (a score slot a thread, no strided overflow)
+constexpr int kFlashTile = 256;
+
+/// the splits a key count is served by (1 below kFlashSplitKeys)
+int attention_splits(int64_t n_k);
+/// floats of the partial buffer for `splits` x `ncols`: (HD + 2) each (m, l, acc[HD]), `ncols`-major
+size_t attention_partial_floats(int splits, int ncols);
+
+/// (a) the dense form: `ck`/`cv` are the existing VRAM full-attention cache, `pos_d` (optional) is the captured step's
+/// position.  One launch for every column and split, plus the combine.  `partial` is `attention_partial_floats` floats.
+void attention_flash(int mode, const float* q, const void* ck, const void* cv, const float* r, const float* sink,
+                     const float* relbias, int base, const int32_t* pos_d, int ncols, int swa, int splits,
+                     float* partial, float* attn, void* stream);
+
+/// the captured form of (a): the position and the key bound are `args` (device), the split count is the bucket's
+void attention_flash_captured(int mode, const float* q, const void* ck, const void* cv, const float* r,
+                              const float* sink, const float* relbias, const StepArgs* args, int ncols, int splits,
+                              float* partial, float* attn, void* stream);
+
+/// (b) the paged form: the keys come from the store's gathered pages.  `ids`/`ptrs`/`n` are the union the store wrote
+/// (`d_selected`, `d_ptrs`, `d_n`), `page_k_bytes` is the K region's size in a page, `channels` is n_kv_heads*head_dim
+/// and `mk`/`mv` are the STORE's KV formats (KV_MODE_*).  `live_k`/`live_v` (optional) are the newest row, whose keys
+/// are not in the store yet: a captured decode appends after the replay, so the step's own row is passed here.
+///
+/// `qbase`/`store_keys` are host values; `args` (non-null) makes both the captured step's position, so nothing on this
+/// path reads the host at replay.  A key is visible when its absolute position is below `store_keys` (or it is the live
+/// row) and at or below the column's own position.
+void attention_paged(int mk, int mv, const float* q, const float* live_k, const float* live_v, const float* r,
+                     const float* sink, const float* relbias, const int32_t* ids, const uint64_t* ptrs,
+                     const int32_t* n, int page_size, int page_k_bytes, int channels, int qbase, int store_keys,
+                     int ncols, int splits, float* partial, float* attn, void* stream);
+void attention_paged_captured(int mk, int mv, const float* q, const float* live_k, const float* live_v,
+                              const float* r, const float* sink, const float* relbias, const int32_t* ids,
+                              const uint64_t* ptrs, const int32_t* n, int page_size, int page_k_bytes, int channels,
+                              const StepArgs* args, int ncols, int splits, float* partial, float* attn,
+                              void* stream);
+
+/// (c) the block-sparse long prefill: one column's queries over the pages the caller gathered, causally, in one launch.
+/// The caller sizes the store's union for the largest list a prefill can need, so there is no window walk and no merge:
+/// the page list IS the column's key set and `mode` 3 is the normalised form the model calls.  `qbase` is the column's
+/// absolute position and `store_keys` how many keys the store holds; keys are visited in ascending position order, so a
+/// full page list reproduces the dense prefill's numbers.
+void attention_paged_window(int mk, int mv, const float* q, const float* r, const float* sink, const float* relbias,
+                            const int32_t* ids, const uint64_t* ptrs, const int32_t* n, int page_size,
+                            int page_k_bytes, int channels, int qbase, int store_keys, void* partial, int splits,
+                            int slot, int mode, float* attn, void* stream);
+
+
+// ---------------------------------------------------------------------------------------------------------------
 // Output head and the depth mix
 // ---------------------------------------------------------------------------------------------------------------
 void head_f32(int ggml_type, const void* w, const float* x, float* y, int n_in, int n_out, float cap, void* stream);
