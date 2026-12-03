@@ -452,8 +452,9 @@ bool G4State::init(const G4Model& model, const G4Opts& o, std::string& err) {
         c.ring = model.swa[(size_t) l] != 0;
         c.cap = c.ring ? std::min(ctx, model.window) : ctx;
         c.type = o.kv;
-        const size_t n = (size_t) c.n_kv * (size_t) c.cap * (size_t) c.hd;
-        const size_t nb = n * kv_elem_bytes(o.kv);
+        // The footprint comes from kv_row_bytes, the one rule the allocator and any budget line share: q8_0 is a whole
+        // number of 34-byte blocks a row, everything else is `hd` elements.
+        const size_t nb = (size_t) c.n_kv * (size_t) c.cap * kv_row_bytes(o.kv, c.hd);
         // The 5 global layers are `attention_k_eq_v`: one cell per position, holding the normed k projection (the
         // value).  With --kv-derive the key half is not allocated at all and K is derived per read, which is the
         // single-cell footprint the plan budgets; without it, the derived keys are kept in a per-row scratch instead

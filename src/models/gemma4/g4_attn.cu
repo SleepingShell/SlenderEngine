@@ -59,11 +59,35 @@ __global__ void k_rope(float* v, int D, int n_rot, int pos, float base, const fl
 }
 
 /// k and v (one head of D) into the cache cell (grid = head).  v is null when only the value cell is being written.
+///
+/// G1b: q8_0 is BLOCKED (one fp16 scale per 32 values), so its cell address is not `cell * D`; it is one warp per block,
+/// lanes 0..31 read the 32 floats of that block, the warp max sets the scale (ggml's quantize rule: d = amax/127, q =
+/// round(x/d)) and each lane stores its own byte.  f32/f16/fp8 take the plain per-value path, unchanged from G1a.
 template <KvType T>
 __global__ void k_store(const float* k, const float* v, void* kc, void* vc, int D, int cap, int slot) {
     const int h = blockIdx.x;
+    const size_t row = ((size_t) h * cap + slot);
+    if constexpr (T == KvType::Q8_0) {
+        const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, nwarp = (int) blockDim.x / 32;
+        for (int blk = warp; blk < D / kQ8Block; blk += nwarp) {
+            for (int half = 0; half < 2; ++half) {
+                const float* src = half == 0 ? k : v;
+                void* dst = half == 0 ? kc : vc;
+                if (!src || !dst) continue;
+                const float x = src[(size_t) h * D + blk * kQ8Block + lane];
+                float amax = fabsf(x);
+                for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+                const float inv = amax == 0.0f ? 0.0f : 127.0f / amax;
+                const int8_t q = (int8_t) lrintf(x * inv);
+                uint8_t* p = (uint8_t*) dst + (row * (size_t) (D / kQ8Block) + (size_t) blk) * kQ8BlockBytes;
+                ((int8_t*) (p + 2))[lane] = q;   // disjoint bytes, offsets 2..33
+                if (lane == 0) *(uint16_t*) p = (uint16_t) __half_as_ushort(__float2half_rn(amax / 127.0f));
+            }
+        }
+        return;
+    }
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
-        const size_t at = ((size_t) h * cap + slot) * D + i;
+        const size_t at = row * (size_t) D + i;
         if (kc) kv_set(T, kc, at, k[(size_t) h * D + i]);
         if (vc && v) kv_set(T, vc, at, v[(size_t) h * D + i]);
     }
@@ -72,6 +96,12 @@ __global__ void k_store(const float* k, const float* v, void* kc, void* vc, int 
 
 /// |k_eq_v|: the derived key of every position in [first, first + n), [n_kv][n][D] - K = rope(V * k_norm), the same
 /// float expression llama.cpp's graph runs on the projection (`x*r` into V, then `*w` into K).  One block per (head, key).
+///
+/// G1b: the divisor.  `kv.v` is decoded through `kv_get`, so a quantised cache has ALREADY rounded V when K is derived
+/// from it - and that is exactly what the model does, so it is not a bug.  What WAS a bug is that this applied only to
+/// the 5 global (k_eq_v) layers while the 25 sliding layers stored K and V independently: their K never picked up the
+/// value's rounding, so the two halves of the cache disagreed about how precise the model was.  Now both do the same
+/// thing: a cell is a rounded copy of the float the projection produced, and a derived key is what that cell gives.
 __global__ void k_derive_range(const G4KvLayer kv, int first, int n, const float* k_norm, float base, int n_rot,
                                const float* ff, float* kdst, int kd_stride) {
     const int h = blockIdx.x, j = blockIdx.y;
@@ -259,6 +289,7 @@ void kv_store(const G4KvLayer& kv, int pos, const float* k, const float* v) {
     case KvType::F32: k_store<KvType::F32><<<kv.n_kv, kThreads>>>(k, v, kv.k, kv.v, kv.hd, kv.cap, slot); break;
     case KvType::F16: k_store<KvType::F16><<<kv.n_kv, kThreads>>>(k, v, kv.k, kv.v, kv.hd, kv.cap, slot); break;
     case KvType::Fp8: k_store<KvType::Fp8><<<kv.n_kv, kThreads>>>(k, v, kv.k, kv.v, kv.hd, kv.cap, slot); break;
+    case KvType::Q8_0: k_store<KvType::Q8_0><<<kv.n_kv, kThreads>>>(k, v, kv.k, kv.v, kv.hd, kv.cap, slot); break;
     }
     G4ACK(cudaGetLastError());
 }
@@ -272,6 +303,7 @@ void kv_store_k_eq_v(const G4KvLayer& kv, int pos, const float* kproj, const G4R
     case KvType::F32: k_store<KvType::F32><<<kv.n_kv, kThreads>>>(kproj, kproj, nullptr, kv.v, kv.hd, kv.cap, slot); break;
     case KvType::F16: k_store<KvType::F16><<<kv.n_kv, kThreads>>>(kproj, kproj, nullptr, kv.v, kv.hd, kv.cap, slot); break;
     case KvType::Fp8: k_store<KvType::Fp8><<<kv.n_kv, kThreads>>>(kproj, kproj, nullptr, kv.v, kv.hd, kv.cap, slot); break;
+    case KvType::Q8_0: k_store<KvType::Q8_0><<<kv.n_kv, kThreads>>>(kproj, kproj, nullptr, kv.v, kv.hd, kv.cap, slot); break;
     }
     G4ACK(cudaGetLastError());
 }
@@ -293,6 +325,7 @@ void attn_exact(const G4KvLayer& kv, const float* q, float* out, int n_head, int
     case KvType::F32: k_attn_exact<KvType::F32><<<n_head, kThreads, shbytes>>>(kv, q, out, n_head, D, first, n, kd, kd_stride, kd_off); break;
     case KvType::F16: k_attn_exact<KvType::F16><<<n_head, kThreads, shbytes>>>(kv, q, out, n_head, D, first, n, kd, kd_stride, kd_off); break;
     case KvType::Fp8: k_attn_exact<KvType::Fp8><<<n_head, kThreads, shbytes>>>(kv, q, out, n_head, D, first, n, kd, kd_stride, kd_off); break;
+    case KvType::Q8_0: k_attn_exact<KvType::Q8_0><<<n_head, kThreads, shbytes>>>(kv, q, out, n_head, D, first, n, kd, kd_stride, kd_off); break;
     }
     G4ACK(cudaGetLastError());
 }
@@ -314,6 +347,7 @@ void attn_split(const G4KvLayer& kv, const float* q, float* out, int pos, int n,
         case KvType::F32: k_chunk<KvType::F32><<<n_head, kThreads, shbytes>>>(kv, q, part, n_head, D, first, n, len, c, n_chunks, kd, kd_stride, kd_off); break;
         case KvType::F16: k_chunk<KvType::F16><<<n_head, kThreads, shbytes>>>(kv, q, part, n_head, D, first, n, len, c, n_chunks, kd, kd_stride, kd_off); break;
         case KvType::Fp8: k_chunk<KvType::Fp8><<<n_head, kThreads, shbytes>>>(kv, q, part, n_head, D, first, n, len, c, n_chunks, kd, kd_stride, kd_off); break;
+        case KvType::Q8_0: k_chunk<KvType::Q8_0><<<n_head, kThreads, shbytes>>>(kv, q, part, n_head, D, first, n, len, c, n_chunks, kd, kd_stride, kd_off); break;
         }
         G4ACK(cudaGetLastError());
     }
