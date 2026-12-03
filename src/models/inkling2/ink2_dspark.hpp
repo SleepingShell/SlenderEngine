@@ -8,8 +8,11 @@
 //     non-causal attention over context `[lo, pos0)` + all 8 block rows (`anchor + 7 masks`), SwiGLU MLP (`9216`).
 //     Projections quantized to NVFP4 on load (~147 MiB total VRAM), executed with portable `dp4a` (`sm_89` + `sm_120`).
 //   * Markov RNN head (`rank = 256`, `markov_w1` in pinned mapped host RAM = 0 MiB VRAM):
-//     `v_i = h_{i+1} + hidden_out @ latent_i + hidden_out.bias` -> 2-bit `head_proxy` screen (~117 MiB VRAM) +
-//     top-64 exact Q8_0 target `output.weight` rescore -> zero host syncs across drafts `0..n_drafts-1`.
+//     `v_i = h_{i+1} + hidden_out @ latent_i + hidden_out.bias` -> batched 2-bit `head_proxy` (~116.7 MiB VRAM,
+//     scanned ONCE across all `n_drafts` rows) + precomputed 2-bit `fold_proxy = output @ hidden_out.weight` (~13.0 MiB)
+//     + FP16 `fold_b = output @ hidden_out.bias` (0.38 MiB) -> top-128 exact Q8_0 target `output.weight` rescore ->
+//     zero host syncs across drafts `0..n_drafts-1`. (`STRATA_INK2_DSPARK_UNBATCHED_HEAD=1` or tight 8 GB VRAM falls
+//     back cleanly to the unbatched path with 0 extra MiB; `STRATA_INK2_DSPARK_KV_CAP` overrides layer-1 KV capacity.)
 
 #include <cstddef>
 #include <cstdint>
@@ -53,7 +56,9 @@ public:
     size_t host_bytes() const { return host_bytes_; }
 
     /// Commit `n_tokens` target positions `[pos0 .. pos0 + n_tokens - 1]` from target taps `taps[0..3]`
-    /// (each `taps[k]` is device F32 `[n_tokens][NE]`). Overwrite-only: safe across rollbacks!
+    /// (each `taps[k]` is device F32 `[n_tokens][NE]`, read-only).
+    /// Side-stream safe: launches exclusively on `stream` with zero internal syncs, touches zero buffers shared with
+    /// target `lm_head`, and writes only to DSpark's own `ck/cv/f_ring` (overwrite-only & rollback-safe up to `kDsBlock`).
     void commit_context(const float* const taps[kDsTargets], int pos0, int n_tokens, void* stream);
 
     /// Draft `n_drafts` tokens (`1 .. 7`) starting at `pos0` given `anchor_tok` (the target's last accepted token).

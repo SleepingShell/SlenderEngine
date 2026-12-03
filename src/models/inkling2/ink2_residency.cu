@@ -1,11 +1,13 @@
-// src/models/inkling2/ink2_residency.cu - the placement MR-7b's plan describes, as code.
+// src/models/inkling2/ink2_residency.cu - the placement MR-7b / Queue 3 describes, as code.
 //
 // The rules are in ink2_residency.hpp.  What matters here is the ordering and the accounting:
-//   * the loop core is placed first and is never a candidate for spilling;
-//   * then L20, L21, L22, L23, L0..L5, L18, L19 in that order, each one whole or not at all;
-//   * the pinned arena is taken after that, for exactly the bytes that are left over, in one `cudaHostAllocMapped`, so
-//     a refusal is known before any of the load starts;
-//   * the two staging buffers last, out of what remains of the same budget.
+//   * adaptive staging is sized first (0 when all 24 layers fit whole, 576 MiB for >= 8,500 MiB, 256 MiB for
+//     >= 6,500 MiB, 128 MiB for < 6,500 MiB) so contiguous staging is never starved or fragmented;
+//   * the loop core (L6..L17) is placed next; on 8 GB cards where not all 12 core layers fit whole, the loop breaks
+//     cleanly and the remaining core layers spill to the pinned mapped host arena (managed by `ExpertCache`);
+//   * then L20, L21, L22, L23, L0..L5, L18, L19 in that order (when the core fit whole), each whole or pinned;
+//   * any remaining sub-layer VRAM slack is claimed by `pool_dev_` for per-expert caching;
+//   * the pinned arena is taken last, for exactly the bytes left over, in one `cudaHostAllocMapped`.
 // Nothing here frees a resident buffer for the life of the model: `close` is teardown, and that is the whole point of
 // refinement (1) - no release/re-upload churn between a prefill and a decode.
 #include "ink2_residency.hpp"
@@ -63,11 +65,17 @@ void ResidencyMap::unpin(void* p, size_t bytes) {
 
 bool ResidencyMap::open(const strata::GgufModel& gm, size_t room, std::string& why) {
     layers_.assign((size_t) NPHYS, LayerExperts{});
+    stage_base_ = nullptr;
+    stage_[0] = stage_[1] = nullptr;
     vram_experts_ = pinned_experts_ = pinned_arena_ = vram_staging_ = 0;
     pool_dev_ = nullptr;
     pool_slots_ = 0;
     pool_bytes_ = 0;
     nvfp4_expert_bytes_ = 0;
+    has_pinned_core_ = false;
+    prompt_arena_dev_ = nullptr;
+    prompt_arena_bytes_ = 0;
+    arena_base_ = nullptr;
     vram_layers_.clear();
     pinned_layers_.clear();
     note_.clear();
@@ -114,79 +122,129 @@ bool ResidencyMap::open(const strata::GgufModel& gm, size_t room, std::string& w
         L.s_dev = false;
     }
 
-    // ---- 2. the loop core, resident and budgeted before anything else ----
-    size_t used = 0;
-    for (int phys = CORE0; phys < CORE1; ++phys) {
+    // ---- 2. adaptive staging buffers, sized by VRAM room before placing layers ----
+    // During decode, P8 Step 4 lends 100% of contiguous `stage_base_` back to the hot-expert cache (Prompt Loan!).
+    size_t total_all = 0;
+    for (int phys = 0; phys < NPHYS; ++phys) {
         const LayerExperts& L = layers_[(size_t) phys];
         if (L.where == Residency::Missing) continue;
-        used += L.gu_bytes + L.dn_bytes;
-    }
-    if (room < used) {
-        why = "the loop core alone needs " + std::to_string(used >> 20) + " MiB of expert VRAM, the budget has " +
-              std::to_string(room >> 20) + " MiB";
-        return false;
-    }
-    for (int phys = CORE0; phys < CORE1; ++phys) {
-        LayerExperts& L = layers_[(size_t) phys];
-        if (L.where == Residency::Missing) continue;
-        void* p = nullptr;
-        const size_t need = L.gu_bytes + L.dn_bytes;
-        if (cudaMalloc(&p, need) != cudaSuccess) {
-            (void) cudaGetLastError();
-            why = "the loop core's layer " + std::to_string(phys) + " (" + std::to_string(need >> 20) +
-                  " MiB) was refused by the driver";
-            return false;
-        }
-        L.dev = p;
-        L.where = Residency::Vram;
-        vram_experts_ += need;
-        vram_layers_.push_back(phys);
+        total_all += L.gu_bytes + L.dn_bytes;
     }
 
-    // ---- 3. the staging buffers, reserved before the outer layers so prefill never has to negotiate ----
-    // During decode, P8 Step 4 lends 100% of `stage_[0..1]` back to the hot-expert cache (Prompt Loan!).
-    size_t staging_pair_bytes = kStageMiB << 20;
-    if (used + 2 * staging_pair_bytes > room) {
-        if (used + (256ULL << 20) <= room) staging_pair_bytes = 128ULL << 20;
-        else if (used + (128ULL << 20) <= room) staging_pair_bytes = 64ULL << 20;
-        else staging_pair_bytes = 0;
-    }
-    if (staging_pair_bytes > 0 && used + 2 * staging_pair_bytes <= room) {
-        if (cudaMalloc(&stage_base_, 2 * staging_pair_bytes) == cudaSuccess) {
+    size_t used = 0;
+    auto alloc_staging = [&](size_t pair_bytes) {
+        if (pair_bytes == 0 || used + 2 * pair_bytes > room) return;
+        if (cudaMalloc(&stage_base_, 2 * pair_bytes) == cudaSuccess) {
             stage_[0] = stage_base_;
-            stage_[1] = stage_base_ + staging_pair_bytes;
-            vram_staging_ = 2 * staging_pair_bytes;
+            stage_[1] = stage_base_ + pair_bytes;
+            vram_staging_ = 2 * pair_bytes;
         } else {
             (void) cudaGetLastError();
             stage_base_ = nullptr;
             for (int i = 0; i < 2; ++i) {
-                if (cudaMalloc(&stage_[i], staging_pair_bytes) != cudaSuccess) {
+                if (cudaMalloc(&stage_[i], pair_bytes) != cudaSuccess) {
                     (void) cudaGetLastError();
                     stage_[i] = nullptr;
                 }
             }
-            vram_staging_ = (size_t) ((stage_[0] != nullptr) + (stage_[1] != nullptr)) * staging_pair_bytes;
+            if (!stage_[0] && stage_[1]) {
+                stage_[0] = stage_[1];
+                stage_[1] = nullptr;
+            }
+            vram_staging_ = (size_t) ((stage_[0] != nullptr) + (stage_[1] != nullptr)) * pair_bytes;
         }
         used += vram_staging_;
-    }
+    };
 
-    // ---- 4. the outer layers, in priority order, each one whole ----
-    for (int i = 0; i < kOuterCount; ++i) {
-        const int phys = kOuterOrder[i];
+    constexpr size_t kRoomLargeBytes = 8500ULL << 20;  // 12-16 GB: 576 MiB (2 x 288 MiB, 1-DMA whole-layer prefill)
+    constexpr size_t kRoomMidBytes = 6500ULL << 20;    // 10 GB:    256 MiB (2 x 128 MiB, 59 Prompt-Loan slots)
+    size_t staging_pair_bytes = 0;
+    if (total_all <= room) {
+        staging_pair_bytes = 0;                        // all 24 layers fit whole -> 0 staging needed
+    } else if (room >= kRoomLargeBytes) {
+        staging_pair_bytes = kStageMiB << 20;          // 288 MiB x 2 = 576 MiB (134 Prompt-Loan slots)
+    } else if (room >= kRoomMidBytes) {
+        staging_pair_bytes = 128ULL << 20;             // 128 MiB x 2 = 256 MiB (59 Prompt-Loan slots)
+    } else {
+        staging_pair_bytes = 64ULL << 20;              // 64 MiB x 2  = 128 MiB (saves 448 MiB on 8 GB cards!)
+    }
+    if (2 * staging_pair_bytes > room) {
+        if ((256ULL << 20) <= room) staging_pair_bytes = 128ULL << 20;
+        else if ((128ULL << 20) <= room) staging_pair_bytes = 64ULL << 20;
+        else staging_pair_bytes = 0;
+    }
+    alloc_staging(staging_pair_bytes);
+
+    // ---- 3. the loop core (L6..L17), placed first; excess core layers spill cleanly to pinned host RAM ----
+    bool core_spilled = false;
+    for (int phys = CORE0; phys < CORE1; ++phys) {
         LayerExperts& L = layers_[(size_t) phys];
         if (L.where == Residency::Missing) continue;
         const size_t need = L.gu_bytes + L.dn_bytes;
-        if (used + need > room) continue;
+        if (used + need > room) {
+            core_spilled = true;
+            break;
+        }
         void* p = nullptr;
         if (cudaMalloc(&p, need) != cudaSuccess) {
             (void) cudaGetLastError();
-            continue;                     // this one spills; a smaller one later may still fit
+            core_spilled = true;
+            break;
         }
         L.dev = p;
         L.where = Residency::Vram;
         used += need;
         vram_experts_ += need;
         vram_layers_.push_back(phys);
+    }
+    if (!core_spilled) {
+        for (int phys = CORE0; phys < CORE1; ++phys) {
+            if (layers_[(size_t) phys].where == Residency::Pinned) {
+                core_spilled = true;
+                break;
+            }
+        }
+    }
+
+    // ---- 4. the outer layers, in priority order, each one whole (skipped when core spilled) ----
+    if (!core_spilled) {
+        for (int i = 0; i < kOuterCount; ++i) {
+            const int phys = kOuterOrder[i];
+            LayerExperts& L = layers_[(size_t) phys];
+            if (L.where == Residency::Missing) continue;
+            const size_t need = L.gu_bytes + L.dn_bytes;
+            if (used + need > room) continue;
+            void* p = nullptr;
+            if (cudaMalloc(&p, need) != cudaSuccess) {
+                (void) cudaGetLastError();
+                continue;                 // this one spills; a smaller one later may still fit
+            }
+            L.dev = p;
+            L.where = Residency::Vram;
+            used += need;
+            vram_experts_ += need;
+            vram_layers_.push_back(phys);
+        }
+    }
+
+    // Defense-in-depth: if `total_all <= room` skipped upfront staging but a driver refusal spilled a layer,
+    // carve staging out of whatever slack remains before building the per-expert pool.
+    if (vram_staging_ == 0 && room > used) {
+        bool any_pinned = false;
+        for (int phys = 0; phys < NPHYS; ++phys) {
+            if (layers_[(size_t) phys].where == Residency::Pinned) {
+                any_pinned = true;
+                break;
+            }
+        }
+        if (any_pinned) {
+            const size_t rem = room - used;
+            size_t fb_pair = 0;
+            if (rem >= (2 * (kStageMiB << 20))) fb_pair = kStageMiB << 20;
+            else if (rem >= (256ULL << 20)) fb_pair = 128ULL << 20;
+            else if (rem >= (128ULL << 20)) fb_pair = 64ULL << 20;
+            alloc_staging(fb_pair);
+        }
     }
 
     // ---- 4b. MR-7c P8 Step 4: permanent per-expert VRAM cache pool from any sub-layer VRAM slack ----
@@ -266,7 +324,6 @@ bool ResidencyMap::open(const strata::GgufModel& gm, size_t room, std::string& w
         }
         pinned_arena_ = placed;
         arena_base_ = (const uint8_t*) arena;
-        arena_base_ = (const uint8_t*) arena;
         // the GPU's address for the same memory.  cudaHostAlloc(Mapped) with UVA makes this the host pointer, but the
         // runtime is asked rather than assumed: a kernel that used the host value where the two differ reads garbage.
         for (int phys = 0; phys < NPHYS; ++phys) {
@@ -283,16 +340,31 @@ bool ResidencyMap::open(const strata::GgufModel& gm, size_t room, std::string& w
         }
     }
 
+    int vram_core = 0, pinned_core = 0;
+    for (int phys = CORE0; phys < CORE1; ++phys) {
+        const Residency w = layers_[(size_t) phys].where;
+        if (w == Residency::Vram) ++vram_core;
+        else if (w == Residency::Pinned) ++pinned_core;
+    }
+    has_pinned_core_ = (pinned_core > 0);
+
     std::sort(vram_layers_.begin(), vram_layers_.end());
     std::sort(pinned_layers_.begin(), pinned_layers_.end());
     char buf[512];
     std::snprintf(buf, sizeof buf,
-                  "placement: %zu MiB resident (%zu layers%s%d pool slots), %zu MiB pinned (%zu layers), arena %zu MiB, "
+                  "placement: %zu MiB resident (%zu layers + %d pool slots), %zu MiB pinned (%zu layers), arena %zu MiB, "
                   "staging %zu MiB%s (%d Prompt-Loan slots)",
-                  vram_experts_ >> 20, vram_layers_.size(), pool_slots_ > 0 ? " + " : " + ", pool_slots_,
+                  vram_experts_ >> 20, vram_layers_.size(), pool_slots_,
                   pinned_experts_ >> 20, pinned_layers_.size(), pinned_arena_ >> 20, vram_staging_ >> 20,
                   stage_[1] ? " double-buffered" : stage_[0] ? " single" : " none", loan_slots_cap());
-    note_ = std::string(buf) + (note_.empty() ? "" : "; " + note_);
+    std::string diag;
+    if (has_pinned_core_) {
+        char cbuf[160];
+        std::snprintf(cbuf, sizeof cbuf, "loop-core spilled: %d/%d resident, %d/%d pinned (ExpertCache managed)",
+                      vram_core, CORE1 - CORE0, pinned_core, CORE1 - CORE0);
+        diag = cbuf;
+    }
+    note_ = std::string(buf) + (diag.empty() ? "" : "; " + diag) + (note_.empty() ? "" : "; " + note_);
     return true;
 }
 
@@ -337,6 +409,11 @@ void ResidencyMap::close() {
     }
     layers_.clear();
     vram_experts_ = pinned_experts_ = vram_staging_ = 0;
+    nvfp4_expert_bytes_ = 0;
+    has_pinned_core_ = false;
+    prompt_arena_dev_ = nullptr;
+    prompt_arena_bytes_ = 0;
+    arena_base_ = nullptr;
     vram_layers_.clear();
     pinned_layers_.clear();
 }

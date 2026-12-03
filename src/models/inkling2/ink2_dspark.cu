@@ -38,11 +38,14 @@ namespace {
 
 constexpr float kDsEps = 1e-6f;
 constexpr float kDsRopeTheta = 1000000.0f;
-constexpr int kProxyBlocks = NE / 128;      // 18 blocks of 128 elements per vocab row
-constexpr int kProxyRowU2 = NE / 32;        // 72 uint2s (576 B) of 2-bit codes per vocab row (8-byte aligned!)
-constexpr int kScreenTopK = 128;            // candidates passed from 2-bit screen to exact Q8_0 rescore
-constexpr int kScreenChunks = 128;          // blocks screening vocab; each emits its top-1 -> 128 candidates!
-constexpr int kDsSplits = 16;               // split-K partitions for DSpark full-attention layer (layers[1])
+constexpr int kProxyBlocks = NE / 128;        // 18 blocks of 128 elements per vocab row
+constexpr int kProxyRowU2 = NE / 32;          // 72 uint2s (576 B) of 2-bit codes per vocab row (8-byte aligned!)
+constexpr int kFoldBlocks = kDsRank / 128;    // 2 blocks of 128 elements per vocab row for fold_proxy
+constexpr int kFoldRowU2 = kDsRank / 32;      // 8 uint2s (64 B) of 2-bit codes per vocab row (8-byte aligned!)
+constexpr int kFoldBuildRows = 8;             // vocab rows per block in fused ds_build_fold_proxy_kernel
+constexpr int kScreenTopK = 128;              // candidates passed from 2-bit screen to exact Q8_0 rescore
+constexpr int kScreenChunks = 128;            // blocks screening vocab; each emits its top-1 -> 128 candidates!
+constexpr int kDsSplits = 16;                 // split-K partitions for DSpark full-attention layer (layers[1])
 
 struct Q8_1Blk {
     __half d;
@@ -184,8 +187,8 @@ void ds_nvfp4_mat_q8(const NvFp4Mat& m, const Q8_1Blk* xq, int ncols, float* out
 }
 
 // Fused RMSNorm -> Q8_1 (and optional F32 output) for `ncols` rows of width `e`.
-__global__ void ds_rmsnorm_q8_kernel(const float* __restrict__ x, const float* __restrict__ w,
-                                     float* __restrict__ out_f32, Q8_1Blk* __restrict__ out_q8,
+__global__ void ds_rmsnorm_q8_kernel(const float* x, const float* __restrict__ w,
+                                     float* out_f32, Q8_1Blk* __restrict__ out_q8,
                                      int e, int ncols) {
     const int col = blockIdx.x;
     if (col >= ncols) return;
@@ -785,7 +788,8 @@ __global__ void ds_bf16_mat_kernel(const uint16_t* __restrict__ w, const float* 
 __global__ void ds_markov_step_kernel(const float* __restrict__ ctx_h_i, const float* __restrict__ ctx_f,
                                       const uint16_t* __restrict__ w_sp, const uint16_t* __restrict__ markov_w1,
                                       const int32_t* __restrict__ prev_tok_d,
-                                      float* __restrict__ state, float* __restrict__ latent) {
+                                      float* __restrict__ state, float* __restrict__ latent,
+                                      Q8_1Blk* __restrict__ latent_q8 = nullptr) {
     const int tid = threadIdx.x;  // 0..255
     __shared__ float sh_sp[2 * kDsRank];  // [state(256) ; w1[prev](256)]
     sh_sp[tid] = state[tid];
@@ -809,7 +813,11 @@ __global__ void ds_markov_step_kernel(const float* __restrict__ ctx_h_i, const f
     }
     const float gate = 1.0f / (1.0f + expf(-raw[0]));
     state[tid] = gate * sh_sp[tid] + (1.0f - gate) * tanhf(raw[1]);
-    latent[tid] = tanhf(raw[2]);
+    const float lat = tanhf(raw[2]);
+    latent[tid] = lat;
+    if (latent_q8 != nullptr) {
+        ds_warp_store_q8_1(lat, latent_q8 + (tid >> 5), tid & 31);
+    }
 }
 
 // Compute `v = h[i+1] + hidden_out @ latent + hidden_out_bias` and quantize `v` directly to Q8_1!
@@ -883,16 +891,277 @@ __global__ void ds_build_head_proxy_kernel(const uint8_t* __restrict__ head_q8,
     }
 }
 
+__device__ __forceinline__ int ds_unpack_2bit_byte(uint32_t b) {
+    return (int) ((b & 0x03u) | ((b & 0x0Cu) << 6) | ((b & 0x30u) << 12) | ((b & 0xC0u) << 18));
+}
+
 __device__ __forceinline__ int ds_dp4a_2bit_u32(uint32_t w32, const signed char* __restrict__ qs) {
     int acc = 0;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const uint32_t b = (w32 >> (8 * j)) & 0xFFu;
-        const int c4 = (int) ((b & 0x03u) | ((b & 0x0Cu) << 6) | ((b & 0x30u) << 12) | ((b & 0xC0u) << 18));
+        const int c4 = ds_unpack_2bit_byte(b);
         const int x4 = *(const int*) (qs + j * 4);
         acc = DS_DP4A(c4, x4, acc);
     }
     return acc;
+}
+
+// Fused open()-time builder for planar 2-bit `fold_proxy = output.weight @ hidden_out.weight` ([V, 256]) and
+// FP16 `fold_b = output.weight @ hidden_out.bias` ([V]) directly from target Q8_0 `output.weight` with ZERO temp VRAM!
+// Grid: (N_VOCAB_UNPADDED + kFoldBuildRows - 1) / kFoldBuildRows, Block: 256 (1 thread per rank col k = 0..255).
+__global__ void __launch_bounds__(256)
+ds_build_fold_proxy_kernel(const uint8_t* __restrict__ head_q8,
+                           const uint16_t* __restrict__ hidden_w,
+                           const float* __restrict__ hidden_b,
+                           __half* __restrict__ fold_d2,
+                           uint2* __restrict__ fold_codes,
+                           __half* __restrict__ fold_b_out,
+                           int n_vocab) {
+    const int row0 = (int) blockIdx.x * kFoldBuildRows;
+    const int tid = (int) threadIdx.x;  // 0..255 == rank column k
+    const int warp = tid >> 5;          // 0..7
+    const int lane = tid & 31;          // 0..31
+
+    __shared__ float sh_h[kFoldBuildRows][32];
+    __shared__ float sh_hb[32];
+    __shared__ float sh_max[8];
+
+    float acc[kFoldBuildRows];
+#pragma unroll
+    for (int r = 0; r < kFoldBuildRows; ++r) acc[r] = 0.0f;
+    float fb_acc = 0.0f;
+
+    constexpr int kQ8Blocks = NE / 32;  // 72
+    for (int b = 0; b < kQ8Blocks; ++b) {
+        const int r_load = row0 + warp;
+        if (r_load < n_vocab) {
+            const Q8_0Blk* blk = (const Q8_0Blk*) (head_q8 + (size_t) r_load * kQ8Blocks * 34) + b;
+            sh_h[warp][lane] = __half2float(blk->d) * (float) blk->qs[lane];
+        } else {
+            sh_h[warp][lane] = 0.0f;
+        }
+        if (tid < 32) {
+            sh_hb[tid] = hidden_b[b * 32 + tid];
+        }
+        __syncthreads();
+
+        fb_acc = fmaf(sh_h[warp][lane], sh_hb[lane], fb_acc);
+
+        const uint16_t* wp = hidden_w + (size_t) (b * 32) * kDsRank + tid;
+#pragma unroll 4
+        for (int i = 0; i < 32; ++i) {
+            const float w = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(wp + (size_t) i * kDsRank));
+#pragma unroll
+            for (int r = 0; r < kFoldBuildRows; ++r) {
+                acc[r] = fmaf(sh_h[r][i], w, acc[r]);
+            }
+        }
+        __syncthreads();
+    }
+
+    fb_acc = ds_warp_sum(fb_acc);
+    if (lane == 0 && (row0 + warp) < n_vocab) {
+        const float clamped = fminf(fmaxf(fb_acc, -65000.0f), 65000.0f);
+        fold_b_out[row0 + warp] = __float2half_rn(clamped);
+    }
+
+    // Quantize each row's fold_w[row, 0..255] directly into planar 2-bit fold_proxy (2x128 scale blocks, 8 uint2 codes)
+#pragma unroll
+    for (int r = 0; r < kFoldBuildRows; ++r) {
+        const int row = row0 + r;
+        if (row >= n_vocab) break;
+        const float v = acc[r];
+        float wmax = fabsf(v);
+        for (int off = 16; off; off >>= 1) wmax = fmaxf(wmax, __shfl_xor_sync(0xFFFFFFFFu, wmax, off));
+        if (lane == 0) sh_max[warp] = wmax;
+        __syncthreads();
+
+        const int b128 = warp >> 2;  // 0 (warps 0..3) or 1 (warps 4..7)
+        const int w0_idx = b128 * 4;
+        const float amax = fmaxf(fmaxf(sh_max[w0_idx + 0], sh_max[w0_idx + 1]),
+                                 fmaxf(sh_max[w0_idx + 2], sh_max[w0_idx + 3]));
+        const float d2 = amax * (1.0f / 3.0f);
+        const float inv = d2 > 0.0f ? (1.0f / d2) : 0.0f;
+        if ((tid & 127) == 0) {
+            fold_d2[(size_t) row * kFoldBlocks + b128] = __float2half_rn(d2);
+        }
+
+        const float x = v * inv;
+        const uint32_t c = (x < -2.0f) ? 0u : (x < 0.0f ? 1u : (x < 2.0f ? 2u : 3u));
+        uint32_t pw0 = (lane < 16) ? (c << (2 * lane)) : 0u;
+        uint32_t pw1 = (lane >= 16) ? (c << (2 * (lane - 16))) : 0u;
+        for (int off = 16; off; off >>= 1) {
+            pw0 |= __shfl_xor_sync(0xFFFFFFFFu, pw0, off);
+            pw1 |= __shfl_xor_sync(0xFFFFFFFFu, pw1, off);
+        }
+        if (lane == 0) {
+            fold_codes[(size_t) row * kFoldRowU2 + warp] = make_uint2(pw0, pw1);
+        }
+        __syncthreads();
+    }
+}
+
+// Batched 2-bit head screen: reads the 116.7 MiB `head_proxy` ONCE across all `N` draft hidden states `h_q8[0..N-1]`
+// and writes `base_approx[d * n_vocab + row]` in FP16 (~2.67 MiB for N=7) -> 7x less head-screen VRAM bandwidth!
+// Grid: 512 blocks, Block: 256 (8 warps, 1 warp per vocab row).
+template <int N>
+__global__ void __launch_bounds__(256)
+ds_screen_2bit_batched_kernel(const __half* __restrict__ proxy_d2,
+                              const uint2* __restrict__ proxy_codes,
+                              const Q8_1Blk* __restrict__ h_q8,
+                              __half* __restrict__ base_approx,
+                              int n_vocab) {
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+
+    constexpr int kU32PerRow = kProxyRowU2 * 9;  // 72 * 9 = 648 uint32s = 2,592 B per draft
+    __shared__ uint32_t sh_hq_raw[N * kU32PerRow];
+    const uint32_t* hq_src = (const uint32_t*) h_q8;
+    for (int i = tid; i < N * kU32PerRow; i += 256) sh_hq_raw[i] = hq_src[i];
+    __syncthreads();
+    const Q8_1Blk* sh_hq = (const Q8_1Blk*) sh_hq_raw;
+
+    const int stride = (int) gridDim.x * 8;
+    for (int row = (int) blockIdx.x * 8 + warp; row < n_vocab; row += stride) {
+        const __half* d2r = proxy_d2 + (size_t) row * kProxyBlocks;
+        const uint2* cr = proxy_codes + (size_t) row * kProxyRowU2;
+        float dot[N];
+#pragma unroll
+        for (int d = 0; d < N; ++d) dot[d] = 0.0f;
+
+#pragma unroll
+        for (int xb = lane; xb < kProxyRowU2; xb += 32) {
+            const uint2 w = cr[xb];
+            const float d2 = __half2float(d2r[xb >> 2]);
+            const int c0 = ds_unpack_2bit_byte(w.x & 0xFFu);
+            const int c1 = ds_unpack_2bit_byte((w.x >> 8) & 0xFFu);
+            const int c2 = ds_unpack_2bit_byte((w.x >> 16) & 0xFFu);
+            const int c3 = ds_unpack_2bit_byte((w.x >> 24) & 0xFFu);
+            const int c4 = ds_unpack_2bit_byte(w.y & 0xFFu);
+            const int c5 = ds_unpack_2bit_byte((w.y >> 8) & 0xFFu);
+            const int c6 = ds_unpack_2bit_byte((w.y >> 16) & 0xFFu);
+            const int c7 = ds_unpack_2bit_byte((w.y >> 24) & 0xFFu);
+#pragma unroll
+            for (int d = 0; d < N; ++d) {
+                const Q8_1Blk* xblk = sh_hq + d * kProxyRowU2 + xb;
+                const int* xq = (const int*) xblk->qs;
+                int sumi = DS_DP4A(c0, xq[0], 0);
+                sumi = DS_DP4A(c1, xq[1], sumi);
+                sumi = DS_DP4A(c2, xq[2], sumi);
+                sumi = DS_DP4A(c3, xq[3], sumi);
+                sumi = DS_DP4A(c4, xq[4], sumi);
+                sumi = DS_DP4A(c5, xq[5], sumi);
+                sumi = DS_DP4A(c6, xq[6], sumi);
+                sumi = DS_DP4A(c7, xq[7], sumi);
+                const float2 ds = __half22float2(*reinterpret_cast<const half2*>(&xblk->d));
+                dot[d] += d2 * (2.0f * ds.x * (float) sumi - 3.0f * ds.y);
+            }
+        }
+#pragma unroll
+        for (int d = 0; d < N; ++d) {
+            const float val = ds_warp_sum(dot[d]);
+            if (lane == 0) {
+                const float clamped = fminf(fmaxf(val, -65000.0f), 65000.0f);
+                base_approx[(size_t) d * n_vocab + row] = __float2half_rn(clamped);
+            }
+        }
+    }
+}
+
+void ds_screen_2bit_batched(const __half* proxy_d2, const uint2* proxy_codes,
+                            const Q8_1Blk* h_q8, __half* base_approx,
+                            int n_drafts, int n_vocab, cudaStream_t s) {
+    constexpr unsigned kBlocks = 512;
+    switch (n_drafts) {
+        case 2: ds_screen_2bit_batched_kernel<2><<<kBlocks, 256, 0, s>>>(proxy_d2, proxy_codes, h_q8, base_approx, n_vocab); break;
+        case 3: ds_screen_2bit_batched_kernel<3><<<kBlocks, 256, 0, s>>>(proxy_d2, proxy_codes, h_q8, base_approx, n_vocab); break;
+        case 4: ds_screen_2bit_batched_kernel<4><<<kBlocks, 256, 0, s>>>(proxy_d2, proxy_codes, h_q8, base_approx, n_vocab); break;
+        case 5: ds_screen_2bit_batched_kernel<5><<<kBlocks, 256, 0, s>>>(proxy_d2, proxy_codes, h_q8, base_approx, n_vocab); break;
+        case 6: ds_screen_2bit_batched_kernel<6><<<kBlocks, 256, 0, s>>>(proxy_d2, proxy_codes, h_q8, base_approx, n_vocab); break;
+        default: ds_screen_2bit_batched_kernel<7><<<kBlocks, 256, 0, s>>>(proxy_d2, proxy_codes, h_q8, base_approx, n_vocab); break;
+    }
+}
+
+// Fast per-draft 2-bit fold screen: 128 blocks x 256 threads (32 quarter-warps of 8 lanes = 32 rows/block in flight).
+// Computes `base_approx[row] + fold_b[row] + dot_2bit(fold_proxy[row], lat_q8)` (~13.7 MiB total vs 116.7 MiB!)
+// and emits kScreenChunks (128) top-1 candidates to `cand_ids` for exact Q8_0 rescore.
+__global__ void __launch_bounds__(256)
+ds_fold_screen_2bit_kernel(const __half* __restrict__ fold_d2,
+                           const uint2* __restrict__ fold_codes,
+                           const __half* __restrict__ fold_b,
+                           const __half* __restrict__ base_approx,
+                           const Q8_1Blk* __restrict__ lat_q8,
+                           int32_t* __restrict__ cand_ids,
+                           int n_vocab) {
+    const int bid = (int) blockIdx.x;   // 0..kScreenChunks-1 (128)
+    const int tid = (int) threadIdx.x;  // 0..255 (8 warps, 32 quarter-warps)
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int slot = tid >> 3;          // 0..31 quarter-warp index within block
+    const int sub_lane = tid & 7;       // 0..7 == Q8_1 block index in 0..kFoldRowU2-1
+    const unsigned sub_mask = 0xFFu << ((lane >> 3) * 8);
+
+    constexpr int kLatU32 = kFoldRowU2 * 9;  // 8 * 9 = 72 uint32s = 288 B
+    __shared__ uint32_t sh_lat_raw[kLatU32];
+    if (tid < kLatU32) sh_lat_raw[tid] = ((const uint32_t*) lat_q8)[tid];
+    __syncthreads();
+    const Q8_1Blk* sh_lat = (const Q8_1Blk*) sh_lat_raw;
+
+    // Preload this lane's Q8_1 block of `latent` into registers ONCE (0 smem reads inside the vocab loop!)
+    const Q8_1Blk* my_xblk = sh_lat + sub_lane;
+    const int* my_xq_p = (const int*) my_xblk->qs;
+    const int xq0 = my_xq_p[0], xq1 = my_xq_p[1], xq2 = my_xq_p[2], xq3 = my_xq_p[3];
+    const int xq4 = my_xq_p[4], xq5 = my_xq_p[5], xq6 = my_xq_p[6], xq7 = my_xq_p[7];
+    const float2 my_ds = __half22float2(*reinterpret_cast<const half2*>(&my_xblk->d));
+    const float x_2d = 2.0f * my_ds.x;
+    const float x_3s = 3.0f * my_ds.y;
+
+    float best_val = -1e30f;
+    int best_id = 0;
+
+    for (int row = bid + slot * kScreenChunks; row < n_vocab; row += kScreenChunks * 32) {
+        const uint2 w = fold_codes[(size_t) row * kFoldRowU2 + sub_lane];
+        int sumi = DS_DP4A(ds_unpack_2bit_byte(w.x & 0xFFu), xq0, 0);
+        sumi = DS_DP4A(ds_unpack_2bit_byte((w.x >> 8) & 0xFFu), xq1, sumi);
+        sumi = DS_DP4A(ds_unpack_2bit_byte((w.x >> 16) & 0xFFu), xq2, sumi);
+        sumi = DS_DP4A(ds_unpack_2bit_byte((w.x >> 24) & 0xFFu), xq3, sumi);
+        sumi = DS_DP4A(ds_unpack_2bit_byte(w.y & 0xFFu), xq4, sumi);
+        sumi = DS_DP4A(ds_unpack_2bit_byte((w.y >> 8) & 0xFFu), xq5, sumi);
+        sumi = DS_DP4A(ds_unpack_2bit_byte((w.y >> 16) & 0xFFu), xq6, sumi);
+        sumi = DS_DP4A(ds_unpack_2bit_byte((w.y >> 24) & 0xFFu), xq7, sumi);
+        const float d2 = __half2float(fold_d2[(size_t) row * kFoldBlocks + (sub_lane >> 2)]);
+        float dot = d2 * (x_2d * (float) sumi - x_3s);
+        // 8-lane quarter-warp reduction using sub_mask (safe even on partial tail iteration!)
+        dot += __shfl_xor_sync(sub_mask, dot, 4, 8);
+        dot += __shfl_xor_sync(sub_mask, dot, 2, 8);
+        dot += __shfl_xor_sync(sub_mask, dot, 1, 8);
+        if (sub_lane == 0) {
+            dot += __half2float(base_approx[row]) + __half2float(fold_b[row]);
+            if (dot > best_val) {
+                best_val = dot;
+                best_id = row;
+            }
+        }
+    }
+
+    __shared__ float sh_bv[32];
+    __shared__ int sh_bi[32];
+    if (sub_lane == 0) {
+        sh_bv[slot] = best_val;
+        sh_bi[slot] = best_id;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float bv = sh_bv[lane];
+        int bi = sh_bi[lane];
+        for (int off = 16; off; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+            const int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) cand_ids[bid] = bi;
+    }
 }
 
 // Fast coalesced zero-LUT 2-bit screen: 128 blocks x 8 warps = 1,024 warps.
@@ -1132,6 +1401,14 @@ struct DsparkDrafter::Impl {
     __half* d_head_proxy_d2 = nullptr;
     uint2* d_head_proxy_codes = nullptr;
 
+    // Batched 2-bit head + precomputed fold = output.weight @ hidden_out.weight ([V, 256]) + fold_b ([V])
+    bool batched_head = false;
+    __half* d_fold_proxy_d2 = nullptr;   // [N_VOCAB_UNPADDED][kFoldBlocks=2] (0.76 MiB)
+    uint2* d_fold_proxy_codes = nullptr; // [N_VOCAB_UNPADDED][kFoldRowU2=8]  (12.21 MiB)
+    __half* d_fold_b = nullptr;          // [N_VOCAB_UNPADDED]                (0.38 MiB)
+    __half* d_base_approx = nullptr;     // [kDsMaxDrafts][N_VOCAB_UNPADDED]  (2.67 MiB)
+    Q8_1Blk* d_lat_q = nullptr;          // [kDsRank / 32 = 8]                (288 B)
+
     // 3 DFlare layers
     struct Layer {
         bool is_local = true;
@@ -1284,8 +1561,22 @@ bool DsparkDrafter::open(const std::string& mtp_path,
     }
 
     // 3. 3 DFlare layers (`local_layer_ids = [0, 2]` window 1024, layer 1 full)
+    size_t vram_free_init = 0, vram_total_init = 0;
+    (void) cudaMemGetInfo(&vram_free_init, &vram_total_init);
+    const bool tight_vram = (vram_total_init > 0 && vram_total_init <= (size_t) 9ULL * 1024 * 1024 * 1024);
+
     static constexpr bool kLocal[kDsLayers] = {true, false, true};
-    const int full_cap = std::min<int>(std::max<int>(max_ctx, 2048), 65536) + 16;
+    int kv_win = std::max<int>(max_ctx, 512);
+    if (const char* ev = std::getenv("STRATA_INK2_DSPARK_KV_CAP")) {
+        const int req = std::atoi(ev);
+        if (req >= 256) kv_win = req;
+    } else if (tight_vram && kv_win > 8192) {
+        kv_win = 8192;
+    } else if (kv_win > 65536) {
+        kv_win = 65536;
+    }
+    // Keep exact `kv_win + 16` without over-allocating above `max_ctx` when `max_ctx <= 32768`.
+    const int full_cap = kv_win + 16;
     for (int l = 0; l < kDsLayers; ++l) {
         Impl::Layer& L = impl_->layers[l];
         L.is_local = kLocal[l];
@@ -1378,11 +1669,45 @@ bool DsparkDrafter::open(const std::string& mtp_path,
     CK(cudaMalloc((void**) &impl_->d_pos0, sizeof(int32_t)));
     vram_bytes_ += sizeof(int32_t) * (kScreenTopK + kDsBlock + 1);
 
+    // 6. Optional batched 2-bit head + precomputed fold_proxy (~16.0 MiB total VRAM, 7x less head-screen BW).
+    // Disabled via `STRATA_INK2_DSPARK_UNBATCHED_HEAD=1` or on ultra-tight 8 GB VRAM (0 extra MiB fallback!).
+    bool want_batched = !tight_vram;
+    if (const char* ev = std::getenv("STRATA_INK2_DSPARK_UNBATCHED_HEAD")) {
+        if (ev[0] == '1') want_batched = false;
+        else if (ev[0] == '0') want_batched = true;
+    }
+    if (want_batched) {
+        size_t f_now = 0, t_now = 0;
+        if (cudaMemGetInfo(&f_now, &t_now) == cudaSuccess && f_now < (size_t) 256ULL * 1024 * 1024) {
+            want_batched = false;
+        }
+    }
+    impl_->batched_head = want_batched;
+    if (impl_->batched_head) {
+        const size_t fdb = (size_t) N_VOCAB_UNPADDED * kFoldBlocks * sizeof(__half);
+        const size_t fcb = (size_t) N_VOCAB_UNPADDED * kFoldRowU2 * sizeof(uint2);
+        const size_t fbb = (size_t) N_VOCAB_UNPADDED * sizeof(__half);
+        const size_t bab = (size_t) kDsMaxDrafts * N_VOCAB_UNPADDED * sizeof(__half);
+        const size_t lqb = (size_t) (kDsRank / 32) * sizeof(Q8_1Blk);
+        CK(cudaMalloc((void**) &impl_->d_fold_proxy_d2, fdb));
+        CK(cudaMalloc((void**) &impl_->d_fold_proxy_codes, fcb));
+        CK(cudaMalloc((void**) &impl_->d_fold_b, fbb));
+        CK(cudaMalloc((void**) &impl_->d_base_approx, bab));
+        CK(cudaMalloc((void**) &impl_->d_lat_q, lqb));
+        vram_bytes_ += fdb + fcb + fbb + bab + lqb;
+        const unsigned fold_blocks = (unsigned) ((N_VOCAB_UNPADDED + kFoldBuildRows - 1) / kFoldBuildRows);
+        ds_build_fold_proxy_kernel<<<fold_blocks, kDsRank, 0, (cudaStream_t) stream>>>(
+            (const uint8_t*) head_q8_dev, impl_->d_hidden_w, impl_->d_hidden_b,
+            impl_->d_fold_proxy_d2, impl_->d_fold_proxy_codes, impl_->d_fold_b, N_VOCAB_UNPADDED);
+    }
+
     CK(cudaStreamSynchronize((cudaStream_t) stream));
     ready_ = true;
-    std::fprintf(stderr, "ink2gpu: P7b DSpark drafter loaded (%s): 3 NVFP4 DFlare layers + 2-bit head_proxy = %.1f MiB VRAM, "
+    std::fprintf(stderr, "ink2gpu: P7b DSpark drafter loaded (%s): 3 NVFP4 DFlare layers (full_cap=%d) + 2-bit %s = %.1f MiB VRAM, "
                          "markov_w1 %.1f MiB pinned host\n",
-                 mtp_path.c_str(), vram_bytes_ / 1048576.0, host_bytes_ / 1048576.0);
+                 mtp_path.c_str(), full_cap,
+                 impl_->batched_head ? "batched head_proxy+fold_proxy" : "unbatched head_proxy",
+                 vram_bytes_ / 1048576.0, host_bytes_ / 1048576.0);
     return true;
 }
 
@@ -1392,6 +1717,8 @@ void DsparkDrafter::close() {
     cf(impl_->d_alpha); cf(impl_->d_mask); cf(impl_->d_norm); cf(impl_->d_markov_dflare);
     cf(impl_->d_rnn_b); cf(impl_->d_w_sp); cf(impl_->d_w_h); cf(impl_->d_w_f);
     cf(impl_->d_hidden_w); cf(impl_->d_hidden_b); cf(impl_->d_head_proxy_d2); cf(impl_->d_head_proxy_codes);
+    cf(impl_->d_fold_proxy_d2); cf(impl_->d_fold_proxy_codes); cf(impl_->d_fold_b);
+    cf(impl_->d_base_approx); cf(impl_->d_lat_q);
     if (impl_->h_markov_w1) cudaFreeHost(impl_->h_markov_w1);
     for (int l = 0; l < kDsLayers; ++l) {
         Impl::Layer& L = impl_->layers[l];
@@ -1511,15 +1838,22 @@ void DsparkDrafter::draft_block(int32_t anchor_tok, int pos0, int n_drafts,
             ds_nvfp4_mat_q8(L.down, impl_->d_xq, kDsBlock, impl_->d_x, true, s);
         }
 
-        // 3. Final norm on draft rows 1..n_drafts -> `d_h[0..n_drafts-1]`
-        ds_rmsnorm_q8_kernel<<<(unsigned) n_drafts, 256, 0, s>>>(
-            impl_->d_x + NE, impl_->d_norm, impl_->d_h, nullptr, NE, n_drafts);
+        const bool use_batched = impl_->batched_head && !exact_head && n_drafts > 1;
 
-        // 4. Precompute Markov context projections `ctx_f` (from `pos0 - 1`) and `ctx_h[0..n_drafts-1]`
+        // 3. Final norm on draft rows 1..n_drafts -> `d_h[0..n_drafts-1]` (and Q8_1 `d_xq` when batched head is active)
+        ds_rmsnorm_q8_kernel<<<(unsigned) n_drafts, 256, 0, s>>>(
+            impl_->d_x + NE, impl_->d_norm, impl_->d_h, use_batched ? impl_->d_xq : nullptr, NE, n_drafts);
+
+        // 4. Precompute Markov context projections `ctx_f` (from `pos0 - 1`) and `ctx_h[0..n_drafts-1]`,
+        //    plus single-pass batched 2-bit `head_proxy @ h[0..n_drafts-1]` -> `d_base_approx` (7x less VRAM BW!).
         ds_bf16_mat_kernel<<<dim3((kDsRnn + 3) / 4, 1), 128, 0, s>>>(
             impl_->d_w_f, impl_->d_f_ring, impl_->d_rnn_b, impl_->d_ctx_f, NE, kDsRnn, 1, impl_->d_pos0);
         ds_bf16_mat_kernel<<<dim3((kDsRnn + 3) / 4, (unsigned) n_drafts), 128, 0, s>>>(
             impl_->d_w_h, impl_->d_h, nullptr, impl_->d_ctx_h, NE, kDsRnn, n_drafts);
+        if (use_batched) {
+            ds_screen_2bit_batched(impl_->d_head_proxy_d2, impl_->d_head_proxy_codes,
+                                   impl_->d_xq, impl_->d_base_approx, n_drafts, N_VOCAB_UNPADDED, s);
+        }
 
         // 5. Markov recurrence + 2-bit screen + exact Q8_0 rescore (zero host syncs across drafts!)
         CK(cudaMemsetAsync(impl_->d_state, 0, sizeof(float) * kDsRank, s));
@@ -1527,12 +1861,20 @@ void DsparkDrafter::draft_block(int32_t anchor_tok, int pos0, int n_drafts,
             ds_markov_step_kernel<<<1, kDsRank, 0, s>>>(
                 impl_->d_ctx_h + (size_t) i * kDsRnn, impl_->d_ctx_f,
                 impl_->d_w_sp, impl_->d_markov_w1, impl_->d_draft_ids + i,
-                impl_->d_state, impl_->d_latent);
+                impl_->d_state, impl_->d_latent, use_batched ? impl_->d_lat_q : nullptr);
             ds_hidden_out_q8_kernel<<<NE / 32, 32, 0, s>>>(
                 impl_->d_h + (size_t) i * NE, impl_->d_hidden_w, impl_->d_hidden_b, impl_->d_latent, impl_->d_vq);
             if (exact_head) {
                 gemv_q8(impl_->head_type, impl_->head_q8, impl_->d_vq, impl_->d_exact_logits, NE, N_VOCAB_UNPADDED, 1, s);
                 argmax_rows(impl_->d_exact_logits, impl_->d_draft_ids + (i + 1), N_VOCAB_UNPADDED, 1, s);
+            } else if (use_batched) {
+                ds_fold_screen_2bit_kernel<<<kScreenChunks, 256, 0, s>>>(
+                    impl_->d_fold_proxy_d2, impl_->d_fold_proxy_codes, impl_->d_fold_b,
+                    impl_->d_base_approx + (size_t) i * N_VOCAB_UNPADDED,
+                    impl_->d_lat_q, impl_->d_cands, N_VOCAB_UNPADDED);
+                ds_rescore_q8_kernel<<<1, 256, 0, s>>>(
+                    (const uint8_t*) impl_->head_q8, impl_->d_vq, impl_->d_cands,
+                    impl_->d_draft_ids + (i + 1), impl_->d_draft_conf + i);
             } else {
                 ds_screen_2bit_kernel<<<kScreenChunks, 256, 0, s>>>(
                     impl_->d_head_proxy_d2, impl_->d_head_proxy_codes, impl_->d_vq, impl_->d_cands, N_VOCAB_UNPADDED);

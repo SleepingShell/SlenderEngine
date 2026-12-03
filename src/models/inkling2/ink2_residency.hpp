@@ -1,18 +1,25 @@
-// src/models/inkling2/ink2_residency.hpp - where Inkling 2's experts live (MR-7b).
+// src/models/inkling2/ink2_residency.hpp - where Inkling 2's experts live (MR-7b + Queue 3 8-12 GB unlock).
 //
-// 13,385.25 MiB of experts do not fit a 12 GB card, so the placement is a policy, not an accident:
+// 13,385.25 MiB (GGUF) / 13,122.00 MiB (native NVFP4) of experts do not fit a 8-12 GB card, so the placement is a
+// policy, not an accident:
 //
-//   * **The loop core (physical layers 6..17) is 100 % VRAM-resident and never moves.**  That is 6,561.00 MiB, the
-//     36 of 48 logical slots every token walks three times.  Nothing in this file can evict it.
-//   * **Outer layers are pinned in priority order L20, L21, L22, L23, L0..L5, L18, L19**, each one whole or not at
-//     all, into whatever VRAM is left after the dense weights, the state, the workspace and the permanent staging
-//     buffer.  L20/L21 go first because their Q5_K/Q5_0 experts have no fast CPU dot (`kq256_supported` covers 12/7/8,
-//     the IQ paths 16..23), so spilling them costs the most.
+//   * **The loop core (physical layers 6..17, 6,561.00 MiB) is placed FIRST** because every token walks it three
+//     times (36 of 48 logical slots).  On >= 10 GB cards all 12 core layers are 100 % VRAM-resident; on tighter
+//     8 GB cards (`room < 6,500 MiB`), any loop-core layers that do not fit whole spill cleanly into the pinned
+//     mapped host arena (`Residency::Pinned`) and are managed per-expert by `ExpertCache` alongside outer layers.
+//   * **Outer layers are placed in priority order L20, L21, L22, L23, L0..L5, L18, L19**, each one whole or not at
+//     all, into whatever VRAM is left after the loop core and staging buffer.  L20/L21 go first because their
+//     Q5_K/Q5_0 experts (in GGUF) have no fast CPU dot (`kq256_supported` covers 12/7/8, the IQ paths 16..23), so
+//     spilling them costs the most.
 //   * **The rest live in one pinned host arena** (`cudaHostAllocMapped | cudaHostAllocPortable`), sized once at open.
-//     A spilled expert is read from there: by the CPU expert kernels (decode) or by the streaming copies (prefill).
-//   * **The staging buffer is permanent.**  Two buffers, each as large as the largest layer pair (668.25 MiB for L20-21),
-//     allocated at open and never freed.  Prefill double-buffers the spilled layers through them; decode never touches
-//     them.  Nothing in a prefill or a decode frees a resident layer, so there is no release/re-upload churn and no
+//     A spilled expert is read from there: via `ExpertCache` / UVA (decode) or streaming copies (prefill).
+//   * **The staging buffer is permanent and adaptively sized:**
+//       - 0 MiB when all 24 layers fit whole in VRAM;
+//       - 576 MiB (2 x 288 MiB contiguous `stage_base_`, 134 Prompt-Loan slots, 1-DMA whole-layer prefill) when
+//         `room >= 8,500 MiB` (12-16 GB);
+//       - 256 MiB (2 x 128 MiB contiguous `stage_base_`, 59 Prompt-Loan slots) when `room >= 6,500 MiB` (10 GB);
+//       - 128 MiB (2 x 64 MiB contiguous `stage_base_`, 29 Prompt-Loan slots) when `room < 6,500 MiB` (8 GB).
+//     Nothing in a prefill or a decode frees a resident layer, so there is no release/re-upload churn and no
 //     allocator churn for the graph to trip over.
 //
 // The budget is measured, not assumed: `cudaMemGetInfo` at open, minus the reserve and the context, minus everything
@@ -94,25 +101,62 @@ public:
     const std::vector<int>& vram_layers() const { return vram_layers_; }
     const std::vector<int>& pinned_layers() const { return pinned_layers_; }
     const std::string& note() const { return note_; }
+    /// Human-readable placement summary (includes loop-core spill diagnostic when active).
+    const std::string& describe() const { return note_; }
+    /// True when one or more loop-core layers (`L6..L17`) spilled to the pinned mapped host arena.
+    bool has_pinned_core() const { return has_pinned_core_; }
 
-    /// MR-7c P8 Step 4: permanent per-expert VRAM cache pool (allocated from sub-layer VRAM slack)
-    /// and Prompt Loan capacity inside `stage_[0..1]` during decode.
+    /// MR-7c P8 Step 4 + Queue 3 Task 3.9: permanent per-expert VRAM cache pool (allocated from sub-layer VRAM slack)
+    /// and Prompt Loan capacity inside `stage_base_` / `stage_[0..1]` during decode.
+    /// When `staging_contiguous()` is true, slots are packed across the entire contiguous `staging_bytes()` slab
+    /// (reclaiming +1 slot at 256 MiB: 58 -> 59, and +1 slot at 128 MiB: 28 -> 29; 134 unchanged at 576 MiB).
     uint8_t* pool_dev() const { return pool_dev_; }
     int pool_slots() const { return pool_slots_; }
     size_t pool_bytes() const { return pool_bytes_; }
     size_t nvfp4_expert_bytes() const { return nvfp4_expert_bytes_; }
-    int loan_slots_cap() const {
-        if (nvfp4_expert_bytes_ == 0 || !stage_[0]) return 0;
-        const size_t per_buf = staging_pair_bytes() / nvfp4_expert_bytes_;
+    int loan_slots_cap(size_t slot_bytes = 0) const {
+        const size_t sb = slot_bytes ? slot_bytes : nvfp4_expert_bytes_;
+        if (sb == 0 || !stage_[0]) return 0;
+        if (staging_contiguous()) return (int) (vram_staging_ / sb);
+        const size_t one = stage_[1] ? staging_pair_bytes() : vram_staging_;
+        const size_t per_buf = one / sb;
         const int nbuf = (stage_[0] != nullptr) + (stage_[1] != nullptr);
         return (int) (per_buf * (size_t) nbuf);
     }
-    uint8_t* loan_slot_ptr(int slot) const {
-        if (nvfp4_expert_bytes_ == 0 || !stage_[0] || slot < 0) return nullptr;
-        const size_t per_buf = staging_pair_bytes() / nvfp4_expert_bytes_;
-        if ((size_t) slot < per_buf) return stage_[0] + (size_t) slot * nvfp4_expert_bytes_;
+    uint8_t* loan_slot_ptr(int slot, size_t slot_bytes = 0) const {
+        const size_t sb = slot_bytes ? slot_bytes : nvfp4_expert_bytes_;
+        if (sb == 0 || !stage_[0] || slot < 0) return nullptr;
+        if (staging_contiguous()) {
+            const size_t cap = vram_staging_ / sb;
+            if ((size_t) slot < cap) return stage_base_ + (size_t) slot * sb;
+            return nullptr;
+        }
+        const size_t one = stage_[1] ? staging_pair_bytes() : vram_staging_;
+        const size_t per_buf = one / sb;
+        if ((size_t) slot < per_buf) return stage_[0] + (size_t) slot * sb;
         const size_t idx1 = (size_t) slot - per_buf;
-        if (stage_[1] && idx1 < per_buf) return stage_[1] + idx1 * nvfp4_expert_bytes_;
+        if (stage_[1] && idx1 < per_buf) return stage_[1] + idx1 * sb;
+        return nullptr;
+    }
+
+    /// Queue 3 Task 3.3: optional decode-idle prefill prompt arena lent to `ExpertCache` during decode.
+    /// Non-owning view registered by `GpuModel` after prefill workspace/tiles allocation; cleared on `close()`.
+    void set_prompt_arena(void* dev, size_t bytes) {
+        prompt_arena_dev_ = dev;
+        prompt_arena_bytes_ = dev ? bytes : 0;
+    }
+    void* prompt_arena_dev() const { return prompt_arena_dev_; }
+    size_t prompt_arena_bytes() const { return prompt_arena_bytes_; }
+    int prompt_arena_slots_cap(size_t slot_bytes = 0) const {
+        const size_t sb = slot_bytes ? slot_bytes : nvfp4_expert_bytes_;
+        if (sb == 0 || !prompt_arena_dev_ || prompt_arena_bytes_ < sb) return 0;
+        return (int) (prompt_arena_bytes_ / sb);
+    }
+    uint8_t* prompt_arena_slot_ptr(int slot, size_t slot_bytes = 0) const {
+        const size_t sb = slot_bytes ? slot_bytes : nvfp4_expert_bytes_;
+        if (sb == 0 || !prompt_arena_dev_ || slot < 0) return nullptr;
+        const size_t cap = prompt_arena_bytes_ / sb;
+        if ((size_t) slot < cap) return static_cast<uint8_t*>(prompt_arena_dev_) + (size_t) slot * sb;
         return nullptr;
     }
 
@@ -129,6 +173,9 @@ private:
     int pool_slots_ = 0;
     size_t pool_bytes_ = 0;
     size_t nvfp4_expert_bytes_ = 0;
+    bool has_pinned_core_ = false;
+    void* prompt_arena_dev_ = nullptr;
+    size_t prompt_arena_bytes_ = 0;
     const uint8_t* arena_base_ = nullptr;
     std::vector<int> vram_layers_, pinned_layers_;
     std::string note_;

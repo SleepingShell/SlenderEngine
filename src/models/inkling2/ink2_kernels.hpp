@@ -297,10 +297,10 @@ constexpr int kAttnTile = 1024;
 // is the tiled kernel's to rounding, not bit for bit: `STRATA_INK2_NO_FLASH_ATTN=1` keeps the legacy kernel on the
 // same binary as the oracle a parity gate compares against.
 // ---------------------------------------------------------------------------------------------------------------
-/// the keys one split covers (a decode's 32K is 16 splits)
-constexpr int kFlashSplitKeys = 2048;
-/// the most splits a launch uses (a 1M-token decode's key range would otherwise launch hundreds of empty blocks)
-constexpr int kFlashMaxSplits = 64;
+/// the keys one split covers (a decode's 32K is 32 splits; 1.5K is 2 splits)
+constexpr int kFlashSplitKeys = 1024;
+/// the most splits a launch uses (keeps fixed 1024-key split stride up to 128K context -> 0-ULP invariant)
+constexpr int kFlashMaxSplits = 128;
 /// the keys one block scores at a time: the block's thread count (a score slot a thread, no strided overflow)
 constexpr int kFlashTile = 256;
 
@@ -319,6 +319,17 @@ void attention_flash(int mode, const float* q, const void* ck, const void* cv, c
 void attention_flash_captured(int mode, const float* q, const void* ck, const void* cv, const float* r,
                               const float* sink, const float* relbias, const StepArgs* args, int ncols, int splits,
                               float* partial, float* attn, void* stream);
+
+/// Queue 3 Task 3.1: Coalesced GQA-3 Split-K Q8_0 SWA attention (M=1..8, 0-ULP row-invariant, STACK: 0).
+/// Uses fixed `kSwaSplits = 8` (128 keys/split, 1 tile/split) so every token position executes identical FP ops
+/// regardless of `ncols` (M=1 == M=2..8) or CUDA-graph bucket boundary.
+constexpr int kSwaSplits = 8;
+void attention_swa_gqa3_q8(const float* q, const void* ck, const void* cv, const float* r,
+                           const float* sink, const float* relbias, int base, int ncols,
+                           float* partial, float* attn, void* stream);
+void attention_swa_gqa3_q8_captured(const float* q, const void* ck, const void* cv, const float* r,
+                                    const float* sink, const float* relbias, const StepArgs* args,
+                                    int ncols, float* partial, float* attn, void* stream);
 
 /// (b) the paged form: the keys come from the store's gathered pages.  `ids`/`ptrs`/`n` are the union the store wrote
 /// (`d_selected`, `d_ptrs`, `d_n`), `page_k_bytes` is the K region's size in a page, `channels` is n_kv_heads*head_dim
@@ -512,6 +523,16 @@ void swa_kv_backup(int kv_mode, unsigned char* const* ck_ptrs, unsigned char* co
 void swa_kv_restore(int kv_mode, unsigned char* const* ck_ptrs, unsigned char* const* cv_ptrs,
                     int n_swa, int pos0, int accepted, int ncols,
                     const unsigned char* bak_k, const unsigned char* bak_v, void* stream);
+
+/// Queue 3 Task 3.6: Tally ONLY the `accepted` tokens' routed experts from `vhist_jobs[n_slots][max_cols][topk]`
+/// into `hits_ptrs[slot_managed_idx[il]][expert]` in 1 tiny launch (fixes blind DSpark ExpertCache).
+void verify_commit_expert_hits(const ExpertJob* vhist_jobs, const int32_t* slot_managed_idx,
+                               uint32_t* const* hits_ptrs, int n_slots, int max_cols, int topk,
+                               int accepted, void* stream);
+
+/// Queue 3 Task 3.6: Tally `n_ids` expert IDs (e.g. prefill chunk router `ids`) into `hits_dev[NEXP]`
+/// so `ExpertCache::begin_decode()` pre-warms hot prompt experts before token 0.
+void tally_expert_hits(const int32_t* ids, int n_ids, uint32_t* hits_dev, void* stream);
 
 // MR-7c P7b: Expert-deduplicated grouped NVFP4 MoE for batched M=2..8 verify (reads each unique expert ONCE!).
 struct VerifyExpertGroup {

@@ -3178,10 +3178,10 @@ void flash_launch(const float* q, const float* live_k, const float* live_v, cons
                   const uint64_t* ptrs, const int32_t* npages, int P, int page_k_bytes, int channels, int splits,
                   void* partial, void* carry, int carry_mode, float* attn, int ncols, cudaStream_t s) {
     const int ns = splits > 0 ? splits : 1;
-    // Use GQA-3 shared-KV kernel when ns >= 4 (ns * NKVH >= 32 blocks saturates all SMs and KV exceeds L2!).
-    // For short contexts (ns < 4), grid=(ns, NHEADS=24) gives 3x higher SM utilization.
+    // Use GQA-3 shared-KV kernel when ns >= 2 (1.5K..4K+ contexts immediately use vectorized Q8_0 GQA-3).
+    // For very short contexts (ns < 2, <= 1024 tok), grid=(1, NHEADS=24) gives 3x higher SM utilization.
     if (KMode == KV_MODE_Q8 && VMode == KV_MODE_Q8 && !Store && paged == 0 && carry == nullptr &&
-        ns >= 4 && ncols >= 1 && ncols <= 8) {
+        ns >= 2 && ncols >= 1 && ncols <= 8) {
         const dim3 grid((unsigned) ns, NKVH, 1);
         if (ncols == 1) {
             attention_flash_gqa3_q8_kernel<Acc, 1><<<grid, kFlashThreads, 0, s>>>(
@@ -3294,6 +3294,202 @@ void flash_dispatch(int mk, int mv, const float* q, const float* live_k, const f
                                                   carry, carry_mode, attn, ncols, s);
 }
 
+// Queue 3 Task 3.1: Coalesced GQA-3 Split-K Q8_0 SWA attention (M=1..8, 0-ULP row-invariant, STACK: 0).
+// Grid: dim3(NKVH, kSwaSplits, ncols), Block: 256 (8 warps).
+// Fixed kSwaSplits = 8 (128 keys/split == 1 single tile/split -> zero outer tile loop, zero corr rescaling,
+// hoisted ring index with +8 wraparound, and zero-barrier 8-warp register P*V!).
+__global__ void attention_swa_gqa3_q8_kernel(const float* __restrict__ q, const unsigned char* __restrict__ ck,
+                                             const unsigned char* __restrict__ cv, const float* __restrict__ r,
+                                             const float* __restrict__ sink, const float* __restrict__ relbias,
+                                             const StepArgs* __restrict__ args, int base, float* __restrict__ partial) {
+    constexpr int kGqa = NHEADS / NKVH;                 // 3
+    constexpr int kSwaWarps = 8;                        // 256 threads/block
+    constexpr int kSwaSplitKeys = RELEXT / kSwaSplits;  // 128 == 1 tile!
+    constexpr int kSwaTile = kSwaSplitKeys;             // 128
+
+    const int kvh = (int) blockIdx.x;
+    const int sp = (int) blockIdx.y;
+    const int col = (int) blockIdx.z;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int h0 = kvh * kGqa;
+
+    const int pos = (args != nullptr) ? (args->pos + col) : (base + col);
+    const int lo = (pos - RELEXT + 1 > 0) ? (pos - RELEXT + 1) : 0;
+    const int j_start = lo + sp * kSwaSplitKeys;
+    const int j_end = (j_start + kSwaSplitKeys - 1 < pos) ? (j_start + kSwaSplitKeys - 1) : pos;
+
+    if (j_start > j_end) {
+        if (tid == 0) {
+#pragma unroll
+            for (int g = 0; g < kGqa; ++g) {
+                float* p = partial +
+                           (((size_t) col * NHEADS + (size_t) (h0 + g)) * (size_t) kSwaSplits + (size_t) sp) *
+                               (size_t) (HD + 2);
+                p[0] = kFlashNegInf;
+                p[1] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    const int nt = j_end - j_start + 1;  // 1 <= nt <= 128
+
+    __shared__ float sh_q[kGqa][HD];
+    __shared__ float sh_r[kGqa][RELLEN];
+    __shared__ float sh_sk[kGqa];
+    __shared__ float sh_sc[kGqa][kSwaTile];
+    __shared__ float sh_max[kGqa][4];
+    __shared__ float sh_sum[kGqa][4];
+    __shared__ float sh_vred[kSwaWarps][HD];
+
+    if (tid < HD) {
+#pragma unroll
+        for (int g = 0; g < kGqa; ++g) {
+            const int h = h0 + g;
+            sh_q[g][tid] = q[((size_t) col * NHEADS + (size_t) h) * (size_t) HD + (size_t) tid];
+        }
+    }
+    if (tid < RELLEN) {
+#pragma unroll
+        for (int g = 0; g < kGqa; ++g) {
+            const int h = h0 + g;
+            sh_r[g][tid] = r[((size_t) col * NHEADS + (size_t) h) * (size_t) RELLEN + (size_t) tid];
+        }
+    }
+    if (tid == 0) {
+#pragma unroll
+        for (int g = 0; g < kGqa; ++g) {
+            sh_sk[g] = sink[(size_t) col * NHEADS + (size_t) (h0 + g)];
+        }
+    }
+    __syncthreads();
+
+    const size_t row_bytes = kv_row_bytes_dev<KV_MODE_Q8>(KVROW);
+    const int dim = lane * 4;
+    const float sqrt_hd = acc_sqrt_hd<float>();
+    const int slot0 = (j_start + warp) % kSwaRing;
+
+    // 1. Score phase (8 warps x up to 16 keys = 128 keys): coalesced 136B Q8_0 K load reused 3x, zero % in loop.
+    {
+        int slot = slot0;
+        for (int tk = warp; tk < nt; tk += kSwaWarps) {
+            const unsigned char* krow = ck + (size_t) slot * row_bytes;
+            float k0, k1, k2, k3;
+            q8_0_load4(krow, kvh, lane, k0, k1, k2, k3);
+
+            const float dot0 = warp_sum(sh_q[0][dim + 0] * k0 + sh_q[0][dim + 1] * k1 +
+                                        sh_q[0][dim + 2] * k2 + sh_q[0][dim + 3] * k3);
+            const float dot1 = warp_sum(sh_q[1][dim + 0] * k0 + sh_q[1][dim + 1] * k1 +
+                                        sh_q[1][dim + 2] * k2 + sh_q[1][dim + 3] * k3);
+            const float dot2 = warp_sum(sh_q[2][dim + 0] * k0 + sh_q[2][dim + 1] * k1 +
+                                        sh_q[2][dim + 2] * k2 + sh_q[2][dim + 3] * k3);
+
+            const int dist = pos - (j_start + tk);
+            const int row = (dist >= 0 && dist < RELEXT) ? dist : RELEXT;
+            const float* rb = relbias + (size_t) row * RELLEN;
+            float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f;
+#pragma unroll
+            for (int t = lane; t < RELLEN; t += 32) {
+                const float rbv = __ldg(rb + t);
+                b0 += rbv * sh_r[0][t];
+                b1 += rbv * sh_r[1][t];
+                b2 += rbv * sh_r[2][t];
+            }
+            b0 = warp_sum(b0);
+            b1 = warp_sum(b1);
+            b2 = warp_sum(b2);
+
+            if (lane == 0) {
+                sh_sc[0][tk] = dot0 / sqrt_hd + b0 - sh_sk[0];
+                sh_sc[1][tk] = dot1 / sqrt_hd + b1 - sh_sk[1];
+                sh_sc[2][tk] = dot2 / sqrt_hd + b2 - sh_sk[2];
+            }
+            slot += kSwaWarps;
+            if (slot >= kSwaRing) slot -= kSwaRing;
+        }
+    }
+    __syncthreads();
+
+    // 2. Single-pass softmax over nt <= 128 keys (warps 0..3 cover all 128 keys in 1 pass, 2 barriers total).
+    if (warp < 4) {
+#pragma unroll
+        for (int g = 0; g < kGqa; ++g) {
+            float v = (tid < nt) ? sh_sc[g][tid] : kFlashNegInf;
+            for (int off = 16; off; off >>= 1) v = fmaxf(v, __shfl_down_sync(0xFFFFFFFFu, v, off));
+            if (lane == 0) sh_max[g][warp] = v;
+        }
+    }
+    __syncthreads();
+
+    float m_tile[kGqa];
+#pragma unroll
+    for (int g = 0; g < kGqa; ++g) {
+        m_tile[g] = fmaxf(fmaxf(sh_max[g][0], sh_max[g][1]), fmaxf(sh_max[g][2], sh_max[g][3]));
+    }
+    if (warp < 4) {
+#pragma unroll
+        for (int g = 0; g < kGqa; ++g) {
+            const float p = (tid < nt) ? expf(sh_sc[g][tid] - m_tile[g]) : 0.0f;
+            if (tid < nt) sh_sc[g][tid] = p;
+            float ls = p;
+            for (int off = 16; off; off >>= 1) ls += __shfl_down_sync(0xFFFFFFFFu, ls, off);
+            if (lane == 0) sh_sum[g][warp] = ls;
+        }
+    }
+    __syncthreads();
+
+    // 3. ZERO-BARRIER coalesced 8-warp register P*V pass (reads each Q8_0 V row ONCE for all 3 GQA heads!).
+    float acc[kGqa][4];
+#pragma unroll
+    for (int g = 0; g < kGqa; ++g) {
+        acc[g][0] = acc[g][1] = acc[g][2] = acc[g][3] = 0.0f;
+    }
+    {
+        int slot = slot0;
+        for (int tk = warp; tk < nt; tk += kSwaWarps) {
+            const unsigned char* vrow = cv + (size_t) slot * row_bytes;
+            float v0, v1, v2, v3;
+            q8_0_load4(vrow, kvh, lane, v0, v1, v2, v3);
+#pragma unroll
+            for (int g = 0; g < kGqa; ++g) {
+                const float p = sh_sc[g][tk];
+                acc[g][0] += p * v0;
+                acc[g][1] += p * v1;
+                acc[g][2] += p * v2;
+                acc[g][3] += p * v3;
+            }
+            slot += kSwaWarps;
+            if (slot >= kSwaRing) slot -= kSwaRing;
+        }
+    }
+
+    // 4. Final 8-warp reduction ONCE per head (zero stack spills).
+#pragma unroll
+    for (int g = 0; g < kGqa; ++g) {
+        sh_vred[warp][dim + 0] = acc[g][0];
+        sh_vred[warp][dim + 1] = acc[g][1];
+        sh_vred[warp][dim + 2] = acc[g][2];
+        sh_vred[warp][dim + 3] = acc[g][3];
+        __syncthreads();
+        float* p = partial +
+                   (((size_t) col * NHEADS + (size_t) (h0 + g)) * (size_t) kSwaSplits + (size_t) sp) *
+                       (size_t) (HD + 2);
+        if (tid == 0) {
+            p[0] = m_tile[g];
+            p[1] = (sh_sum[g][0] + sh_sum[g][1]) + (sh_sum[g][2] + sh_sum[g][3]);
+        }
+        if (tid < HD) {
+            float s = 0.0f;
+#pragma unroll
+            for (int w = 0; w < kSwaWarps; ++w) s += sh_vred[w][tid];
+            p[2 + (size_t) tid] = s;
+        }
+        if (g + 1 < kGqa) __syncthreads();
+    }
+}
+
 }  // namespace
 
 int attention_splits(int64_t n_k) {
@@ -3328,6 +3524,30 @@ void attention_flash_captured(int mode, const float* q, const void* ck, const vo
     flash_dispatch(mode, mode, q, nullptr, nullptr, (const unsigned char*) ck, (const unsigned char*) cv, r, sink,
                    relbias, args, 0, 0, 0, nullptr, nullptr, nullptr, 0, 0, 0, splits, partial, nullptr, 0, attn, ncols,
                    (cudaStream_t) stream);
+}
+
+void attention_swa_gqa3_q8(const float* q, const void* ck, const void* cv, const float* r,
+                           const float* sink, const float* relbias, int base, int ncols,
+                           float* partial, float* attn, void* stream) {
+    if (ncols <= 0) return;
+    cudaStream_t s = (cudaStream_t) stream;
+    ink2_launch();
+    attention_swa_gqa3_q8_kernel<<<dim3(NKVH, kSwaSplits, (unsigned) ncols), kFlashThreads, 0, s>>>(
+        q, (const unsigned char*) ck, (const unsigned char*) cv, r, sink, relbias, nullptr, base, partial);
+    ink2_launch();
+    flash_combine_kernel<float><<<dim3(NHEADS, (unsigned) ncols), HD, 0, s>>>(partial, kSwaSplits, attn);
+}
+
+void attention_swa_gqa3_q8_captured(const float* q, const void* ck, const void* cv, const float* r,
+                                    const float* sink, const float* relbias, const StepArgs* args,
+                                    int ncols, float* partial, float* attn, void* stream) {
+    if (ncols <= 0) return;
+    cudaStream_t s = (cudaStream_t) stream;
+    ink2_launch();
+    attention_swa_gqa3_q8_kernel<<<dim3(NKVH, kSwaSplits, (unsigned) ncols), kFlashThreads, 0, s>>>(
+        q, (const unsigned char*) ck, (const unsigned char*) cv, r, sink, relbias, args, 0, partial);
+    ink2_launch();
+    flash_combine_kernel<float><<<dim3(NHEADS, (unsigned) ncols), HD, 0, s>>>(partial, kSwaSplits, attn);
 }
 
 void attention_paged(int mk, int mv, const float* q, const float* live_k, const float* live_v, const float* r,
@@ -4651,21 +4871,45 @@ __global__ void moe_down_finish_q8_fused_kernel(const unsigned char* __restrict_
     for (int i = tid; i < TOPK * (NFF / 32) * 9; i += 256) sh_hq_raw[i] = hq_src[i];
     __shared__ ExpertJob sh_jobs[TOPK];
     if (tid < TOPK) sh_jobs[tid] = jobs[(size_t) col * TOPK + tid];
+    __shared__ float sh_part[16][TOPK];
     __syncthreads();
     const Q8_1Blk* sh_hq = (const Q8_1Blk*) sh_hq_raw;
 
     const size_t rb = (size_t) (NFF / 64) * 36;
     float moe_sum = 0.0f;
+    if (dn_ptrs == nullptr) {
+        // 100% VRAM resident layer: sequential r = 0..7 preserves L2 locality & exact fmaf order.
 #pragma unroll
-    for (int r = 0; r < TOPK; ++r) {
-        const ExpertJob job = sh_jobs[r];
-        const int ex = job.expert;
-        const unsigned char* base = dn_ptrs != nullptr ? dn_ptrs[ex] : (dn_w + (size_t) ex * dn_stride);
-        const NvFp4Blk* dw = (const NvFp4Blk*) (base + (size_t) row * rb);
-        const float dot = row_dot_nvfp4_16(dw, sh_hq + r * (NFF / 32), NFF, lane16);
+        for (int r = 0; r < TOPK; ++r) {
+            const ExpertJob job = sh_jobs[r];
+            const int ex = job.expert;
+            const unsigned char* base = dn_w + (size_t) ex * dn_stride;
+            const NvFp4Blk* dw = (const NvFp4Blk*) (base + (size_t) row * rb);
+            const float dot = row_dot_nvfp4_16(dw, sh_hq + r * (NFF / 32), NFF, lane16);
+            if (lane16 == 0) {
+                const float v = s_dn != nullptr ? (dot * s_dn[ex]) : dot;
+                moe_sum += v * job.weight;
+            }
+        }
+    } else {
+        // Mixed VRAM/UVA managed layer: stagger r traversal to hide PCIe latency behind VRAM hits,
+        // storing raw `v` (NOT `v * weight`) so the ascending r=0..7 combine uses exact `fmaf`!
+        const int r0 = (int) blockIdx.x & (TOPK - 1);
+#pragma unroll
+        for (int t = 0; t < TOPK; ++t) {
+            const int r = (r0 + t) & (TOPK - 1);
+            const ExpertJob job = sh_jobs[r];
+            const int ex = job.expert;
+            const unsigned char* base = dn_ptrs[ex];
+            const NvFp4Blk* dw = (const NvFp4Blk*) (base + (size_t) row * rb);
+            const float dot = row_dot_nvfp4_16(dw, sh_hq + r * (NFF / 32), NFF, lane16);
+            if (lane16 == 0) {
+                sh_part[hw][r] = s_dn != nullptr ? (dot * s_dn[ex]) : dot;
+            }
+        }
         if (lane16 == 0) {
-            const float v = s_dn != nullptr ? (dot * s_dn[ex]) : dot;
-            moe_sum += v * job.weight;
+#pragma unroll
+            for (int r = 0; r < TOPK; ++r) moe_sum += sh_part[hw][r] * sh_jobs[r].weight;
         }
     }
 
@@ -5303,6 +5547,34 @@ __global__ void swa_kv_restore_kernel(size_t rb, unsigned char* const* __restric
     }
 }
 
+__global__ void verify_commit_expert_hits_kernel(const ExpertJob* __restrict__ vhist_jobs,
+                                                 const int32_t* __restrict__ slot_managed_idx,
+                                                 uint32_t* const* __restrict__ hits_ptrs,
+                                                 int n_slots, int max_cols, int topk, int accepted) {
+    const int il = (int) blockIdx.x;
+    if (il >= n_slots) return;
+    const int32_t mi = slot_managed_idx[il];
+    if (mi < 0) return;
+    uint32_t* dst = hits_ptrs[mi];
+    if (dst == nullptr) return;
+    const int total = accepted * topk;
+    const size_t slot_base = (size_t) il * (size_t) max_cols * (size_t) topk;
+    for (int idx = (int) threadIdx.x; idx < total; idx += (int) blockDim.x) {
+        const int col = idx / topk;
+        const int e = idx % topk;
+        const int ex = vhist_jobs[slot_base + (size_t) col * (size_t) topk + (size_t) e].expert;
+        if (ex >= 0 && ex < NEXP) atomicAdd(&dst[ex], 1u);
+    }
+}
+
+__global__ void tally_expert_hits_kernel(const int32_t* __restrict__ ids, int n_ids,
+                                         uint32_t* __restrict__ hits_dev) {
+    const int i = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (i >= n_ids) return;
+    const int ex = ids[i];
+    if (ex >= 0 && ex < NEXP) atomicAdd(&hits_dev[ex], 1u);
+}
+
 }  // namespace
 
 void trunk_deinterleave(const float* src, float* q, float* r, float* gate, float* sink,
@@ -5355,6 +5627,22 @@ void swa_kv_restore(int kv_mode, unsigned char* const* ck_ptrs, unsigned char* c
     ink2_launch();
     swa_kv_restore_kernel<<<dim3((unsigned) n_swa, (unsigned) (ncols - 1)), 256, 0, (cudaStream_t) stream>>>(
         rb, ck_ptrs, cv_ptrs, n_swa, pos0, accepted, ncols, bak_k, bak_v);
+}
+
+void verify_commit_expert_hits(const ExpertJob* vhist_jobs, const int32_t* slot_managed_idx,
+                               uint32_t* const* hits_ptrs, int n_slots, int max_cols, int topk,
+                               int accepted, void* stream) {
+    if (accepted <= 0 || n_slots <= 0 || topk <= 0 || !vhist_jobs || !slot_managed_idx || !hits_ptrs) return;
+    ink2_launch();
+    verify_commit_expert_hits_kernel<<<(unsigned) n_slots, 64, 0, (cudaStream_t) stream>>>(
+        vhist_jobs, slot_managed_idx, hits_ptrs, n_slots, max_cols, topk, accepted);
+}
+
+void tally_expert_hits(const int32_t* ids, int n_ids, uint32_t* hits_dev, void* stream) {
+    if (n_ids <= 0 || !ids || !hits_dev) return;
+    ink2_launch();
+    const unsigned blocks = (unsigned) ((n_ids + 255) / 256);
+    tally_expert_hits_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(ids, n_ids, hits_dev);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
