@@ -313,11 +313,12 @@ __global__ void ds_mix_taps_kernel(const float* __restrict__ t0, const float* __
     }
 }
 
-// Per-head RMSNorm + NeoX RoPE (half-split: pair `(d, d + 64)`) + optional FP16 KV cache store!
+// Per-head RMSNorm + NeoX RoPE (half-split: pair `(d, d + 64)`) + optional per-head int8 KV cache store!
 // Grid: dim3(n_heads, ncols), Block: 64 (each thread handles pair `(d, d + 64)`!).
 __global__ void ds_head_norm_rope_kernel(float* __restrict__ x, const float* __restrict__ norm_w,
-                                         __half* __restrict__ cache_k, const float* __restrict__ src_v,
-                                         __half* __restrict__ cache_v,
+                                         int8_t* __restrict__ cache_k, __half* __restrict__ cache_ks,
+                                         const float* __restrict__ src_v,
+                                         int8_t* __restrict__ cache_v, __half* __restrict__ cache_vs,
                                          int n_heads, int pos0, const int32_t* __restrict__ pos0_d,
                                          int cap, int ncols) {
     const int h = blockIdx.x;
@@ -349,14 +350,34 @@ __global__ void ds_head_norm_rope_kernel(float* __restrict__ x, const float* __r
 
     if (cache_k != nullptr) {
         const int cell = pos % cap;
-        __half* ck = cache_k + (size_t) cell * n_heads * HD + (size_t) h * HD;
-        ck[d] = __float2half_rn(r0);
-        ck[d + 64] = __float2half_rn(r1);
+        // Per-head symmetric int8 quantization for K (`r0, r1`)
+        float km = fmaxf(fabsf(r0), fabsf(r1));
+        for (int off = 16; off; off >>= 1) km = fmaxf(km, __shfl_xor_sync(0xFFFFFFFFu, km, off));
+        if (lane == 0) sh_ss[warp] = km;
+        __syncthreads();
+        const float kmax = fmaxf(sh_ss[0], sh_ss[1]);
+        const float kd = kmax * (1.0f / 127.0f);
+        const float kinv = kd > 0.0f ? (1.0f / kd) : 0.0f;
+        int8_t* ck = cache_k + (size_t) cell * n_heads * HD + (size_t) h * HD;
+        int q0 = (int) lrintf(r0 * kinv), q1 = (int) lrintf(r1 * kinv);
+        ck[d] = (int8_t) (q0 < -127 ? -127 : (q0 > 127 ? 127 : q0));
+        ck[d + 64] = (int8_t) (q1 < -127 ? -127 : (q1 > 127 ? 127 : q1));
+        if (d == 0) cache_ks[(size_t) cell * n_heads + h] = __float2half_rn(kd);
         if (cache_v != nullptr && src_v != nullptr) {
             const float* vp = src_v + (size_t) col * n_heads * HD + (size_t) h * HD;
-            __half* cv = cache_v + (size_t) cell * n_heads * HD + (size_t) h * HD;
-            cv[d] = __float2half_rn(vp[d]);
-            cv[d + 64] = __float2half_rn(vp[d + 64]);
+            const float vv0 = vp[d], vv1 = vp[d + 64];
+            float vm = fmaxf(fabsf(vv0), fabsf(vv1));
+            for (int off = 16; off; off >>= 1) vm = fmaxf(vm, __shfl_xor_sync(0xFFFFFFFFu, vm, off));
+            if (lane == 0) sh_ss[warp] = vm;
+            __syncthreads();
+            const float vmax = fmaxf(sh_ss[0], sh_ss[1]);
+            const float vd = vmax * (1.0f / 127.0f);
+            const float vinv = vd > 0.0f ? (1.0f / vd) : 0.0f;
+            int8_t* cv = cache_v + (size_t) cell * n_heads * HD + (size_t) h * HD;
+            int vq0 = (int) lrintf(vv0 * vinv), vq1 = (int) lrintf(vv1 * vinv);
+            cv[d] = (int8_t) (vq0 < -127 ? -127 : (vq0 > 127 ? 127 : vq0));
+            cv[d + 64] = (int8_t) (vq1 < -127 ? -127 : (vq1 > 127 ? 127 : vq1));
+            if (d == 0) cache_vs[(size_t) cell * n_heads + h] = __float2half_rn(vd);
         }
     } else {
         xp[d] = r0;
@@ -365,11 +386,12 @@ __global__ void ds_head_norm_rope_kernel(float* __restrict__ x, const float* __r
 }
 
 // DFlare cross+self attention for all 8 block rows:
-// Every block row `r` (0..7) attends to context cells `[lo, pos0)` in FP16 KV cache AND all 8 block rows `0..7` (F32).
+// Every block row `r` (0..7) attends to context cells `[lo, pos0)` in per-head int8 KV cache AND all 8 block rows `0..7` (F32).
 // Grid: dim3(NHEADS=24, kDsBlock=8), Block: 128 (4 warps; 1 thread per head dim for V accumulation!).
 __global__ void ds_block_attn_kernel(const float* __restrict__ q_blk,
                                      const float* __restrict__ k_blk, const float* __restrict__ v_blk,
-                                     const __half* __restrict__ ck_ctx, const __half* __restrict__ cv_ctx,
+                                     const int8_t* __restrict__ ck_ctx, const __half* __restrict__ cks_ctx,
+                                     const int8_t* __restrict__ cv_ctx, const __half* __restrict__ cvs_ctx,
                                      float* __restrict__ out, const int32_t* __restrict__ pos0_d,
                                      int is_local, int cap) {
     const int pos0 = *pos0_d;
@@ -402,14 +424,15 @@ __global__ void ds_block_attn_kernel(const float* __restrict__ q_blk,
         // 4 warps compute scores for nt keys (each warp computes 1 key at a time across 32 lanes = 4 dims/lane)
         for (int j = warp; j < nt; j += 4) {
             const int cell = (t0 + j) % cap;
-            const __half* kh = ck_ctx + (size_t) cell * NKVH * HD + (size_t) kvh * HD;
+            const int8_t* kh = ck_ctx + (size_t) cell * NKVH * HD + (size_t) kvh * HD;
+            const float ks = __half2float(cks_ctx[(size_t) cell * NKVH + kvh]);
             float dot = 0.0f;
             const int d0 = lane * 4;
-            dot += sh_q[d0 + 0] * __half2float(kh[d0 + 0]);
-            dot += sh_q[d0 + 1] * __half2float(kh[d0 + 1]);
-            dot += sh_q[d0 + 2] * __half2float(kh[d0 + 2]);
-            dot += sh_q[d0 + 3] * __half2float(kh[d0 + 3]);
-            dot = ds_warp_sum(dot);
+            dot += sh_q[d0 + 0] * (float) kh[d0 + 0];
+            dot += sh_q[d0 + 1] * (float) kh[d0 + 1];
+            dot += sh_q[d0 + 2] * (float) kh[d0 + 2];
+            dot += sh_q[d0 + 3] * (float) kh[d0 + 3];
+            dot = ds_warp_sum(dot) * ks;
             if (lane == 0) sh_sc[j] = dot * kScale;
         }
         __syncthreads();
@@ -437,8 +460,9 @@ __global__ void ds_block_attn_kernel(const float* __restrict__ q_blk,
         acc *= corr;
         for (int j = 0; j < nt; ++j) {
             const int cell = (t0 + j) % cap;
-            const __half* vh = cv_ctx + (size_t) cell * NKVH * HD + (size_t) kvh * HD;
-            acc += sh_sc[j] * __half2float(vh[tid]);
+            const int8_t* vh = cv_ctx + (size_t) cell * NKVH * HD + (size_t) kvh * HD;
+            const float vs = __half2float(cvs_ctx[(size_t) cell * NKVH + kvh]);
+            acc += (sh_sc[j] * vs) * (float) vh[tid];
         }
         m_run = m_new;
         __syncthreads();
@@ -873,8 +897,10 @@ struct DsparkDrafter::Impl {
         float* k_norm = nullptr;
         float* k_norm_ctx = nullptr;
         NvFp4Mat q, k, v, o, k_ctx, v_ctx, gate, up, down;
-        __half* ck = nullptr;  // [cap][NKVH * HD]
-        __half* cv = nullptr;  // [cap][NKVH * HD]
+        int8_t* ck = nullptr;   // [cap][NKVH * HD] per-head symmetric int8
+        __half* cks = nullptr;  // [cap][NKVH]
+        int8_t* cv = nullptr;   // [cap][NKVH * HD]
+        __half* cvs = nullptr;  // [cap][NKVH]
     };
     Layer layers[kDsLayers];
 
@@ -1012,7 +1038,7 @@ bool DsparkDrafter::open(const std::string& mtp_path,
 
     // 3. 3 DFlare layers (`local_layer_ids = [0, 2]` window 1024, layer 1 full)
     static constexpr bool kLocal[kDsLayers] = {true, false, true};
-    const int full_cap = std::min<int>(std::max<int>(max_ctx, 2048), 32768) + 16;
+    const int full_cap = std::min<int>(std::max<int>(max_ctx, 2048), 65536) + 16;
     for (int l = 0; l < kDsLayers; ++l) {
         Impl::Layer& L = impl_->layers[l];
         L.is_local = kLocal[l];
@@ -1054,10 +1080,13 @@ bool DsparkDrafter::open(const std::string& mtp_path,
         L.up    = upload_bf16_as_nvfp4(p_up, kDsMlp,      NE, vram_bytes_);
         L.down  = upload_bf16_as_nvfp4(p_dw, NE,      kDsMlp, vram_bytes_);
 
-        const size_t kv_b = (size_t) L.cap * NKVH * HD * sizeof(__half);
-        CK(cudaMalloc((void**) &L.ck, kv_b));
-        CK(cudaMalloc((void**) &L.cv, kv_b));
-        vram_bytes_ += 2 * kv_b;
+        const size_t kv_q = (size_t) L.cap * NKVH * HD * sizeof(int8_t);
+        const size_t kv_s = (size_t) L.cap * NKVH * sizeof(__half);
+        CK(cudaMalloc((void**) &L.ck, kv_q));
+        CK(cudaMalloc((void**) &L.cks, kv_s));
+        CK(cudaMalloc((void**) &L.cv, kv_q));
+        CK(cudaMalloc((void**) &L.cvs, kv_s));
+        vram_bytes_ += 2 * (kv_q + kv_s);
     }
 
     // 4. Build planar 8-byte aligned 2-bit `head_proxy` on GPU from target Q8_0 `output.weight` (~116.7 MiB VRAM)
@@ -1122,7 +1151,7 @@ void DsparkDrafter::close() {
         cf(L.q_norm); cf(L.k_norm); cf(L.k_norm_ctx);
         cf(L.q.dev); cf(L.k.dev); cf(L.v.dev); cf(L.o.dev);
         cf(L.k_ctx.dev); cf(L.v_ctx.dev); cf(L.gate.dev); cf(L.up.dev); cf(L.down.dev);
-        cf(L.ck); cf(L.cv);
+        cf(L.ck); cf(L.cks); cf(L.cv); cf(L.cvs);
     }
     cf(impl_->d_f_ring); cf(impl_->d_x); cf(impl_->d_h);
     cf(impl_->d_q); cf(impl_->d_k); cf(impl_->d_v); cf(impl_->d_attn);
@@ -1171,7 +1200,7 @@ void DsparkDrafter::commit_context(const float* const taps[kDsTargets], int pos0
             ds_nvfp4_mat_q8(L.k_ctx, impl_->d_xq, m, impl_->d_k, false, s);
             ds_nvfp4_mat_q8(L.v_ctx, impl_->d_xq, m, impl_->d_v, false, s);
             ds_head_norm_rope_kernel<<<dim3(NKVH, (unsigned) m), 64, 0, s>>>(
-                impl_->d_k, L.k_norm_ctx, L.ck, impl_->d_v, L.cv, NKVH, pos0 + off, nullptr, L.cap, m);
+                impl_->d_k, L.k_norm_ctx, L.ck, L.cks, impl_->d_v, L.cv, L.cvs, NKVH, pos0 + off, nullptr, L.cap, m);
         }
     }
 }
@@ -1207,12 +1236,13 @@ void DsparkDrafter::draft_block(int32_t anchor_tok, int pos0, int n_drafts,
             ds_nvfp4_mat_q8(L.k, impl_->d_xq, kDsBlock, impl_->d_k, false, s);
             ds_nvfp4_mat_q8(L.v, impl_->d_xq, kDsBlock, impl_->d_v, false, s);
             ds_head_norm_rope_kernel<<<dim3(NHEADS, kDsBlock), 64, 0, s>>>(
-                impl_->d_q, L.q_norm, nullptr, nullptr, nullptr, NHEADS, 0, impl_->d_pos0, L.cap, kDsBlock);
+                impl_->d_q, L.q_norm, nullptr, nullptr, nullptr, nullptr, nullptr, NHEADS, 0, impl_->d_pos0, L.cap, kDsBlock);
             ds_head_norm_rope_kernel<<<dim3(NKVH, kDsBlock), 64, 0, s>>>(
-                impl_->d_k, L.k_norm, nullptr, nullptr, nullptr, NKVH, 0, impl_->d_pos0, L.cap, kDsBlock);
+                impl_->d_k, L.k_norm, nullptr, nullptr, nullptr, nullptr, nullptr, NKVH, 0, impl_->d_pos0, L.cap, kDsBlock);
 
             ds_block_attn_kernel<<<dim3(NHEADS, kDsBlock), 128, 0, s>>>(
-                impl_->d_q, impl_->d_k, impl_->d_v, L.ck, L.cv, impl_->d_attn, impl_->d_pos0, L.is_local ? 1 : 0, L.cap);
+                impl_->d_q, impl_->d_k, impl_->d_v, L.ck, L.cks, L.cv, L.cvs, impl_->d_attn, impl_->d_pos0,
+                L.is_local ? 1 : 0, L.cap);
 
             ds_quant_q8_kernel<<<dim3(NHEADS * HD / 32, kDsBlock), 32, 0, s>>>(
                 impl_->d_attn, impl_->d_xq, NHEADS * HD, kDsBlock);

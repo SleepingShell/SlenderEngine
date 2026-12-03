@@ -2434,6 +2434,158 @@ __global__ void flash_combine_kernel(const void* partial, int splits, float* __r
     if (d < HD) attn[((size_t) col * NHEADS + h) * (size_t) HD + (size_t) d] = (float) (acc / l);
 }
 
+// MR-7c P7b: Multi-Query Shared-KV FlashDecoding for dense full-attention M=2..8 verify.
+// Reads each 50K KV tile ONCE from GDDR7 and scores/accumulates ALL M verify queries simultaneously (4-8x less KV BW!).
+template <int KMode, int VMode, class Acc, int MaxC>
+__global__ void attention_flash_mq_kernel(const float* __restrict__ q, const unsigned char* __restrict__ ck,
+                                          const unsigned char* __restrict__ cv, const float* __restrict__ r,
+                                          const float* __restrict__ sink, const float* __restrict__ relbias,
+                                          const StepArgs* __restrict__ args, int pos_in, int qperkv, int splits,
+                                          void* partial, float* __restrict__ attn, int ncols) {
+    const int split = (int) blockIdx.x, h = (int) blockIdx.y;
+    const int pos0 = args != nullptr ? args->pos : pos_in;
+    const int n_k_max = pos0 + ncols;
+    const int split_len = (n_k_max + splits - 1) / splits;
+    const int s0 = split * split_len;
+    int s1 = s0 + split_len;
+    if (s1 > n_k_max) s1 = n_k_max;
+    const int kvh = h / qperkv;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    constexpr int kMqTile = kFlashTile;
+
+    __shared__ float sh_q[MaxC][HD];
+    __shared__ float sh_r[MaxC][RELLEN];
+    __shared__ float sh_sink[MaxC];
+    __shared__ float sh_sc[MaxC][kMqTile];
+    __shared__ float sh_red[kFlashWarps];
+    __shared__ float ssm;
+
+    for (int c = 0; c < ncols; ++c) {
+        if (tid < HD) sh_q[c][tid] = q[((size_t) c * NHEADS + h) * HD + tid];
+        if (tid < RELLEN) sh_r[c][tid] = r[((size_t) c * NHEADS + h) * RELLEN + tid];
+        if (tid == 0) sh_sink[c] = sink[(size_t) c * NHEADS + h];
+    }
+    __syncthreads();
+
+    float m_run[MaxC];
+    Acc l_run[MaxC], acc[MaxC];
+#pragma unroll
+    for (int c = 0; c < MaxC; ++c) {
+        m_run[c] = (partial != nullptr) ? kFlashNegInf : 0.0f;
+        l_run[c] = (partial != nullptr) ? (Acc) 0 : (Acc) 1;
+        acc[c] = (Acc) 0;
+    }
+
+    const size_t krow_bytes = kv_row_bytes_dev<KMode>(KVROW);
+    const size_t vrow_dense = kv_row_bytes_dev<VMode>(KVROW);
+    const int dim = lane * 4;
+
+    for (int t0 = s0; t0 < s1; t0 += kMqTile) {
+        const int t1 = (t0 + kMqTile < s1) ? (t0 + kMqTile) : s1;
+        const int nt = t1 - t0;
+
+        // 1. Q*K pass: read each K row ONCE into registers for all `ncols` queries!
+        for (int j = t0 + warp; j < t1; j += kFlashWarps) {
+            const unsigned char* krow = ck + (size_t) j * krow_bytes;
+            const float k0 = kv_read_at<KMode>(krow, kvh * HD + dim + 0);
+            const float k1 = kv_read_at<KMode>(krow, kvh * HD + dim + 1);
+            const float k2 = kv_read_at<KMode>(krow, kvh * HD + dim + 2);
+            const float k3 = kv_read_at<KMode>(krow, kvh * HD + dim + 3);
+#pragma unroll
+            for (int c = 0; c < MaxC; ++c) {
+                if (c < ncols) {
+                    const int pos_c = pos0 + c;
+                    if (j <= pos_c) {
+                        const float dot = warp_sum(sh_q[c][dim + 0] * k0 + sh_q[c][dim + 1] * k1 +
+                                                   sh_q[c][dim + 2] * k2 + sh_q[c][dim + 3] * k3);
+                        if (lane == 0) {
+                            const int dist = pos_c - j;
+                            const int row = (dist >= 0 && dist < RELEXT) ? dist : RELEXT;
+                            const float* rb = relbias + (size_t) row * RELLEN;
+                            Acc bias = (Acc) 0;
+                            for (int k = 0; k < RELLEN; ++k) bias += (Acc) rb[k] * (Acc) sh_r[c][k];
+                            sh_sc[c][j - t0] = (float) ((Acc) dot / acc_sqrt_hd<Acc>() + bias - (Acc) sh_sink[c]);
+                        }
+                    } else if (lane == 0) {
+                        sh_sc[c][j - t0] = kFlashNegInf;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        // 2. Online softmax weights per column `c` (in-place in `sh_sc[c]`)
+#pragma unroll
+        for (int c = 0; c < MaxC; ++c) {
+            if (c < ncols) {
+                float v = (tid < nt) ? sh_sc[c][tid] : kFlashNegInf;
+                for (int off = 16; off; off >>= 1) v = fmaxf(v, __shfl_down_sync(0xFFFFFFFFu, v, off));
+                if (lane == 0) sh_red[warp] = v;
+                __syncthreads();
+                if (tid == 0) {
+                    float m = m_run[c];
+                    for (int w = 0; w < kFlashWarps; ++w) m = fmaxf(m, sh_red[w]);
+                    ssm = m;
+                }
+                __syncthreads();
+                const float m_new = ssm;
+                const bool finite = m_new > kFlashNegInf * 0.5f;
+                const float corr = (finite && m_run[c] > kFlashNegInf * 0.5f) ? expf(m_run[c] - m_new) : 0.0f;
+                float p = (finite && tid < nt && sh_sc[c][tid] > kFlashNegInf * 0.5f)
+                              ? expf(sh_sc[c][tid] - m_new)
+                              : 0.0f;
+                if (tid < nt) sh_sc[c][tid] = p;
+                float ls = p;
+                for (int off = 16; off; off >>= 1) ls += __shfl_down_sync(0xFFFFFFFFu, ls, off);
+                if (lane == 0) sh_red[warp] = ls;
+                __syncthreads();
+                if (tid == 0) {
+                    float s = 0.0f;
+                    for (int w = 0; w < kFlashWarps; ++w) s += sh_red[w];
+                    ssm = s;
+                }
+                __syncthreads();
+                if (finite) {
+                    l_run[c] = l_run[c] * (Acc) corr + (Acc) ssm;
+                    acc[c] *= (Acc) corr;
+                    m_run[c] = m_new;
+                }
+            }
+        }
+
+        // 3. P*V pass: read each V row ONCE into a register for all `ncols` queries!
+        if (tid < HD) {
+            for (int j = t0; j < t1; ++j) {
+                const unsigned char* vrow = cv + (size_t) j * vrow_dense;
+                const Acc vv = (Acc) kv_read_at<VMode>(vrow, kvh * HD + tid);
+#pragma unroll
+                for (int c = 0; c < MaxC; ++c) {
+                    if (c < ncols) acc[c] += (Acc) sh_sc[c][j - t0] * vv;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int c = 0; c < MaxC; ++c) {
+        if (c < ncols) {
+            if (partial == nullptr) {
+                if (tid < HD) attn[((size_t) c * NHEADS + h) * (size_t) HD + tid] = (float) (acc[c] / l_run[c]);
+            } else {
+                Acc* p = reinterpret_cast<Acc*>(partial) +
+                         (((size_t) c * NHEADS + h) * (size_t) splits + (size_t) split) * (size_t) (HD + 2);
+                if (tid == 0) {
+                    p[0] = (Acc) m_run[c];
+                    p[1] = l_run[c];
+                }
+                if (tid < HD) p[2 + (size_t) tid] = acc[c];
+            }
+        }
+    }
+}
+
 template <int KMode, int VMode, bool Store, class Acc>
 void flash_launch(const float* q, const float* live_k, const float* live_v, const unsigned char* ck,
                   const unsigned char* cv, const float* r, const float* sink, const float* relbias,
@@ -2441,6 +2593,22 @@ void flash_launch(const float* q, const float* live_k, const float* live_v, cons
                   const uint64_t* ptrs, const int32_t* npages, int P, int page_k_bytes, int channels, int splits,
                   void* partial, void* carry, int carry_mode, float* attn, int ncols, cudaStream_t s) {
     const int ns = splits > 0 ? splits : 1;
+    if (!Store && paged == 0 && carry == nullptr && ncols >= 2 && ncols <= 8) {
+        const dim3 grid((unsigned) ns, NHEADS, 1);
+        if (ncols <= 4) {
+            attention_flash_mq_kernel<KMode, VMode, Acc, 4><<<grid, kFlashThreads, 0, s>>>(
+                q, ck, cv, r, sink, relbias, args, pos_in, NHEADS / NKVH, ns, partial, attn, ncols);
+        } else {
+            attention_flash_mq_kernel<KMode, VMode, Acc, 8><<<grid, kFlashThreads, 0, s>>>(
+                q, ck, cv, r, sink, relbias, args, pos_in, NHEADS / NKVH, ns, partial, attn, ncols);
+        }
+        ink2_launch();
+        if (partial != nullptr) {
+            flash_combine_kernel<Acc><<<dim3(NHEADS, (unsigned) ncols), HD, 0, s>>>(partial, ns, attn);
+            ink2_launch();
+        }
+        return;
+    }
     const dim3 grid((unsigned) ns, NHEADS, (unsigned) (ncols > 0 ? ncols : 1));
     attention_flash_kernel<KMode, VMode, Store, Acc><<<grid, kFlashThreads, 0, s>>>(
         q, live_k, live_v, ck, cv, r, sink, relbias, args, pos_in, store_keys, paged, ids, ptrs, npages, P,

@@ -1772,7 +1772,13 @@ void GpuModel::Impl::place_experts() {
     size_t free_now = 0, total = 0;
     CK(cudaMemGetInfo(&free_now, &total));
     const int64_t def_res = spec_on ? 128 : 384;
-    const int64_t def_ctx = spec_on ? 192 : 320;
+    int64_t def_ctx = spec_on ? 192 : 320;
+    // Account for dense full-attention KV growth when the user explicitly requests > 32K context (e.g. 50K-64K).
+    if (!sparse.sparse_kv && this->ctx > 32768) {
+        const int64_t growth = 8LL * 2LL * (this->ctx - kFullCapFloor) * (int64_t) kv_row_bytes(kv_mode, KVROW);
+        const int64_t need_mib = (growth >> 20) + 112;
+        if (need_mib > def_ctx) def_ctx = need_mib;
+    }
     const int64_t reserve = (int64_t) env_int("STRATA_INK2_VRAM_RESERVE_MIB", (int) def_res) << 20;
     const int64_t ctx = (int64_t) env_int("STRATA_INK2_CONTEXT_MIB", (int) def_ctx) << 20;
     // The state and the workspace are allocated after this, so their size is worked out here and taken off the budget
@@ -2044,20 +2050,26 @@ void GpuModel::Impl::ensure_cap(Slot& s, int need) {
     // MR-7b.2 P3a: a reallocation moves `s.ck`/`s.cv`, which a cached graph recorded as an argument - so the graphs go
     // before the old buffers are freed.
     graphs_invalidate("full-attention KV growth");
+    // Grow K and V sequentially (allocate -> copy -> free) so peak VRAM spike is 1 buffer instead of 2.
+    const size_t new_bytes = kv_bytes(kv_mode, KVROW, want);
+    const size_t old_bytes = kv_bytes(kv_mode, KVROW, s.cap);
     void* ck = nullptr;
-    void* cv = nullptr;
-    CK(cudaMalloc(&ck, kv_bytes(kv_mode, KVROW, want)));
-    CK(cudaMalloc(&cv, kv_bytes(kv_mode, KVROW, want)));
-    CK(cudaMemsetAsync(ck, 0, kv_bytes(kv_mode, KVROW, want), stream));
-    CK(cudaMemsetAsync(cv, 0, kv_bytes(kv_mode, KVROW, want), stream));
+    CK(cudaMalloc(&ck, new_bytes));
+    CK(cudaMemsetAsync(ck, 0, new_bytes, stream));
     if (s.ck) {
-        CK(cudaMemcpyAsync(ck, s.ck, kv_bytes(kv_mode, KVROW, s.cap), cudaMemcpyDeviceToDevice, stream));
-        CK(cudaMemcpyAsync(cv, s.cv, kv_bytes(kv_mode, KVROW, s.cap), cudaMemcpyDeviceToDevice, stream));
+        CK(cudaMemcpyAsync(ck, s.ck, old_bytes, cudaMemcpyDeviceToDevice, stream));
         CK(cudaStreamSynchronize(stream));
         cudaFree(s.ck);
-        cudaFree(s.cv);
     }
     s.ck = ck;
+    void* cv = nullptr;
+    CK(cudaMalloc(&cv, new_bytes));
+    CK(cudaMemsetAsync(cv, 0, new_bytes, stream));
+    if (s.cv) {
+        CK(cudaMemcpyAsync(cv, s.cv, old_bytes, cudaMemcpyDeviceToDevice, stream));
+        CK(cudaStreamSynchronize(stream));
+        cudaFree(s.cv);
+    }
     s.cv = cv;
     state_bytes += (size_t) (want - s.cap) * 2 * kv_row_bytes(kv_mode, KVROW);
     s.cap = want;
@@ -4645,7 +4657,6 @@ bool GpuModel::spec_step(int anchor_token, std::vector<int>& out_tokens) {
         const int adapt_k = (int) std::lround(impl_->spec_ema_match) + 1;
         K = std::max(2, std::min(max_k, adapt_k));
     }
-    const int M = K + 1;
     const int pos0 = (int) impl_->pos;
 
     int32_t drafts[kDsMaxDrafts] = {};
@@ -4653,26 +4664,45 @@ bool GpuModel::spec_step(int anchor_token, std::vector<int>& out_tokens) {
     impl_->dspark.draft_block((int32_t) anchor_token, pos0, K, drafts, confs, impl_->stream);
     const auto t1 = Clock::now();
 
+    // Confidence-gated verify truncation (0-ULP bit-exact): stop verifying past low-confidence drafts so we don't
+    // pay target MoE bandwidth for tokens DSpark itself expects to reject. STRATA_INK2_CONF_THRESH=0 disables.
+    static const float conf_thresh = []() -> float {
+        const char* e = std::getenv("STRATA_INK2_CONF_THRESH");
+        return (e != nullptr && e[0] != '\0') ? std::strtof(e, nullptr) : 0.25f;
+    }();
+    int K_ver = K;
+    if (!fixed_k && conf_thresh > 0.0f && K > 1) {
+        float cum_p = 1.0f;
+        int keep = 1;
+        for (int i = 0; i < K; ++i) {
+            cum_p *= confs[i];
+            if (i >= 1 && (confs[i] < conf_thresh || cum_p < conf_thresh * 0.5f)) break;
+            keep = i + 1;
+        }
+        K_ver = keep;
+    }
+    const int M_ver = K_ver + 1;
+
     int32_t verify_ids[Impl::kVerifyMax] = {};
     verify_ids[0] = (int32_t) anchor_token;
-    for (int i = 0; i < K; ++i) verify_ids[i + 1] = drafts[i];
+    for (int i = 0; i < K_ver; ++i) verify_ids[i + 1] = drafts[i];
 
     // kSwaRing = WINDOW + 8 guarantees col 1..7 writes are strictly disjoint from [pos0 - 1023 .. pos0]
     // and rejected drafts never alias committed SWA history -> zero backup/restore overhead!
     const bool need_swa_bak = false;
     if (need_swa_bak) {
         swa_kv_backup(impl_->kv_mode, impl_->d_swa_ck_ptrs, impl_->d_swa_cv_ptrs, impl_->n_swa_slots,
-                      pos0, M, impl_->d_swa_bak_k, impl_->d_swa_bak_v, impl_->stream);
+                      pos0, M_ver, impl_->d_swa_bak_k, impl_->d_swa_bak_v, impl_->stream);
     }
 
     int32_t target_argmax[Impl::kVerifyMax] = {};
-    impl_->forward_verify(verify_ids, M, target_argmax);
+    impl_->forward_verify(verify_ids, M_ver, target_argmax);
     const auto t2 = Clock::now();
 
     // Greedy exact verification: accept consecutive matching drafts + 1 bonus token from target!
     int m_match = 0;
-    while (m_match < K && drafts[m_match] == target_argmax[m_match]) ++m_match;
-    const int a = m_match + 1;  // 1 <= a <= M
+    while (m_match < K_ver && drafts[m_match] == target_argmax[m_match]) ++m_match;
+    const int a = m_match + 1;  // 1 <= a <= M_ver
     if (std::getenv("STRATA_INK2_DSPARK_DEBUG") != nullptr && impl_->spec_steps < 6) {
         std::fprintf(stderr, "DSPARK_DBG step=%llu pos=%d anchor=%d match=%d/%d | draft=[",
                      (unsigned long long) impl_->spec_steps, pos0, anchor_token, m_match, K);
@@ -4686,9 +4716,9 @@ bool GpuModel::spec_step(int anchor_token, std::vector<int>& out_tokens) {
     // commit accepted target taps into DSpark KV, advance pos, and notify expert_cache of ONLY accepted tokens!
     verify_hist_commit(impl_->d_vhist_slots, NLOG, impl_->d_vhist_xk, impl_->d_vhist_xv,
                        impl_->d_vhist_wo, impl_->d_vhist_moe, Impl::kVerifyMax, a, impl_->stream);
-    if (need_swa_bak && a < M) {
+    if (need_swa_bak && a < M_ver) {
         swa_kv_restore(impl_->kv_mode, impl_->d_swa_ck_ptrs, impl_->d_swa_cv_ptrs, impl_->n_swa_slots,
-                       pos0, a, M, impl_->d_swa_bak_k, impl_->d_swa_bak_v, impl_->stream);
+                       pos0, a, M_ver, impl_->d_swa_bak_k, impl_->d_swa_bak_v, impl_->stream);
     }
     const float* tp[4] = {impl_->d_taps[0], impl_->d_taps[1], impl_->d_taps[2], impl_->d_taps[3]};
     impl_->dspark.commit_context(tp, pos0, a, impl_->stream);
@@ -4700,7 +4730,7 @@ bool GpuModel::spec_step(int anchor_token, std::vector<int>& out_tokens) {
     for (int i = 0; i < a; ++i) out_tokens[(size_t) i] = (int) target_argmax[i];
 
     ++impl_->spec_steps;
-    impl_->spec_drafted += (uint64_t) K;
+    impl_->spec_drafted += (uint64_t) K_ver;
     impl_->spec_accepted += (uint64_t) a;
     impl_->spec_ema_match = 0.75f * impl_->spec_ema_match + 0.25f * (float) m_match;
     impl_->spec_draft_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
