@@ -42,6 +42,7 @@
 #include <strata/artifact/gguf_reader.hpp>
 #include <strata/core/ctx_bound.hpp>
 
+#include "ink2_attn_prompt.hpp"
 #include "ink2_dspark.hpp"
 #include "ink2_dump.hpp"
 #include "ink2_expert_cache.hpp"
@@ -830,6 +831,9 @@ struct GpuModel::Impl {
     float* d_sel_q = nullptr;          ///< [1][NHEADS][HD]: this column's q, laid out for the selector's rows
     float* d_flash_partial = nullptr;  ///< the Split-K partials, one decode column
     int flash_splits_cap = 0;
+    void* d_swa_stage_k = nullptr;     ///< Stage 1 TC prefill: chunk-local Q8_0 K staging for SWA rings
+    void* d_swa_stage_v = nullptr;     ///< Stage 1 TC prefill: chunk-local Q8_0 V staging for SWA rings
+    int swa_stage_cap = 0;
     float* d_sparse_k = nullptr;       ///< one page of K f32, the append's source
     float* d_sparse_v = nullptr;
     float* d_kvscratch = nullptr;      ///< [NLOG][2][KVROW]: a decode's own K/V row, appended after the step
@@ -879,6 +883,21 @@ struct GpuModel::Impl {
         const int ncols_cap = spec_on ? kVerifyMax : 1;
         CK(cudaMalloc((void**) &d_flash_partial, attention_partial_floats(splits, ncols_cap) * sizeof(float)));
         flash_splits_cap = splits;
+        return true;
+    }
+    bool ensure_swa_stage(int rows) {
+        if (rows <= swa_stage_cap && d_swa_stage_k != nullptr && d_swa_stage_v != nullptr) return true;
+        if (d_swa_stage_k || d_swa_stage_v) {
+            CK(cudaStreamSynchronize(stream));
+            if (d_swa_stage_k) cudaFree(d_swa_stage_k);
+            if (d_swa_stage_v) cudaFree(d_swa_stage_v);
+            d_swa_stage_k = d_swa_stage_v = nullptr;
+            swa_stage_cap = 0;
+        }
+        const size_t bytes = kv_bytes(KV_MODE_Q8, KVROW, rows);
+        CK(cudaMalloc(&d_swa_stage_k, bytes));
+        CK(cudaMalloc(&d_swa_stage_v, bytes));
+        swa_stage_cap = rows;
         return true;
     }
     /// The decode's own key into the store, once per step and OUTSIDE any graph: one append a full-attention slot.
@@ -1520,7 +1539,8 @@ void GpuModel::Impl::release_all() {
         strata::memory::paged_select_free(sel);
         store.reset();
     }
-    for (void** p : {(void**) &d_sel_args, (void**) &d_sel_q, (void**) &d_flash_partial, (void**) &d_sparse_k,
+    for (void** p : {(void**) &d_sel_args, (void**) &d_sel_q, (void**) &d_flash_partial, (void**) &d_swa_stage_k,
+                     (void**) &d_swa_stage_v, (void**) &d_sparse_k,
                      (void**) &d_sparse_v, (void**) &d_store_pages, (void**) &d_prefill_q, (void**) &d_kvscratch}) {
         if (*p) cudaFree(*p);
         *p = nullptr;
@@ -3513,22 +3533,41 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
             sparse_attention(il, c, base, pa != nullptr, q_ptr, r_ptr, sink_ptr, w.attn);
         }
     } else if (pa == nullptr) {
-        ensure_cap(slot, base + c - 1);
-        kv_store(kv_mode, slot.ck, slot.cv, w.k, w.v, base, nullptr, c, b.swa ? 1 : 0, slot.cap, stream);
-        if (!b.swa && flash_attn) {
-            // MR-7c P5 (a): the dense Split-K FlashDecoding over this slot's own VRAM cache
-            const int64_t n_k = (int64_t) base + c;
-            const int splits = attention_splits(n_k);
-            ensure_flash_partial(splits);
-            for (int cc = 0; cc < c; ++cc)
-                attention_flash(kv_mode, q_ptr + (size_t) cc * (size_t) (NHEADS * HD), slot.ck, slot.cv,
-                                r_ptr + (size_t) cc * (size_t) (NHEADS * RELLEN), sink_ptr + (size_t) cc * NHEADS,
-                                b.relbias.f(), base + cc, nullptr, 1, b.swa ? 1 : 0, splits,
-                                splits > 1 ? d_flash_partial : nullptr, w.attn + (size_t) cc * (size_t) (NHEADS * HD),
-                                stream);
+        if (c > 1 && kv_mode == KV_MODE_Q8 && !acc_double() && attn_prompt_tc_available()) {
+            // Stage 1 Prefill: Tensor-Core FlashAttention-2 (m16n8k16 FP16 TC, GQA-3, sm_80+ portable) for
+            // BOTH Full attention (4-stage cp.async far fast-path) and SWA (chunk-staged so ring never overwrites).
+            if (!b.swa) {
+                ensure_cap(slot, base + c - 1);
+                kv_store(kv_mode, slot.ck, slot.cv, w.k, w.v, base, nullptr, c, 0, slot.cap, stream);
+                attention_prompt_q8_tc(q_ptr, r_ptr, sink_ptr, b.relbias.f(),
+                                       slot.ck, slot.cv, slot.cap,
+                                       nullptr, nullptr, base, c, 0, w.attn, stream);
+            } else {
+                ensure_swa_stage(c);
+                kv_store(kv_mode, d_swa_stage_k, d_swa_stage_v, w.k, w.v, 0, nullptr, c, 0, c, stream);
+                attention_prompt_q8_tc(q_ptr, r_ptr, sink_ptr, b.relbias.f(),
+                                       slot.ck, slot.cv, slot.cap,
+                                       d_swa_stage_k, d_swa_stage_v, base, c, RELEXT, w.attn, stream);
+                kv_stage_to_ring_q8(slot.ck, slot.cv, d_swa_stage_k, d_swa_stage_v, base, c, slot.cap, stream);
+            }
         } else {
-            attention_n(kv_mode, q_ptr, slot.ck, slot.cv, r_ptr, sink_ptr, b.relbias.f(), base, nullptr, c,
-                        b.swa ? 1 : 0, slot.cap, w.attn, stream);
+            ensure_cap(slot, base + c - 1);
+            kv_store(kv_mode, slot.ck, slot.cv, w.k, w.v, base, nullptr, c, b.swa ? 1 : 0, slot.cap, stream);
+            if (!b.swa && flash_attn) {
+                // MR-7c P5 (a): the dense Split-K FlashDecoding over this slot's own VRAM cache
+                const int64_t n_k = (int64_t) base + c;
+                const int splits = attention_splits(n_k);
+                ensure_flash_partial(splits);
+                for (int cc = 0; cc < c; ++cc)
+                    attention_flash(kv_mode, q_ptr + (size_t) cc * (size_t) (NHEADS * HD), slot.ck, slot.cv,
+                                    r_ptr + (size_t) cc * (size_t) (NHEADS * RELLEN), sink_ptr + (size_t) cc * NHEADS,
+                                    b.relbias.f(), base + cc, nullptr, 1, b.swa ? 1 : 0, splits,
+                                    splits > 1 ? d_flash_partial : nullptr, w.attn + (size_t) cc * (size_t) (NHEADS * HD),
+                                    stream);
+            } else {
+                attention_n(kv_mode, q_ptr, slot.ck, slot.cv, r_ptr, sink_ptr, b.relbias.f(), base, nullptr, c,
+                            b.swa ? 1 : 0, slot.cap, w.attn, stream);
+            }
         }
     } else {
         // P3a: the captured form.  The KV row's position is `d_step_args` (the kernel already read it from `pos_d`; the
@@ -4531,6 +4570,10 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t co
             std::fprintf(stderr, "ink2gpu: P8 2-term NVFP4 grouped MoE prefill on (%s, zero host syncs; "
                                  "STRATA_INK2_NO_FP4_PREFILL=1 is the BF16 oracle)\n",
                          tc ? "Blackwell sm_120a mxf4nvf4 TC" : "portable sm_89 mma.f16 TC");
+        }
+        if (impl->kv_mode == KV_MODE_Q8 && !acc_double() && attn_prompt_tc_available()) {
+            std::fprintf(stderr, "ink2gpu: Stage 1 Tensor-Core FlashAttention prefill on (m16n8k16 FP16 TC, Full + SWA, "
+                                 "sm_80+; STRATA_INK2_NO_TC_PREFILL=1 is the scalar oracle)\n");
         }
         // MR-7c P7a Part 2b: the fused MMQ prefill's scratch, and its Context (one a prompt path).  It needs the
         // grouped path's host bucket arrays, so it is opened after them; a failure prints why and leaves the prompt on
