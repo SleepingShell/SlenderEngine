@@ -3271,9 +3271,9 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
                 moe_group_verify_jobs(d_jobs, c * TOPK, d_vgroups, d_vn_unique, stream);
                 moe_gu_situ_q8_grouped(gu, gu_e, nullptr, s_gu_d, d_vgroups, d_vn_unique, c * TOPK,
                                        d_moe_xq, d_moe_hq, stream);
-                moe_down_q8_grouped_combine(dn, dn_e, nullptr, s_dn_d, d_vgroups, d_vn_unique, c * TOPK,
-                                            d_jobs, d_moe_hq, d_vparts, w.moe, c, stream);
-                finish_verify_moe();
+                moe_down_q8_grouped_finish(dn, dn_e, nullptr, s_dn_d, d_vgroups, d_vn_unique, c * TOPK,
+                                           d_jobs, d_moe_hq, d_vparts, b.ffnpostconv.f(), slot.hm, slot.filled_m,
+                                           w.ffn_inp, w.cur, d_vhist_moe + (size_t) il * kVerifyMax * NE, c, stream);
             } else {
                 moe_gu_situ_q8_fused(gu, gu_e, nullptr, s_gu_d, d_jobs, c * TOPK, d_moe_xq, d_moe_hq, c, stream);
                 moe_down_finish_q8_fused(dn, dn_e, nullptr, s_dn_d, d_jobs, d_moe_hq, nullptr,
@@ -3295,9 +3295,10 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
                 moe_group_verify_jobs(d_jobs, c * TOPK, d_vgroups, d_vn_unique, stream);
                 moe_gu_situ_q8_grouped(nullptr, 0, expert_cache.gu_ptrs(ip), s_gu_d, d_vgroups, d_vn_unique, c * TOPK,
                                        d_moe_xq, d_moe_hq, stream);
-                moe_down_q8_grouped_combine(nullptr, 0, expert_cache.dn_ptrs(ip), s_dn_d, d_vgroups, d_vn_unique,
-                                            c * TOPK, d_jobs, d_moe_hq, d_vparts, w.moe, c, stream);
-                finish_verify_moe();
+                moe_down_q8_grouped_finish(nullptr, 0, expert_cache.dn_ptrs(ip), s_dn_d, d_vgroups, d_vn_unique,
+                                           c * TOPK, d_jobs, d_moe_hq, d_vparts, b.ffnpostconv.f(), slot.hm,
+                                           slot.filled_m, w.ffn_inp, w.cur,
+                                           d_vhist_moe + (size_t) il * kVerifyMax * NE, c, stream);
             } else {
                 moe_gu_situ_q8_fused(nullptr, 0, expert_cache.gu_ptrs(ip), s_gu_d, d_jobs, c * TOPK, d_moe_xq, d_moe_hq,
                                      c, stream);

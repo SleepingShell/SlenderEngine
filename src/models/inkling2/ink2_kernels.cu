@@ -1408,12 +1408,13 @@ struct NvFp4Split {
 
 __device__ __forceinline__ NvFp4Split nvfp4_load(const NvFp4Blk* __restrict__ w, int kbx, int iqs) {
     NvFp4Split r;
+    const uint32_t d4 = __ldg((const uint32_t*) w[kbx].d);
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const int iqs0 = iqs + 2 * i, iqs1 = iqs0 + 1, is = iqs0 >> 1;
-        r.v0[i] = kv_expand(__builtin_bit_cast(int, *(const int*) (w[kbx].qs + 4 * iqs0)), kKvFp4);
-        r.v1[i] = kv_expand(__builtin_bit_cast(int, *(const int*) (w[kbx].qs + 4 * iqs1)), kKvFp4);
-        r.sc[i] = ue4m3_half(w[kbx].d[is]);
+        r.v0[i] = kv_expand(__ldg((const int*) (w[kbx].qs + 4 * iqs0)), kKvFp4);
+        r.v1[i] = kv_expand(__ldg((const int*) (w[kbx].qs + 4 * iqs1)), kKvFp4);
+        r.sc[i] = ue4m3_half((uint8_t) ((d4 >> (is * 8)) & 0xFFu));
     }
     return r;
 }
@@ -3135,11 +3136,11 @@ __global__ void ctrl_down_bf16_kernel(const float* __restrict__ cur, const float
         const float4 mv = m4[i];
         ss_c += cv.x * cv.x + cv.y * cv.y + cv.z * cv.z + cv.w * cv.w;
         ss_m += mv.x * mv.x + mv.y * mv.y + mv.z * mv.z + mv.w * mv.w;
-        const uint2 w0 = wc4[i];
+        const uint2 w0 = __ldg(wc4 + i);
         const float2 a0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w0.x));
         const float2 a1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w0.y));
         dot_c += cv.x * a0.x + cv.y * a0.y + cv.z * a1.x + cv.w * a1.y;
-        const uint2 w1 = wm4[i];
+        const uint2 w1 = __ldg(wm4 + i);
         const float2 b0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w1.x));
         const float2 b1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w1.y));
         dot_m += mv.x * b0.x + mv.y * b0.y + mv.z * b1.x + mv.w * b1.y;
@@ -3175,8 +3176,6 @@ __global__ void ctrl_down_bf16_kernel(const float* __restrict__ cur, const float
 
 /// Fused BF16 loop controller part 2: `gain = ctrl_gain @ g64`, `forget = ctrl_forget @ g64`,
 /// `dst[i] = (1 - tanh(forget)) * cur[i] + tanh(gain) * msg[i]`.
-/// 8 lanes per output row: each lane reads 16 B (8 BF16s) via coalesced `uint4`, so 8 lanes read an entire
-/// 128-byte row in one coalesced cache-line transaction (4 rows per warp, 16 rows per 128-thread block).
 __global__ void ctrl_gf_apply_bf16_kernel(float* __restrict__ dst, const float* __restrict__ cur,
                                           const float* __restrict__ msg,
                                           const uint16_t* __restrict__ w_gain,
@@ -3191,8 +3190,8 @@ __global__ void ctrl_gf_apply_bf16_kernel(float* __restrict__ dst, const float* 
     if (tid < 64) sh_g[tid] = g64[(size_t) col * 64 + tid];
     __syncthreads();
     if (i >= e) return;
-    const uint4 vg = ((const uint4*) (w_gain + (size_t) i * 64))[lane8];
-    const uint4 vf = ((const uint4*) (w_forget + (size_t) i * 64))[lane8];
+    const uint4 vg = __ldg(((const uint4*) (w_gain + (size_t) i * 64)) + lane8);
+    const uint4 vf = __ldg(((const uint4*) (w_forget + (size_t) i * 64)) + lane8);
     const float* gp = sh_g + lane8 * 8;
     const float2 g0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vg.x));
     const float2 g1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vg.y));
@@ -3519,7 +3518,7 @@ __global__ void router_gemv_vec_kernel(const float* __restrict__ w, const float*
     const float4* x4 = (const float4*) (x + (size_t) col * n_in);
     float acc = 0.0f;
     for (int i = lane; i < n4; i += 32) {
-        const float4 wv = w4[i];
+        const float4 wv = __ldg(w4 + i);
         const float4 xv = x4[i];
         acc += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
     }
@@ -4100,19 +4099,18 @@ __global__ void moe_group_verify_jobs_kernel(const ExpertJob* __restrict__ jobs,
         const ExpertJob j = jobs[jb];
         const int e = j.expert;
         int u = exp_to_u[e];
-        if (u < 0) {
+        // Cap each group at <= 4 tokens so BOTH gate/up and down ALWAYS run the high-occupancy, zero-spill <4> kernel!
+        if (u < 0 || groups[u].cnt >= 4) {
             u = nu++;
             exp_to_u[e] = (int8_t) u;
             groups[u].expert = e;
             groups[u].cnt = 0;
         }
         const int k = groups[u].cnt;
-        if (k < 8) {
-            groups[u].jobs[k] = jb;
-            groups[u].toks[k] = j.tok;
-            groups[u].wts[k] = j.weight;
-            groups[u].cnt = k + 1;
-        }
+        groups[u].jobs[k] = jb;
+        groups[u].toks[k] = j.tok;
+        groups[u].wts[k] = j.weight;
+        groups[u].cnt = k + 1;
     }
     *n_unique_d = nu;
 }
@@ -4256,17 +4254,40 @@ __global__ void moe_down_q8_grouped_kernel(const unsigned char* __restrict__ dn_
     }
 }
 
-__global__ void moe_sum_parts_kernel(const float* __restrict__ parts, const ExpertJob* __restrict__ jobs,
-                                     float* __restrict__ out_moe, int ncols) {
+// Fused 0-ULP bit-exact verify MoE finish: replaces `moe_sum_parts` + `d_vhist_moe` D2D copy + `conv_static_nd` +
+// `ffn_inp` D2D copy + `add_inplace` with ONE single launch (saves 192 graph nodes/step and eliminates w.moe/w.ffn_out
+// round-trips!). Keeps all `ncols <= 8` MoE sums in registers for causal conv!
+__global__ void moe_finish_verify_kernel(const float* __restrict__ parts, const ExpertJob* __restrict__ jobs,
+                                         const float* __restrict__ ffn_postconv, const float* __restrict__ hm,
+                                         const int* __restrict__ filled_m, const float* __restrict__ ffn_inp,
+                                         float* __restrict__ out_cur, float* __restrict__ vhist_moe, int ncols) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    const int col = blockIdx.y;
-    if (i >= NE || col >= ncols) return;
-    float sum = 0.0f;
-    const float* p = parts + (size_t) col * TOPK * NE + i;
-    const ExpertJob* jc = jobs + (size_t) col * TOPK;
+    if (i >= NE) return;
+    float m[8];
+    for (int col = 0; col < ncols; ++col) {
+        float sum = 0.0f;
+        const float* p = parts + (size_t) col * TOPK * NE + i;
+        const ExpertJob* jc = jobs + (size_t) col * TOPK;
 #pragma unroll
-    for (int r = 0; r < TOPK; ++r) sum += p[(size_t) r * NE] * jc[r].weight;
-    out_moe[(size_t) col * NE + i] = sum;
+        for (int r = 0; r < TOPK; ++r) sum += p[(size_t) r * NE] * jc[r].weight;
+        m[col] = sum;
+        vhist_moe[(size_t) col * NE + i] = sum;
+    }
+    const int filled = *filled_m;
+    const float h0 = (filled >= 1) ? hm[(size_t) 0 * NE + i] : 0.0f;
+    const float h1 = (filled >= 2) ? hm[(size_t) 1 * NE + i] : 0.0f;
+    const float h2 = (filled >= 3) ? hm[(size_t) 2 * NE + i] : 0.0f;
+    const float* wc = ffn_postconv + (size_t) i * NCONV;
+    const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+    const float inv_norm = rsqrtf((float) NCONV + 1.0f);
+    for (int col = 0; col < ncols; ++col) {
+        const float t0 = m[col];
+        const float t1 = (col >= 1) ? m[col - 1] : h0;
+        const float t2 = (col >= 2) ? m[col - 2] : ((col == 1) ? h0 : h1);
+        const float t3 = (col >= 3) ? m[col - 3] : ((col == 2) ? h0 : ((col == 1) ? h1 : h2));
+        const float ffn_out = __fmul_rn(t0 + w0 * t3 + w1 * t2 + w2 * t1 + w3 * t0, inv_norm);
+        out_cur[(size_t) col * NE + i] = __fadd_rn(ffn_inp[(size_t) col * NE + i], ffn_out);
+    }
 }
 
 }  // namespace
@@ -4283,39 +4304,28 @@ void moe_gu_situ_q8_grouped(const void* gu_w, size_t gu_stride, const uint8_t* c
                             int max_groups, const void* x_q8_1, void* h_q8_1, void* stream) {
     if (max_groups <= 0) return;
     ink2_launch();
-    if (max_groups <= 32) {
-        moe_gu_situ_q8_grouped_kernel<4><<<dim3((unsigned) (NFF / 32), (unsigned) max_groups), 128, 0,
-                                           (cudaStream_t) stream>>>(
-            (const unsigned char*) gu_w, gu_stride, gu_ptrs, s_gu, groups, n_unique_d,
-            (const Q8_1Blk*) x_q8_1, (Q8_1Blk*) h_q8_1);
-    } else {
-        moe_gu_situ_q8_grouped_kernel<8><<<dim3((unsigned) (NFF / 32), (unsigned) max_groups), 128, 0,
-                                           (cudaStream_t) stream>>>(
-            (const unsigned char*) gu_w, gu_stride, gu_ptrs, s_gu, groups, n_unique_d,
-            (const Q8_1Blk*) x_q8_1, (Q8_1Blk*) h_q8_1);
-    }
+    // Every group is capped at <= 4 tokens by `moe_group_verify_jobs_kernel`, so always run the high-occupancy <4> kernel!
+    moe_gu_situ_q8_grouped_kernel<4><<<dim3((unsigned) (NFF / 32), (unsigned) max_groups), 128, 0,
+                                       (cudaStream_t) stream>>>(
+        (const unsigned char*) gu_w, gu_stride, gu_ptrs, s_gu, groups, n_unique_d,
+        (const Q8_1Blk*) x_q8_1, (Q8_1Blk*) h_q8_1);
 }
 
-void moe_down_q8_grouped_combine(const void* dn_w, size_t dn_stride, const uint8_t* const* dn_ptrs,
-                                 const float* s_dn, const VerifyExpertGroup* groups, const int32_t* n_unique_d,
-                                 int max_groups, const ExpertJob* jobs, const void* h_q8_1, float* parts,
-                                 float* out_moe, int ncols, void* stream) {
+void moe_down_q8_grouped_finish(const void* dn_w, size_t dn_stride, const uint8_t* const* dn_ptrs,
+                                const float* s_dn, const VerifyExpertGroup* groups, const int32_t* n_unique_d,
+                                int max_groups, const ExpertJob* jobs, const void* h_q8_1, float* parts,
+                                const float* ffn_postconv, const float* hm, const int* filled_m,
+                                const float* ffn_inp, float* out_cur, float* vhist_moe,
+                                int ncols, void* stream) {
     if (max_groups <= 0 || ncols <= 0) return;
     ink2_launch();
-    if (ncols <= 4) {
-        moe_down_q8_grouped_kernel<4><<<dim3((unsigned) (NE / 16), (unsigned) max_groups), 256, 0,
-                                        (cudaStream_t) stream>>>(
-            (const unsigned char*) dn_w, dn_stride, dn_ptrs, s_dn, groups, n_unique_d,
-            (const Q8_1Blk*) h_q8_1, parts);
-    } else {
-        moe_down_q8_grouped_kernel<8><<<dim3((unsigned) (NE / 16), (unsigned) max_groups), 256, 0,
-                                        (cudaStream_t) stream>>>(
-            (const unsigned char*) dn_w, dn_stride, dn_ptrs, s_dn, groups, n_unique_d,
-            (const Q8_1Blk*) h_q8_1, parts);
-    }
+    moe_down_q8_grouped_kernel<4><<<dim3((unsigned) (NE / 16), (unsigned) max_groups), 256, 0,
+                                    (cudaStream_t) stream>>>(
+        (const unsigned char*) dn_w, dn_stride, dn_ptrs, s_dn, groups, n_unique_d,
+        (const Q8_1Blk*) h_q8_1, parts);
     ink2_launch();
-    moe_sum_parts_kernel<<<dim3((unsigned) ((NE + 255) / 256), (unsigned) ncols), 256, 0,
-                           (cudaStream_t) stream>>>(parts, jobs, out_moe, ncols);
+    moe_finish_verify_kernel<<<(unsigned) ((NE + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        parts, jobs, ffn_postconv, hm, filled_m, ffn_inp, out_cur, vhist_moe, ncols);
 }
 
 }  // namespace strata::ink2gpu

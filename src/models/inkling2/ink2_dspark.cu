@@ -318,7 +318,8 @@ __global__ void ds_mix_taps_kernel(const float* __restrict__ t0, const float* __
 __global__ void ds_head_norm_rope_kernel(float* __restrict__ x, const float* __restrict__ norm_w,
                                          __half* __restrict__ cache_k, const float* __restrict__ src_v,
                                          __half* __restrict__ cache_v,
-                                         int n_heads, int pos0, int cap, int ncols) {
+                                         int n_heads, int pos0, const int32_t* __restrict__ pos0_d,
+                                         int cap, int ncols) {
     const int h = blockIdx.x;
     const int col = blockIdx.y;
     const int d = threadIdx.x;  // 0..63
@@ -338,7 +339,7 @@ __global__ void ds_head_norm_rope_kernel(float* __restrict__ x, const float* __r
     const float v0 = a0 * iv * norm_w[d];
     const float v1 = a1 * iv * norm_w[d + 64];
 
-    const int pos = pos0 + col;
+    const int pos = (pos0_d != nullptr ? *pos0_d : pos0) + col;
     const float inv_freq = powf(kDsRopeTheta, -2.0f * (float) d / (float) HD);
     const float ang = (float) pos * inv_freq;
     float s, c;
@@ -369,7 +370,11 @@ __global__ void ds_head_norm_rope_kernel(float* __restrict__ x, const float* __r
 __global__ void ds_block_attn_kernel(const float* __restrict__ q_blk,
                                      const float* __restrict__ k_blk, const float* __restrict__ v_blk,
                                      const __half* __restrict__ ck_ctx, const __half* __restrict__ cv_ctx,
-                                     float* __restrict__ out, int pos0, int lo, int cap) {
+                                     float* __restrict__ out, const int32_t* __restrict__ pos0_d,
+                                     int is_local, int cap) {
+    const int pos0 = *pos0_d;
+    const int win = is_local ? kDsWindow : (cap - 16);
+    const int lo = pos0 > win ? (pos0 - win) : 0;
     const int h = blockIdx.x;
     const int row = blockIdx.y;
     const int tid = threadIdx.x;  // 0..127 (== HD!)
@@ -486,13 +491,14 @@ __global__ void ds_fill_masks_kernel(float* __restrict__ x, const float* __restr
 // Grid: dim3((n_out + 3)/4, ncols), Block: 128 (4 warps).
 __global__ void ds_bf16_mat_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x,
                                    const float* __restrict__ bias, float* __restrict__ out,
-                                   int n_in, int n_out, int ncols) {
+                                   int n_in, int n_out, int ncols, const int32_t* __restrict__ f_ring_pos_d = nullptr) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * 4 + warp;
     const int col = blockIdx.y;
     if (row >= n_out || col >= ncols) return;
     const uint16_t* wr = w + (size_t) row * n_in;
-    const float* xr = x + (size_t) col * n_in;
+    const int xrow = (f_ring_pos_d != nullptr) ? ((*f_ring_pos_d > 0) ? ((*f_ring_pos_d - 1) % kDsFrRing) : 0) : col;
+    const float* xr = x + (size_t) xrow * n_in;
     float acc = 0.0f;
     for (int i = lane * 2; i < n_in; i += 64) {
         const __nv_bfloat162 bv = *reinterpret_cast<const __nv_bfloat162*>(wr + i);
@@ -890,8 +896,11 @@ struct DsparkDrafter::Impl {
     Q8_1Blk* d_vq = nullptr;        // [NE / 32]
     int32_t* d_cands = nullptr;     // [kScreenTopK]
     int32_t* d_draft_ids = nullptr; // [kDsBlock] ([0]=anchor, [1..7]=drafts)
+    int32_t* d_pos0 = nullptr;      // [1] device pos0 for CUDA-graph-captured draft_block
     float* d_draft_conf = nullptr;  // [kDsMaxDrafts]
     float* d_exact_logits = nullptr; // optional STRATA_INK2_DSPARK_EXACT_HEAD=1
+    cudaGraph_t draft_graphs[kDsMaxDrafts + 1] = {};
+    cudaGraphExec_t draft_execs[kDsMaxDrafts + 1] = {};
 };
 
 DsparkDrafter::DsparkDrafter() = default;
@@ -1089,7 +1098,8 @@ bool DsparkDrafter::open(const std::string& mtp_path,
     vram_bytes_ += (size_t) (NE / 32) * sizeof(Q8_1Blk);
     CK(cudaMalloc((void**) &impl_->d_cands, sizeof(int32_t) * kScreenTopK));
     CK(cudaMalloc((void**) &impl_->d_draft_ids, sizeof(int32_t) * kDsBlock));
-    vram_bytes_ += sizeof(int32_t) * (kScreenTopK + kDsBlock);
+    CK(cudaMalloc((void**) &impl_->d_pos0, sizeof(int32_t)));
+    vram_bytes_ += sizeof(int32_t) * (kScreenTopK + kDsBlock + 1);
 
     CK(cudaStreamSynchronize((cudaStream_t) stream));
     ready_ = true;
@@ -1118,7 +1128,13 @@ void DsparkDrafter::close() {
     cf(impl_->d_q); cf(impl_->d_k); cf(impl_->d_v); cf(impl_->d_attn);
     cf(impl_->d_g); cf(impl_->d_u); cf(impl_->d_xq);
     cf(impl_->d_ctx_f); cf(impl_->d_ctx_h); cf(impl_->d_state); cf(impl_->d_latent);
-    cf(impl_->d_vq); cf(impl_->d_cands); cf(impl_->d_draft_ids); cf(impl_->d_draft_conf);
+    for (int i = 0; i <= kDsMaxDrafts; ++i) {
+        if (impl_->draft_execs[i]) cudaGraphExecDestroy(impl_->draft_execs[i]);
+        if (impl_->draft_graphs[i]) cudaGraphDestroy(impl_->draft_graphs[i]);
+        impl_->draft_execs[i] = nullptr;
+        impl_->draft_graphs[i] = nullptr;
+    }
+    cf(impl_->d_vq); cf(impl_->d_cands); cf(impl_->d_draft_ids); cf(impl_->d_pos0); cf(impl_->d_draft_conf);
     cf(impl_->d_exact_logits);
     delete impl_;
     impl_ = nullptr;
@@ -1155,7 +1171,7 @@ void DsparkDrafter::commit_context(const float* const taps[kDsTargets], int pos0
             ds_nvfp4_mat_q8(L.k_ctx, impl_->d_xq, m, impl_->d_k, false, s);
             ds_nvfp4_mat_q8(L.v_ctx, impl_->d_xq, m, impl_->d_v, false, s);
             ds_head_norm_rope_kernel<<<dim3(NKVH, (unsigned) m), 64, 0, s>>>(
-                impl_->d_k, L.k_norm_ctx, L.ck, impl_->d_v, L.cv, NKVH, pos0 + off, L.cap, m);
+                impl_->d_k, L.k_norm_ctx, L.ck, impl_->d_v, L.cv, NKVH, pos0 + off, nullptr, L.cap, m);
         }
     }
 }
@@ -1166,82 +1182,106 @@ void DsparkDrafter::draft_block(int32_t anchor_tok, int pos0, int n_drafts,
     if (n_drafts > kDsMaxDrafts) n_drafts = kDsMaxDrafts;
     cudaStream_t s = (cudaStream_t) stream;
 
-    // 1. Prepare 8 block rows: x[0] = rms(embed(anchor)) * tok_norm, x[1..7] = mask_embed
-    CK(cudaMemcpyAsync(impl_->d_draft_ids, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, s));
-    embed_rows(impl_->emb_type, impl_->emb_dev, impl_->emb_row_bytes, impl_->d_draft_ids, 1, NE, impl_->d_x, s);
-    ds_rmsnorm_q8_kernel<<<1, 256, 0, s>>>(impl_->d_x, impl_->tok_norm, impl_->d_x, nullptr, NE, 1);
-    ds_fill_masks_kernel<<<dim3((NE + 255) / 256, kDsBlock - 1), 256, 0, s>>>(impl_->d_x, impl_->d_mask);
-
-    // 2. Run 3 DFlare layers across all 8 block rows
-    for (int l = 0; l < kDsLayers; ++l) {
-        Impl::Layer& L = impl_->layers[l];
-        ds_rmsnorm_q8_kernel<<<kDsBlock, 256, 0, s>>>(impl_->d_x, L.attn_norm, nullptr, impl_->d_xq, NE, kDsBlock);
-        ds_nvfp4_mat_q8(L.q, impl_->d_xq, kDsBlock, impl_->d_q, false, s);
-        ds_nvfp4_mat_q8(L.k, impl_->d_xq, kDsBlock, impl_->d_k, false, s);
-        ds_nvfp4_mat_q8(L.v, impl_->d_xq, kDsBlock, impl_->d_v, false, s);
-        ds_head_norm_rope_kernel<<<dim3(NHEADS, kDsBlock), 64, 0, s>>>(
-            impl_->d_q, L.q_norm, nullptr, nullptr, nullptr, NHEADS, pos0, L.cap, kDsBlock);
-        ds_head_norm_rope_kernel<<<dim3(NKVH, kDsBlock), 64, 0, s>>>(
-            impl_->d_k, L.k_norm, nullptr, nullptr, nullptr, NKVH, pos0, L.cap, kDsBlock);
-
-        const int lo = L.is_local ? std::max(0, pos0 - kDsWindow) : std::max(0, pos0 - (L.cap - 16));
-        ds_block_attn_kernel<<<dim3(NHEADS, kDsBlock), 128, 0, s>>>(
-            impl_->d_q, impl_->d_k, impl_->d_v, L.ck, L.cv, impl_->d_attn, pos0, lo, L.cap);
-
-        ds_quant_q8_kernel<<<dim3(NHEADS * HD / 32, kDsBlock), 32, 0, s>>>(
-            impl_->d_attn, impl_->d_xq, NHEADS * HD, kDsBlock);
-        ds_nvfp4_mat_q8(L.o, impl_->d_xq, kDsBlock, impl_->d_x, true, s);
-
-        ds_rmsnorm_q8_kernel<<<kDsBlock, 256, 0, s>>>(impl_->d_x, L.post_norm, nullptr, impl_->d_xq, NE, kDsBlock);
-        ds_nvfp4_mat_q8(L.gate, impl_->d_xq, kDsBlock, impl_->d_g, false, s);
-        ds_nvfp4_mat_q8(L.up, impl_->d_xq, kDsBlock, impl_->d_u, false, s);
-        ds_swiglu_q8_kernel<<<dim3(kDsMlp / 32, kDsBlock), 32, 0, s>>>(
-            impl_->d_g, impl_->d_u, impl_->d_xq, kDsMlp, kDsBlock);
-        ds_nvfp4_mat_q8(L.down, impl_->d_xq, kDsBlock, impl_->d_x, true, s);
-    }
-
-    // 3. Final norm on draft rows 1..n_drafts -> `d_h[0..n_drafts-1]`
-    ds_rmsnorm_q8_kernel<<<(unsigned) n_drafts, 256, 0, s>>>(
-        impl_->d_x + NE, impl_->d_norm, impl_->d_h, nullptr, NE, n_drafts);
-
-    // 4. Precompute Markov context projections `ctx_f` (from `pos0 - 1`) and `ctx_h[0..n_drafts-1]`
-    const int prev_pos = pos0 > 0 ? ((pos0 - 1) % kDsFrRing) : 0;
-    ds_bf16_mat_kernel<<<dim3((kDsRnn + 3) / 4, 1), 128, 0, s>>>(
-        impl_->d_w_f, impl_->d_f_ring + (size_t) prev_pos * NE, impl_->d_rnn_b, impl_->d_ctx_f, NE, kDsRnn, 1);
-    ds_bf16_mat_kernel<<<dim3((kDsRnn + 3) / 4, (unsigned) n_drafts), 128, 0, s>>>(
-        impl_->d_w_h, impl_->d_h, nullptr, impl_->d_ctx_h, NE, kDsRnn, n_drafts);
-
-    // 5. Markov recurrence + 2-bit screen + exact Q8_0 rescore (zero host syncs across drafts!)
     static const bool exact_head = std::getenv("STRATA_INK2_DSPARK_EXACT_HEAD") != nullptr;
     static const bool ds_prof = std::getenv("STRATA_INK2_DSPARK_PROF") != nullptr;
+    static const bool no_graph = std::getenv("STRATA_INK2_NO_GRAPH") != nullptr;
     if (exact_head && impl_->d_exact_logits == nullptr) {
         CK(cudaMalloc((void**) &impl_->d_exact_logits, sizeof(float) * (size_t) N_VOCAB_UNPADDED));
     }
-    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
-    if (ds_prof) {
-        CK(cudaEventCreate(&ev0)); CK(cudaEventCreate(&ev1));
-        CK(cudaEventRecord(ev0, s));
-    }
-    CK(cudaMemsetAsync(impl_->d_state, 0, sizeof(float) * kDsRank, s));
-    for (int i = 0; i < n_drafts; ++i) {
-        ds_markov_step_kernel<<<1, kDsRank, 0, s>>>(
-            impl_->d_ctx_h + (size_t) i * kDsRnn, impl_->d_ctx_f,
-            impl_->d_w_sp, impl_->d_markov_w1, impl_->d_draft_ids + i,
-            impl_->d_state, impl_->d_latent);
-        ds_hidden_out_q8_kernel<<<NE / 32, 32, 0, s>>>(
-            impl_->d_h + (size_t) i * NE, impl_->d_hidden_w, impl_->d_hidden_b, impl_->d_latent, impl_->d_vq);
-        if (exact_head) {
-            gemv_q8(impl_->head_type, impl_->head_q8, impl_->d_vq, impl_->d_exact_logits, NE, N_VOCAB_UNPADDED, 1, s);
-            argmax_rows(impl_->d_exact_logits, impl_->d_draft_ids + (i + 1), N_VOCAB_UNPADDED, 1, s);
-        } else {
-            ds_screen_2bit_kernel<<<kScreenChunks, 256, 0, s>>>(
-                impl_->d_head_proxy_d2, impl_->d_head_proxy_codes, impl_->d_vq, impl_->d_cands, N_VOCAB_UNPADDED);
-            ds_rescore_q8_kernel<<<1, 256, 0, s>>>(
-                (const uint8_t*) impl_->head_q8, impl_->d_vq, impl_->d_cands,
-                impl_->d_draft_ids + (i + 1), impl_->d_draft_conf + i);
+
+    // Upload per-step scalar inputs (`anchor_tok`, `pos0`) outside the captured graph.
+    CK(cudaMemcpyAsync(impl_->d_draft_ids, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, s));
+    CK(cudaMemcpyAsync(impl_->d_pos0, &pos0, sizeof(int32_t), cudaMemcpyHostToDevice, s));
+
+    auto run_body = [&]() {
+        // 1. Prepare 8 block rows: x[0] = rms(embed(anchor)) * tok_norm, x[1..7] = mask_embed
+        embed_rows(impl_->emb_type, impl_->emb_dev, impl_->emb_row_bytes, impl_->d_draft_ids, 1, NE, impl_->d_x, s);
+        ds_rmsnorm_q8_kernel<<<1, 256, 0, s>>>(impl_->d_x, impl_->tok_norm, impl_->d_x, nullptr, NE, 1);
+        ds_fill_masks_kernel<<<dim3((NE + 255) / 256, kDsBlock - 1), 256, 0, s>>>(impl_->d_x, impl_->d_mask);
+
+        // 2. Run 3 DFlare layers across all 8 block rows
+        for (int l = 0; l < kDsLayers; ++l) {
+            Impl::Layer& L = impl_->layers[l];
+            ds_rmsnorm_q8_kernel<<<kDsBlock, 256, 0, s>>>(impl_->d_x, L.attn_norm, nullptr, impl_->d_xq, NE, kDsBlock);
+            ds_nvfp4_mat_q8(L.q, impl_->d_xq, kDsBlock, impl_->d_q, false, s);
+            ds_nvfp4_mat_q8(L.k, impl_->d_xq, kDsBlock, impl_->d_k, false, s);
+            ds_nvfp4_mat_q8(L.v, impl_->d_xq, kDsBlock, impl_->d_v, false, s);
+            ds_head_norm_rope_kernel<<<dim3(NHEADS, kDsBlock), 64, 0, s>>>(
+                impl_->d_q, L.q_norm, nullptr, nullptr, nullptr, NHEADS, 0, impl_->d_pos0, L.cap, kDsBlock);
+            ds_head_norm_rope_kernel<<<dim3(NKVH, kDsBlock), 64, 0, s>>>(
+                impl_->d_k, L.k_norm, nullptr, nullptr, nullptr, NKVH, 0, impl_->d_pos0, L.cap, kDsBlock);
+
+            ds_block_attn_kernel<<<dim3(NHEADS, kDsBlock), 128, 0, s>>>(
+                impl_->d_q, impl_->d_k, impl_->d_v, L.ck, L.cv, impl_->d_attn, impl_->d_pos0, L.is_local ? 1 : 0, L.cap);
+
+            ds_quant_q8_kernel<<<dim3(NHEADS * HD / 32, kDsBlock), 32, 0, s>>>(
+                impl_->d_attn, impl_->d_xq, NHEADS * HD, kDsBlock);
+            ds_nvfp4_mat_q8(L.o, impl_->d_xq, kDsBlock, impl_->d_x, true, s);
+
+            ds_rmsnorm_q8_kernel<<<kDsBlock, 256, 0, s>>>(impl_->d_x, L.post_norm, nullptr, impl_->d_xq, NE, kDsBlock);
+            ds_nvfp4_mat_q8(L.gate, impl_->d_xq, kDsBlock, impl_->d_g, false, s);
+            ds_nvfp4_mat_q8(L.up, impl_->d_xq, kDsBlock, impl_->d_u, false, s);
+            ds_swiglu_q8_kernel<<<dim3(kDsMlp / 32, kDsBlock), 32, 0, s>>>(
+                impl_->d_g, impl_->d_u, impl_->d_xq, kDsMlp, kDsBlock);
+            ds_nvfp4_mat_q8(L.down, impl_->d_xq, kDsBlock, impl_->d_x, true, s);
         }
+
+        // 3. Final norm on draft rows 1..n_drafts -> `d_h[0..n_drafts-1]`
+        ds_rmsnorm_q8_kernel<<<(unsigned) n_drafts, 256, 0, s>>>(
+            impl_->d_x + NE, impl_->d_norm, impl_->d_h, nullptr, NE, n_drafts);
+
+        // 4. Precompute Markov context projections `ctx_f` (from `pos0 - 1`) and `ctx_h[0..n_drafts-1]`
+        ds_bf16_mat_kernel<<<dim3((kDsRnn + 3) / 4, 1), 128, 0, s>>>(
+            impl_->d_w_f, impl_->d_f_ring, impl_->d_rnn_b, impl_->d_ctx_f, NE, kDsRnn, 1, impl_->d_pos0);
+        ds_bf16_mat_kernel<<<dim3((kDsRnn + 3) / 4, (unsigned) n_drafts), 128, 0, s>>>(
+            impl_->d_w_h, impl_->d_h, nullptr, impl_->d_ctx_h, NE, kDsRnn, n_drafts);
+
+        // 5. Markov recurrence + 2-bit screen + exact Q8_0 rescore (zero host syncs across drafts!)
+        CK(cudaMemsetAsync(impl_->d_state, 0, sizeof(float) * kDsRank, s));
+        for (int i = 0; i < n_drafts; ++i) {
+            ds_markov_step_kernel<<<1, kDsRank, 0, s>>>(
+                impl_->d_ctx_h + (size_t) i * kDsRnn, impl_->d_ctx_f,
+                impl_->d_w_sp, impl_->d_markov_w1, impl_->d_draft_ids + i,
+                impl_->d_state, impl_->d_latent);
+            ds_hidden_out_q8_kernel<<<NE / 32, 32, 0, s>>>(
+                impl_->d_h + (size_t) i * NE, impl_->d_hidden_w, impl_->d_hidden_b, impl_->d_latent, impl_->d_vq);
+            if (exact_head) {
+                gemv_q8(impl_->head_type, impl_->head_q8, impl_->d_vq, impl_->d_exact_logits, NE, N_VOCAB_UNPADDED, 1, s);
+                argmax_rows(impl_->d_exact_logits, impl_->d_draft_ids + (i + 1), N_VOCAB_UNPADDED, 1, s);
+            } else {
+                ds_screen_2bit_kernel<<<kScreenChunks, 256, 0, s>>>(
+                    impl_->d_head_proxy_d2, impl_->d_head_proxy_codes, impl_->d_vq, impl_->d_cands, N_VOCAB_UNPADDED);
+                ds_rescore_q8_kernel<<<1, 256, 0, s>>>(
+                    (const uint8_t*) impl_->head_q8, impl_->d_vq, impl_->d_cands,
+                    impl_->d_draft_ids + (i + 1), impl_->d_draft_conf + i);
+            }
+        }
+    };
+
+    if (!no_graph && !ds_prof) {
+        if (impl_->draft_execs[n_drafts] == nullptr) {
+            cudaGraph_t g = nullptr;
+            if (cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+                run_body();
+                if (cudaStreamEndCapture(s, &g) == cudaSuccess && g != nullptr) {
+                    cudaGraphExec_t ex = nullptr;
+                    if (cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0) == cudaSuccess && ex != nullptr) {
+                        impl_->draft_graphs[n_drafts] = g;
+                        impl_->draft_execs[n_drafts] = ex;
+                    } else {
+                        cudaGraphDestroy(g);
+                    }
+                }
+            }
+        }
+        if (impl_->draft_execs[n_drafts] != nullptr) {
+            CK(cudaGraphLaunch(impl_->draft_execs[n_drafts], s));
+        } else {
+            run_body();
+        }
+    } else {
+        run_body();
     }
-    if (ds_prof) CK(cudaEventRecord(ev1, s));
 
     // 6. Single D2H readback of all `n_drafts` IDs & confidences
     CK(cudaMemcpyAsync(out_ids_host, impl_->d_draft_ids + 1, sizeof(int32_t) * (size_t) n_drafts,
@@ -1251,13 +1291,6 @@ void DsparkDrafter::draft_block(int32_t anchor_tok, int pos0, int n_drafts,
                            cudaMemcpyDeviceToHost, s));
     }
     CK(cudaStreamSynchronize(s));
-    if (ds_prof) {
-        float ms_head = 0.0f;
-        CK(cudaEventElapsedTime(&ms_head, ev0, ev1));
-        static int cnt = 0;
-        if (cnt++ < 3) std::fprintf(stderr, "ink2gpu DSPARK_PROF: head_loop(%d drafts)=%.2f ms\n", n_drafts, ms_head);
-        cudaEventDestroy(ev0); cudaEventDestroy(ev1);
-    }
 }
 
 }  // namespace strata::ink2gpu

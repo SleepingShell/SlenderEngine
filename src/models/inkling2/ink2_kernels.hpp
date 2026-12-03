@@ -523,9 +523,11 @@ void moe_group_verify_jobs(const ExpertJob* jobs, int n_jobs,
 void moe_gu_situ_q8_grouped(const void* gu_w, size_t gu_stride, const uint8_t* const* gu_ptrs,
                             const float* s_gu, const VerifyExpertGroup* groups, const int32_t* n_unique_d,
                             int max_groups, const void* x_q8_1, void* h_q8_1, void* stream);
-void moe_down_q8_grouped_combine(const void* dn_w, size_t dn_stride, const uint8_t* const* dn_ptrs,
-                                 const float* s_dn, const VerifyExpertGroup* groups, const int32_t* n_unique_d,
-                                 int max_groups, const ExpertJob* jobs, const void* h_q8_1, float* parts,
-                                 float* out_moe, int ncols, void* stream);
+void moe_down_q8_grouped_finish(const void* dn_w, size_t dn_stride, const uint8_t* const* dn_ptrs,
+                                const float* s_dn, const VerifyExpertGroup* groups, const int32_t* n_unique_d,
+                                int max_groups, const ExpertJob* jobs, const void* h_q8_1, float* parts,
+                                const float* ffn_postconv, const float* hm, const int* filled_m,
+                                const float* ffn_inp, float* out_cur, float* vhist_moe,
+                                int ncols, void* stream);
 
 }  // namespace strata::ink2gpu
