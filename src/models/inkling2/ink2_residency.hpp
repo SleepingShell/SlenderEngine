@@ -92,6 +92,27 @@ public:
     const std::vector<int>& pinned_layers() const { return pinned_layers_; }
     const std::string& note() const { return note_; }
 
+    /// MR-7c P8 Step 4: permanent per-expert VRAM cache pool (allocated from sub-layer VRAM slack)
+    /// and Prompt Loan capacity inside `stage_[0..1]` during decode.
+    uint8_t* pool_dev() const { return pool_dev_; }
+    int pool_slots() const { return pool_slots_; }
+    size_t pool_bytes() const { return pool_bytes_; }
+    size_t nvfp4_expert_bytes() const { return nvfp4_expert_bytes_; }
+    int loan_slots_cap() const {
+        if (nvfp4_expert_bytes_ == 0 || !stage_[0]) return 0;
+        const size_t per_buf = staging_pair_bytes() / nvfp4_expert_bytes_;
+        const int nbuf = (stage_[0] != nullptr) + (stage_[1] != nullptr);
+        return (int) (per_buf * (size_t) nbuf);
+    }
+    uint8_t* loan_slot_ptr(int slot) const {
+        if (nvfp4_expert_bytes_ == 0 || !stage_[0] || slot < 0) return nullptr;
+        const size_t per_buf = staging_pair_bytes() / nvfp4_expert_bytes_;
+        if ((size_t) slot < per_buf) return stage_[0] + (size_t) slot * nvfp4_expert_bytes_;
+        const size_t idx1 = (size_t) slot - per_buf;
+        if (stage_[1] && idx1 < per_buf) return stage_[1] + idx1 * nvfp4_expert_bytes_;
+        return nullptr;
+    }
+
 private:
     void* pin(size_t bytes);
     void unpin(void* p, size_t bytes);
@@ -100,6 +121,10 @@ private:
     uint8_t* stage_[2] = {nullptr, nullptr};
     size_t vram_staging_ = 0;
     size_t vram_experts_ = 0, pinned_experts_ = 0, pinned_arena_ = 0;
+    uint8_t* pool_dev_ = nullptr;
+    int pool_slots_ = 0;
+    size_t pool_bytes_ = 0;
+    size_t nvfp4_expert_bytes_ = 0;
     const uint8_t* arena_base_ = nullptr;
     std::vector<int> vram_layers_, pinned_layers_;
     std::string note_;

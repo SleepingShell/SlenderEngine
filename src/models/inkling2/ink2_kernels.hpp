@@ -114,8 +114,11 @@ bool acc_double();
 /// body either way, so no type is ever left uncovered.
 void set_scalar_gemv(bool on);
 bool scalar_gemv();
+/// MR-7c P8: `STRATA_INK2_NVFP4_REF=1` forces the unfused FP32 reference decode path (Q-STD oracle).
+void set_nvfp4_ref(bool on);
+bool nvfp4_ref();
 
-constexpr int KV_MODE_F32 = 0, KV_MODE_Q8 = 1, KV_MODE_Q4 = 2;
+constexpr int KV_MODE_F32 = 0, KV_MODE_Q8 = 1, KV_MODE_Q4 = 2, KV_MODE_NVFP4 = 4;
 /// "f32" / "q8_0" / "q4_0" -> the mode, or -1
 int kv_mode_from_name(const char* name);
 /// bytes of one cache row (one position) of `rows` values in `mode`
@@ -403,5 +406,78 @@ void scatter_add_weighted_f32(const float* y_dn_f32, const float* s_dn_dev_scala
 // ---------------------------------------------------------------------------------------------------------------
 void cpu_moe_apply(void* io, const float* x, const int32_t* ids, const float* weights, float* dst_moe, int layer,
                    int m, int ncols, void* stream);
+
+// ---------------------------------------------------------------------------------------------------------------
+// MR-7c P8 Step 2: Fast NVFP4 decode + fused glue chain (100% sm_89 & sm_120 portable, row-invariant for ncols=1..8).
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Fused FP32 `mix_states` + optional `rmsnorm` + optional `q8_1` quantize.
+/// When `depth_bank == 0`, reads `cur` directly (no softmax). Computes `nq` output queries (`1` or `3`);
+/// if `norm_w0 != nullptr`, applies `rmsnorm` per query (`norm_w0`, `norm_w1`, `norm_w2` when `nq == 3`, else `norm_w0`).
+/// If `out_q8 != nullptr`, writes `q8_1` blocks directly (stride `q8_stride` bytes per query) so the caller needs no
+/// separate `quantize_q8_1` launch.  Writes FP32 to `out_f32` when non-null.
+void mix_norm_fused(const float* const* bank, int depth_bank, const float* cur, const float* query,
+                    const float* norm_w0, const float* norm_w1, const float* norm_w2,
+                    float* out_f32, void* out_q8, size_t q8_stride, int nq, int e, int ncols, void* stream);
+
+/// Fused loop message mix for pass > 0: reads rows `{2k, 2k, 2k+1, 2k+1}` directly from `res_q` / `res_kv` without
+/// 4 D2D row copies, computing all 4 message vectors in one FP32 kernel launch.
+void mix_messages_fused(const float* const* bank, int depth_bank, const float* cur,
+                        const float* res_q, const float* res_kv, int core_idx,
+                        float* msg_out, int e, int ncols, void* stream);
+
+/// Fused BF16 loop controller: `[rmsplain(cur); rmsplain(msg)] -> down(64) -> gain/forget -> blend` in 2 tiny launches
+/// instead of 6 F32 launches, with optional trailing `rmsnorm` + `q8_1` quantize.
+void control_bf16_fused(float* dst, const float* cur, const float* msg,
+                        const uint16_t* ctrl_down_bf16, const uint16_t* ctrl_gain_bf16,
+                        const uint16_t* ctrl_forget_bf16, float* g64_scratch,
+                        const float* norm_w, void* out_q8, int e, int ncols, void* stream);
+
+/// Fused decode attention prep (1 launch replaces l2clip(Q) + l2clip(R) + tau + sconv(K,V) + l2clip(K) + vnorm(V) +
+/// kv_store(K,V) + hist_push(hk,hv) for ncols==1; row-invariant for ncols=1..8).
+/// When `hadamard_qk != 0`, applies the 5-shuffle warp-level 128-pt Walsh-Hadamard transform in-register to Q and K
+/// (for P8 Step 5 Hadamard-rotated NVFP4 KV, zero extra launches!).
+void decode_prepare_fused(float* q, float* r, const float* xk, const float* xv,
+                          const float* qclip, const float* relclip,
+                          const float* kconv, const float* vconv, const float* dyn_k, const float* dyn_v,
+                          float* hk, int* filled_k, float* hv, int* filled_v,
+                          float* k_out, float* v_out,
+                          int kv_mode, void* ck, void* cv, int swa, int cap,
+                          int base, const StepArgs* pos_d, float tau_alpha, int tau_floor,
+                          int push_hist, int ncols, void* stream, int hadamard_qk = 0);
+
+/// MR-7c P8 Step 5: in-place 5-shuffle warp-level 128-pt normalized Walsh-Hadamard transform over `n_heads_total`
+/// contiguous 128-dim heads (`x[n_heads_total][128]`). Zero smem, 100% sm_80+ portable.
+void hadamard128_heads(float* x, int n_heads_total, void* stream);
+
+/// Fused `sigmoid_mul(attn, gate)` + `quantize_q8_1(attn -> out_q8)` in 1 launch.
+void sigmoid_mul_q8(float* attn, const float* gate, void* out_q8, int rows, int ncols, void* stream);
+
+/// Fused attention post-conv + depth bank push OR residual add + `ffn_inp` write + `hist_push(hp)` in 1 launch.
+void attn_postconv_resid(const float* wo, const float* postconv, float* hp, int* filled_p,
+                         const float* inp_sa, float* ffn_inp, float* bank_dst,
+                         int push_bank, int push_hist, int e, int ncols, void* stream);
+
+/// Vectorized F32 router GEMV (float4, 1 warp per expert) + fused sigmoid top-k + ExpertJob builder (2 launches, or
+/// 1 launch when fused). Also optionally updates per-expert hit counters for Step 4 hot/cold cache!
+void router_select_plan(const float* router_w_f32, const float* bias, const float* x,
+                        float* router_logits, int32_t* ids, float* weights, ExpertJob* jobs,
+                        uint32_t* expert_hits, int n_in, int nexp, int topk, int ncols, void* stream);
+
+/// Fused NVFP4 MoE gate/up + per-expert scale + Situ + q8_1 quantize (1 launch; `dp4a` sm_61+ portable).
+/// Supports BOTH contiguous layer buffers (`gu_ptrs == nullptr`, using `gu_w + e * gu_stride`) AND per-expert
+/// pointer tables (`gu_ptrs != nullptr`, Step 4 hot/cold VRAM + Prompt Loan + UVA spill!).
+void moe_gu_situ_q8_fused(const void* gu_w, size_t gu_stride, const uint8_t* const* gu_ptrs,
+                          const float* s_gu, const ExpertJob* jobs, int n_jobs,
+                          const void* x_q8_1, void* h_q8_1, int ncols, void* stream);
+
+/// Fused NVFP4 MoE down + per-expert scale + weighted top-8 combine + `ffn_post_conv` + residual add + `hist_push(hm)`
+/// in 1 single deterministic launch (router-rank order 0..7, row-invariant for ncols=1..8, zero atomics!).
+/// Supports both contiguous layer buffers (`dn_ptrs == nullptr`) and per-expert pointer tables (`dn_ptrs != nullptr`).
+void moe_down_finish_q8_fused(const void* dn_w, size_t dn_stride, const uint8_t* const* dn_ptrs,
+                              const float* s_dn, const ExpertJob* jobs, const void* h_q8_1,
+                              const float* ffn_postconv, float* hm, int* filled_m,
+                              const float* ffn_inp, float* out_cur,
+                              int push_hist, int ncols, void* stream);
 
 }  // namespace strata::ink2gpu

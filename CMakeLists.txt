@@ -323,12 +323,22 @@ if(STRATA_WERROR)
 endif()
 
 # ---- strata_artifact -------------------------------------------------------
-# Header-only, and that is a deliberate property rather than an unfinished split: the GGUF reader and the
-# scalar dequantizers hold no state worth hiding, and a header-only boundary cannot introduce a
-# duplicate-symbol or missing-declaration bug into code that is already validated against the real artifact.
+# The GGUF reader and the scalar dequantizers are header-only, and that is a deliberate property rather than an
+# unfinished split: they hold no state worth hiding, and a header-only boundary cannot introduce a duplicate-symbol or
+# missing-declaration bug into code that is already validated against the real artifact.
+#
+# MR-7c P8 adds the native (safetensors) side: `strata_native_ckpt` holds the safetensors header reader (mmap), the
+# small JSON parser both it and config.json need, and the checkpoint's naming table.  It is its own static library
+# because a safetensors checkpoint is a FILE, not a header-only transform, and because the CPU-only test targets
+# (`safetensors_test`, `native_ckpt_test`) must link it without CUDA.
+add_library(strata_native_ckpt STATIC src/artifact/safetensors_reader.cpp src/artifact/native_ckpt.cpp)
+target_include_directories(strata_native_ckpt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(strata_native_ckpt PUBLIC strata_artifact)
+
 add_library(strata_artifact INTERFACE)
 target_include_directories(strata_artifact INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(strata_artifact INTERFACE strata_warnings)
+target_link_libraries(strata_artifact INTERFACE strata_native_ckpt)
 
 add_executable(strata-gguf src/artifact/gguf_reader.cpp)
 target_link_libraries(strata-gguf PRIVATE strata_artifact)
@@ -348,6 +358,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(gguf_reader_test src/artifact/gguf_reader_test.cpp)
   target_link_libraries(gguf_reader_test PRIVATE strata_artifact)
   add_test(NAME gguf_reader_test COMMAND gguf_reader_test)
+  # MR-7c P8: the safetensors header reader and its JSON parser on files the test writes itself (valid ones with every
+  # dtype, and the malformed ones a broken download produces)
+  add_executable(safetensors_test tests/artifact/safetensors_test.cpp)
+  target_link_libraries(safetensors_test PRIVATE strata_native_ckpt)
+  add_test(NAME safetensors_test COMMAND safetensors_test)
   # a split model's shards and their joint view: missing shard, split keys, duplicates, truncation (synthetic)
   add_executable(gguf_split_test tests/core/gguf_split_test.cpp)
   target_link_libraries(gguf_split_test PRIVATE strata_artifact)
@@ -958,9 +973,25 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(strata_memory PUBLIC strata_warnings ${_strata_gpu_runtime_target})
   # MR-5: the Inkling 2 backend - the loader, its host forward and the runtime contract over it.  MR-7a adds the CUDA
   # path beside the host one: ink2_kernels.cu holds the kernels, inkling2_gpu.cu the device model that drives them.
+  # MR-7c P8 Step 3: 2-term NVFP4 grouped MoE prefill (Blackwell sm_120a mxf4nvf4 + Ada sm_89 mma.f16 fallback).
+  # Built as its own static target with 12x -> 12xa arch rewrite (exact same pattern as strata_mmq_w4a4), so sm_89
+  # compiles cleanly with zero sm_120a PTX while sm_120 enables hardware mxf4nvf4 FP4 Tensor Cores.
+  set(_strata_ink2_fp4_archs ${CMAKE_CUDA_ARCHITECTURES})
+  if(_strata_ink2_fp4_archs STREQUAL "native" AND DEFINED CMAKE_CUDA_ARCHITECTURES_NATIVE)
+    set(_strata_ink2_fp4_archs ${CMAKE_CUDA_ARCHITECTURES_NATIVE})
+  endif()
+  list(TRANSFORM _strata_ink2_fp4_archs REPLACE "^(12[0-9])$" "\\1a")
+  list(TRANSFORM _strata_ink2_fp4_archs REPLACE "^(12[0-9])-(real|virtual)$" "\\1a-\\2")
+  add_library(strata_ink2_fp4 STATIC src/models/inkling2/ink2_nvfp4_prefill.cu)
+  set_target_properties(strata_ink2_fp4 PROPERTIES CUDA_ARCHITECTURES "${_strata_ink2_fp4_archs}")
+  target_include_directories(strata_ink2_fp4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
+  target_link_libraries(strata_ink2_fp4 PUBLIC ${_strata_gpu_runtime_target})
+
   add_library(strata_inkling2 STATIC src/models/inkling2/inkling2.cu src/models/inkling2/ink2_kernels.cu
                                    src/models/inkling2/ink2_residency.cu
+                                   src/models/inkling2/ink2_expert_cache.cu
                                     src/models/inkling2/inkling2_gpu.cu
+                                    src/models/inkling2/ink2_native_load.cpp
                                     src/models/inkling2/ink2_cpu_moe.cpp)
   target_include_directories(strata_inkling2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
@@ -978,7 +1009,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # prefill chunk is a handful of tensor-core GEMMs instead of T GEMVs a weight.  That brings cuBLAS in through
   # strata_prefill's PUBLIC link (${_strata_gpu_blas_target}); strata_prefill does not depend on this target, so there
   # is no cycle.  Row-major in, row-major out: see the `gemm_rows` comment in inkling2_gpu.cu (no transpose anywhere).
-  target_link_libraries(strata_inkling2 PUBLIC strata_prefill)
+  target_link_libraries(strata_inkling2 PUBLIC strata_prefill strata_ink2_fp4)
   # MR-7a: the kernels keep the host forward's arithmetic, so they are built WITHOUT --use_fast_math (that flag changes
   # expf/tanhf and would move the logits away from the host path every gate compares against).
   set_source_files_properties(src/models/inkling2/ink2_kernels.cu PROPERTIES COMPILE_OPTIONS "")
@@ -1004,6 +1035,27 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(ink2_attn_parity PRIVATE strata_inkling2 ${_strata_gpu_runtime_target})
   add_test(NAME ink2_attn_parity COMMAND ink2_attn_parity)
   set_tests_properties(ink2_attn_parity PROPERTIES TIMEOUT 300)
+  # MR-7c P8: the native NVFP4 block repack against the format's own definition, the FP32 tail's placement, and a whole
+  # expert (gate/up interleave and down matrix).  Header-only and CPU-only: no model file, no GPU, so it runs anywhere.
+  add_executable(nvfp4_loader_parity tests/models/nvfp4_loader_parity.cpp)
+  target_include_directories(nvfp4_loader_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  add_test(NAME nvfp4_loader_parity COMMAND nvfp4_loader_parity)
+  # MR-7c P8 Step 3: 2-term NVFP4 grouped MoE prefill parity (Blackwell mxf4nvf4 + Ada mma.f16 vs FP64 ref).
+  add_executable(nvfp4_prefill_parity tests/models/nvfp4_prefill_parity.cpp)
+  target_include_directories(nvfp4_prefill_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
+  target_link_libraries(nvfp4_prefill_parity PRIVATE strata_inkling2 ${_strata_gpu_runtime_target})
+  add_test(NAME nvfp4_prefill_parity COMMAND nvfp4_prefill_parity)
+  set_tests_properties(nvfp4_prefill_parity PROPERTIES TIMEOUT 120)
+  # MR-7c P8 Step 5: Hadamard-rotated 80 B/head NVFP4 KV parity in PagedSparseKv + Split-K FlashDecoding.
+  add_executable(hadamard_kv_parity tests/models/hadamard_kv_parity.cpp)
+  target_include_directories(hadamard_kv_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
+  target_link_libraries(hadamard_kv_parity PRIVATE strata_inkling2 strata_memory ${_strata_gpu_runtime_target})
+  add_test(NAME hadamard_kv_parity COMMAND hadamard_kv_parity)
+  set_tests_properties(hadamard_kv_parity PROPERTIES TIMEOUT 120)
+  # MR-7c P8: end-to-end native safetensors checkpoint vs reference GGUF tensor check (CPU-only tool).
+  add_executable(native_ckpt_check tools/native_ckpt_check.cpp src/models/inkling2/ink2_native_load.cpp)
+  target_include_directories(native_ckpt_check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(native_ckpt_check PRIVATE strata_artifact)
   # Q36-T TP2: the fused SwiGLU + q8_1 kernel reproduces kernels built with --use_fast_math, so it is built the same way
   set_source_files_properties(src/models/qwen36/q36_swq.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
   target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include

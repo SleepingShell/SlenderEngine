@@ -54,9 +54,8 @@ constexpr int PAGED_KV_MAX_ROWS = 8;
 constexpr int PAGED_KV_MAX_BLOCK = 256;
 
 /// KV element formats.  F32 is exact (the reference), Q8_0 and Q4_0 are llama.cpp-shaped blocks (32 values, one FP16
-/// scale each), and KVARN6 is the reserved 6-bit slot: its dispatch row is empty until it lands, so a caller that asks
-/// for it fails cleanly here instead of half-working through the page manager.
-enum class KvFmt : int { F32 = 0, Q8_0 = 1, Q4_0 = 2, KVARN6 = 3 };
+/// scale each), KVARN6 is the reserved 6-bit slot, and NVFP4 is the P8 80 B/head (128-value) E2M1 + UE4M3 format.
+enum class KvFmt : int { F32 = 0, Q8_0 = 1, Q4_0 = 2, KVARN6 = 3, NVFP4 = 4 };
 
 /// One row of the quantizer dispatch table.  `block`/`bytes` are the storage geometry; the two kernels are the
 /// stream-ordered quantize/dequantize pair (n must be a whole number of blocks).  A reserved row has block 0 and both

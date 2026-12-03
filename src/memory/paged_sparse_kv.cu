@@ -132,11 +132,112 @@ __global__ void k_dequant_q4_0(const uint8_t* src, float* dst, int64_t n) {
     }
 }
 
+// MR-7c P8 Step 5: NVFP4 per-head (128 values -> 80 bytes: 64 B E2M1 nibbles + 8 B UE4M3 scales/16 + 4 B FP32 global
+// scale + 4 B pad, 16-byte aligned).  100% sm_80+ portable (no sm_120a PTX).
+__device__ __constant__ float kKvE2m1[16] = {
+     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+};
+
+__device__ __forceinline__ float kv_ue4m3_to_f32(uint8_t x) {
+    if (x == 0 || x == 0x7F) return 0.0f;
+    const uint32_t e = (x >> 3) & 0xFu;
+    const uint32_t m = x & 0x7u;
+    if (e == 0) return (float) m * 0.001953125f;
+    return __uint_as_float(((e + 120u) << 23) | (m << 20));
+}
+
+__device__ __forceinline__ uint8_t kv_f32_to_ue4m3(float x) {
+    if (!(x > 0.0f)) return 0;
+    if (x >= 448.0f) return 0x7E;
+    const uint32_t bits = __float_as_uint(x);
+    const int exp_unbiased = (int) ((bits >> 23) & 0xFFu) - 127;
+    if (exp_unbiased < -10) return 0;
+    if (exp_unbiased < -6) {
+        int q = (int) rintf(x * 512.0f);
+        if (q <= 0) return 0;
+        if (q >= 8) return 0x08;
+        return (uint8_t) q;
+    }
+    const uint32_t mant = bits & 0x7FFFFFu;
+    uint32_t e = (uint32_t) (exp_unbiased + 7);
+    const uint32_t rem = mant & 0xFFFFFu;
+    uint32_t m3 = mant >> 20;
+    if (rem > 0x80000u || (rem == 0x80000u && (m3 & 1u))) {
+        ++m3;
+        if (m3 == 8u) { m3 = 0u; ++e; }
+    }
+    if (e >= 15u && m3 >= 7u) return 0x7Eu;
+    return (uint8_t) ((e << 3) | m3);
+}
+
+__device__ __forceinline__ uint32_t kv_f32_to_e2m1(float v) {
+    const uint32_t sgn = (v < 0.0f) ? 8u : 0u;
+    const float a = fabsf(v);
+    uint32_t c;
+    if (a <= 0.25f)      c = 0u;
+    else if (a < 0.75f)  c = 1u;
+    else if (a <= 1.25f) c = 2u;
+    else if (a < 1.75f)  c = 3u;
+    else if (a <= 2.5f)  c = 4u;
+    else if (a < 3.5f)   c = 5u;
+    else if (a <= 5.0f)  c = 6u;
+    else                 c = 7u;
+    return sgn | c;
+}
+
+__global__ void k_quant_nvfp4(const float* src, uint8_t* dst, int64_t n) {
+    const int64_t b = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (b * 128 >= n) return;
+    const float* x = src + b * 128;
+    uint8_t* out = dst + b * 80;
+    float head_max = 0.0f;
+    for (int i = 0; i < 128; ++i) head_max = fmaxf(head_max, fabsf(x[i]));
+    const float gs = head_max * (1.0f / (6.0f * 448.0f));
+    const float inv_gs = gs > 0.0f ? (1.0f / gs) : 0.0f;
+    *reinterpret_cast<float*>(out + 72) = gs;
+    *reinterpret_cast<uint32_t*>(out + 76) = 0u;
+    for (int sub = 0; sub < 8; ++sub) {
+        const float* xs = x + sub * 16;
+        float smax = 0.0f;
+        for (int i = 0; i < 16; ++i) smax = fmaxf(smax, fabsf(xs[i]));
+        const uint8_t dc = kv_f32_to_ue4m3(smax * inv_gs * (1.0f / 6.0f));
+        out[64 + sub] = dc;
+        const float eff = kv_ue4m3_to_f32(dc) * gs;
+        const float inv = eff > 0.0f ? (1.0f / eff) : 0.0f;
+        uint8_t* q = out + sub * 8;
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t lo = kv_f32_to_e2m1(xs[2 * j + 0] * inv);
+            const uint32_t hi = kv_f32_to_e2m1(xs[2 * j + 1] * inv);
+            q[j] = (uint8_t) (lo | (hi << 4));
+        }
+    }
+}
+
+__global__ void k_dequant_nvfp4(const uint8_t* src, float* dst, int64_t n) {
+    const int64_t b = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (b * 128 >= n) return;
+    const uint8_t* in = src + b * 80;
+    float* out = dst + b * 128;
+    const float gs = *reinterpret_cast<const float*>(in + 72);
+    for (int sub = 0; sub < 8; ++sub) {
+        const float eff = kv_ue4m3_to_f32(in[64 + sub]) * gs;
+        const uint8_t* q = in + sub * 8;
+        float* os = out + sub * 16;
+        for (int j = 0; j < 8; ++j) {
+            const uint8_t byte = q[j];
+            os[2 * j + 0] = kKvE2m1[byte & 0xFu] * eff;
+            os[2 * j + 1] = kKvE2m1[(byte >> 4) & 0xFu] * eff;
+        }
+    }
+}
+
 const KvQuantizer kTable[] = {
     {KvFmt::F32, "f32", 32, 128, k_copy_f32_in, k_copy_f32_out},
     {KvFmt::Q8_0, "q8_0", 32, 34, k_quant_q8_0, k_dequant_q8_0},
     {KvFmt::Q4_0, "q4_0", 32, 18, k_quant_q4_0, k_dequant_q4_0},
     {KvFmt::KVARN6, "kvarn6", 0, 0, nullptr, nullptr},  // reserved: the row lands with the format
+    {KvFmt::NVFP4, "nvfp4", 128, 80, k_quant_nvfp4, k_dequant_nvfp4},
 };
 constexpr int kTableRows = (int) (sizeof(kTable) / sizeof(kTable[0]));
 

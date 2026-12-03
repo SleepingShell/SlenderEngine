@@ -400,6 +400,42 @@ public:
         try { open(); }
         catch (...) { close(); throw; }
     }
+    /// MR-7c P8: a shard ASSEMBLED IN MEMORY - the tensors a native (safetensors) checkpoint converts to, in the
+    /// types and shapes this engine reads.  There is no file and no mapping: `tensor_data` returns the pointer the
+    /// caller gave for that tensor, which is why a native checkpoint's converted blobs need no GGUF intermediate on
+    /// disk.  The tensor directory and the metadata are given as they would have been parsed.
+    struct Synth {
+        std::string path;                              ///< a name for messages (the checkpoint directory)
+        std::map<std::string, MetaValue> meta;
+        std::vector<TensorInfo> tensors;
+        std::vector<const uint8_t*> data;              ///< one per tensor of `tensors`
+        /// MR-7c P8: tensors that all read from ONE packed region, at an offset into it.  The native expert blob is
+        /// [gate | up | down | tail] per expert with the experts `stride` apart, and the engine asks for its gate/up
+        /// and down halves as two tensors of one layer; `region` is the base every entry of `shared` indexes, so two
+        /// tensor names can name the same bytes at different offsets without a second copy of a 400 MiB blob.
+        const uint8_t* region = nullptr;
+        size_t region_stride = 0;                      ///< bytes between consecutive experts in `region`
+        std::map<std::string, size_t> shared;          ///< tensor name -> the offset of expert 0's bytes per expert
+    };
+    explicit GgufFile(Synth s) : path_(std::move(s.path)) {
+        meta_ = std::move(s.meta);
+        tensors_ = std::move(s.tensors);
+        // the payloads: the assembled shard names them positionally in `data`; a caller that built them as a `keep`
+        // list of buffers instead (the native checkpoint does) has already set `data` from its own storage, so this is
+        // only the check that the two agree
+        synth_ = std::move(s.data);
+        region_ = s.region;
+        region_stride_ = s.region_stride;
+        shared_ = std::move(s.shared);
+        if (synth_.empty() && region_ == nullptr)
+            throw std::runtime_error("GGUF synthetic shard " + path_ + ": " + std::to_string(tensors_.size()) +
+                                     " tensors but no data pointers");
+        if (!synth_.empty() && synth_.size() != tensors_.size())
+            throw std::runtime_error("GGUF synthetic shard: " + std::to_string(tensors_.size()) + " tensors but " +
+                                     std::to_string(synth_.size()) + " data pointers");
+        size_ = 0;
+        data_start_ = 0;
+    }
     ~GgufFile() { close(); }
     GgufFile(const GgufFile&) = delete;
     GgufFile& operator=(const GgufFile&) = delete;
@@ -411,6 +447,7 @@ public:
     uint64_t file_size() const { return size_; }
     uint64_t alignment() const { return alignment_; }
     const std::string& path() const { return path_; }
+    bool synthetic() const { return !synth_.empty(); }
 
     const TensorInfo* find(const std::string& name) const {
         for (const auto& t : tensors_)
@@ -427,10 +464,63 @@ public:
         auto it = meta_.find(key);
         return it == meta_.end() ? nullptr : &it->second;
     }
-    const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
+    /// A tensor's payload.  A mapped shard: base + data_start + offset.  A synthetic one: the pointer the assembler
+    /// stored (or, for a tensor that names a slice of a shared packed region, the region + its offset).
+    const uint8_t* tensor_data(const TensorInfo& t) const {
+        if (!synth_.empty()) {
+            const auto sh = shared_.find(t.name);
+            if (sh != shared_.end() && region_ != nullptr) return region_ + sh->second;
+            for (size_t i = 0; i < tensors_.size(); ++i)
+                if (&tensors_[i] == &t) return synth_[i];
+            for (size_t i = 0; i < tensors_.size(); ++i)
+                if (tensors_[i].name == t.name) return synth_[i];
+            return nullptr;
+        }
+        return base_ + data_start_ + t.offset;
+    }
+    /// The bytes between consecutive experts a shared packed region holds (a synthetic shard's expert blob stride).
+    size_t region_stride() const { return region_stride_; }
 
 private:
+    bool try_open_native_meta() {
+        // MR-7c P8: when `strata-q36` / `strata` probes `--model <dir>` or `--model <...safetensors>` for
+        // `general.architecture` via `GgufFile(path)`, recognize a native Inkling 2 safetensors directory from its
+        // `config.json` so dispatch reaches `inkling2_open` cleanly without touching `qwen36_engine.cu`.
+        std::string dir;
+        const size_t n = path_.size();
+        const bool is_st = n >= 12 && path_.compare(n - 12, 12, ".safetensors") == 0;
+        if (is_st) {
+            const size_t sl = path_.find_last_of("/\\");
+            dir = sl == std::string::npos ? "." : path_.substr(0, sl);
+        } else {
+#ifdef _WIN32
+            const DWORD attr = GetFileAttributesA(path_.c_str());
+            if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) return false;
+#else
+            struct stat st{};
+            if (::stat(path_.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+#endif
+            dir = path_;
+            while (dir.size() > 1 && (dir.back() == '/' || dir.back() == '\\')) dir.pop_back();
+        }
+        const std::string cfg = dir + "/config.json";
+        FILE* f = std::fopen(cfg.c_str(), "rb");
+        if (!f) return false;
+        std::string buf(262144, '\0');
+        const size_t got = std::fread(buf.data(), 1, buf.size(), f);
+        std::fclose(f);
+        buf.resize(got);
+        if (buf.find("inkling2_loop") == std::string::npos) return false;
+        MetaValue arch;
+        arch.type = MetaType::STRING;
+        arch.s = "inkling2";
+        meta_["general.architecture"] = std::move(arch);
+        size_ = 0;
+        data_start_ = 0;
+        return true;
+    }
     void open() {
+        if (try_open_native_meta()) return;
 #ifdef _WIN32
         HANDLE h = CreateFileA(path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -532,6 +622,10 @@ private:
 #else
     int fd_ = -1;
 #endif
+    std::vector<const uint8_t*> synth_;   ///< a synthetic shard's payloads (P8: a native checkpoint, assembled)
+    const uint8_t* region_ = nullptr;     ///< a synthetic shard's packed expert region (see Synth::shared)
+    size_t region_stride_ = 0;
+    std::map<std::string, size_t> shared_;
     std::vector<TensorInfo> tensors_;
     std::map<std::string, MetaValue> meta_;
 };
@@ -568,14 +662,14 @@ public:
         if (paths.empty()) throw std::runtime_error("GGUF: a model needs at least one shard");
         for (const auto& p : paths) shards_.push_back(std::make_unique<GgufFile>(p));
         validate_split();
-        for (size_t i = 0; i < shards_.size(); ++i)
-            for (const auto& t : shards_[i]->tensors()) {
-                const auto ins = index_.emplace(t.name, std::make_pair(i, &t));
-                if (!ins.second)
-                    throw std::runtime_error("GGUF: tensor " + t.name + " is in two shards (" +
-                                             shards_[ins.first->second.first]->path() + " and " +
-                                             shards_[i]->path() + ")");
-            }
+        index_shards();
+    }
+    /// MR-7c P8: a model ASSEMBLED IN MEMORY (a native checkpoint's converted tensors), one synthetic shard per
+    /// checkpoint file.  The split validation is skipped: there is no file to declare one.
+    GgufModel(std::vector<GgufFile::Synth> shards) {
+        if (shards.empty()) throw std::runtime_error("GGUF: a model needs at least one shard");
+        for (auto& s : shards) shards_.push_back(std::make_unique<GgufFile>(std::move(s)));
+        index_shards();
     }
     /// Opens every shard of the model that `any_shard` belongs to (throws when one is missing).
     static GgufModel open(const std::string& any_shard) { return GgufModel(gguf_split_paths(any_shard)); }
@@ -594,12 +688,23 @@ public:
     /// Whether `t` (a tensor of shard `s`) has a known byte count that lies inside its file.
     bool in_bounds(const TensorInfo& t, size_t s) const {
         const GgufFile& g = *shards_[s];
+        if (g.synthetic()) return true;   // assembled in memory: the payload is the caller's, sized as it was given
         const uint64_t bytes = tensor_payload_bytes(t);
         const uint64_t payload = g.file_size() - g.data_start();
         return bytes != 0 && t.offset <= payload && bytes <= payload - t.offset;
     }
 
 private:
+    void index_shards() {
+        for (size_t i = 0; i < shards_.size(); ++i)
+            for (const auto& t : shards_[i]->tensors()) {
+                const auto ins = index_.emplace(t.name, std::make_pair(i, &t));
+                if (!ins.second)
+                    throw std::runtime_error("GGUF: tensor " + t.name + " is in two shards (" +
+                                             shards_[ins.first->second.first]->path() + " and " + shards_[i]->path() +
+                                             ")");
+            }
+    }
     void validate_split() const {
         const size_t n = shards_.size();
         const MetaValue* count0 = shards_[0]->get("split.count");

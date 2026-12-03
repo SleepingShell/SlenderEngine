@@ -62,12 +62,30 @@ void ResidencyMap::unpin(void* p, size_t bytes) {
 }
 
 bool ResidencyMap::open(const strata::GgufModel& gm, size_t room, std::string& why) {
-    const size_t staging_pair_bytes = kStageMiB << 20;
     layers_.assign((size_t) NPHYS, LayerExperts{});
     vram_experts_ = pinned_experts_ = pinned_arena_ = vram_staging_ = 0;
+    pool_dev_ = nullptr;
+    pool_slots_ = 0;
+    pool_bytes_ = 0;
+    nvfp4_expert_bytes_ = 0;
     vram_layers_.clear();
     pinned_layers_.clear();
     note_.clear();
+
+    // MR-7c P8 Step 4: optional --expert-vram <GiB> / STRATA_INK2_EXPERT_VRAM_GIB budget cap
+    // (lets a 16 GB card simulate a 12 GB RTX 4070 Ti via `--expert-vram 9.0` cleanly).
+    if (const char* cap_gib = std::getenv("STRATA_INK2_EXPERT_VRAM_GIB")) {
+        const double gib = std::atof(cap_gib);
+        if (gib > 0.0) {
+            const size_t cap_bytes = (size_t) (gib * (double) (1ULL << 30));
+            if (cap_bytes < room) {
+                room = cap_bytes;
+                char nb[96];
+                std::snprintf(nb, sizeof nb, "expert VRAM capped to %.2f GiB; ", gib);
+                note_ += nb;
+            }
+        }
+    }
 
     // ---- 1. every layer's geometry, from the file ----
     for (int phys = 0; phys < NPHYS; ++phys) {
@@ -126,6 +144,13 @@ bool ResidencyMap::open(const strata::GgufModel& gm, size_t room, std::string& w
     }
 
     // ---- 3. the staging buffers, reserved before the outer layers so prefill never has to negotiate ----
+    // During decode, P8 Step 4 lends 100% of `stage_[0..1]` back to the hot-expert cache (Prompt Loan!).
+    size_t staging_pair_bytes = kStageMiB << 20;
+    if (used + 2 * staging_pair_bytes > room) {
+        if (used + (256ULL << 20) <= room) staging_pair_bytes = 128ULL << 20;
+        else if (used + (128ULL << 20) <= room) staging_pair_bytes = 64ULL << 20;
+        else staging_pair_bytes = 0;
+    }
     if (staging_pair_bytes > 0 && used + 2 * staging_pair_bytes <= room) {
         for (int i = 0; i < 2; ++i) {
             if (cudaMalloc(&stage_[i], staging_pair_bytes) != cudaSuccess) {
@@ -154,6 +179,39 @@ bool ResidencyMap::open(const strata::GgufModel& gm, size_t room, std::string& w
         used += need;
         vram_experts_ += need;
         vram_layers_.push_back(phys);
+    }
+
+    // ---- 4b. MR-7c P8 Step 4: permanent per-expert VRAM cache pool from any sub-layer VRAM slack ----
+    {
+        int total_pinned_nvfp4_experts = 0;
+        bool uniform_nvfp4 = true;
+        for (int phys = 0; phys < NPHYS; ++phys) {
+            const LayerExperts& L = layers_[(size_t) phys];
+            if (L.where != Residency::Pinned) continue;
+            if (L.gu_type == 40 && L.dn_type == 40) {
+                const size_t eb = (L.gu_bytes + L.dn_bytes) / (size_t) NEXP;
+                if (nvfp4_expert_bytes_ == 0) nvfp4_expert_bytes_ = eb;
+                else if (nvfp4_expert_bytes_ != eb) uniform_nvfp4 = false;
+                total_pinned_nvfp4_experts += NEXP;
+            }
+        }
+        if (!uniform_nvfp4) nvfp4_expert_bytes_ = 0;
+        if (nvfp4_expert_bytes_ > 0 && total_pinned_nvfp4_experts > 0 && room > used) {
+            const size_t slack = room - used;
+            int want_slots = (int) std::min<size_t>((size_t) total_pinned_nvfp4_experts, slack / nvfp4_expert_bytes_);
+            if (want_slots > 0) {
+                const size_t bytes = (size_t) want_slots * nvfp4_expert_bytes_;
+                if (cudaMalloc(&pool_dev_, bytes) == cudaSuccess) {
+                    pool_slots_ = want_slots;
+                    pool_bytes_ = bytes;
+                    used += bytes;
+                    vram_experts_ += bytes;
+                } else {
+                    (void) cudaGetLastError();
+                    pool_dev_ = nullptr;
+                }
+            }
+        }
     }
 
     // ---- 5. the pinned arena, for exactly what is left ----
@@ -221,11 +279,11 @@ bool ResidencyMap::open(const strata::GgufModel& gm, size_t room, std::string& w
     std::sort(pinned_layers_.begin(), pinned_layers_.end());
     char buf[512];
     std::snprintf(buf, sizeof buf,
-                  "placement: %zu MiB resident (%zu layers), %zu MiB pinned (%zu layers), arena %zu MiB, staging "
-                  "%zu MiB%s",
-                  vram_experts_ >> 20, vram_layers_.size(), pinned_experts_ >> 20, pinned_layers_.size(),
-                  pinned_arena_ >> 20, vram_staging_ >> 20,
-                  stage_[1] ? " double-buffered" : stage_[0] ? " single" : " none");
+                  "placement: %zu MiB resident (%zu layers%s%d pool slots), %zu MiB pinned (%zu layers), arena %zu MiB, "
+                  "staging %zu MiB%s (%d Prompt-Loan slots)",
+                  vram_experts_ >> 20, vram_layers_.size(), pool_slots_ > 0 ? " + " : " + ", pool_slots_,
+                  pinned_experts_ >> 20, pinned_layers_.size(), pinned_arena_ >> 20, vram_staging_ >> 20,
+                  stage_[1] ? " double-buffered" : stage_[0] ? " single" : " none", loan_slots_cap());
     note_ = std::string(buf) + (note_.empty() ? "" : "; " + note_);
     return true;
 }
@@ -249,6 +307,12 @@ void ResidencyMap::close() {
             cudaFree(stage_[i]);
             stage_[i] = nullptr;
         }
+    }
+    if (pool_dev_) {
+        cudaFree(pool_dev_);
+        pool_dev_ = nullptr;
+        pool_slots_ = 0;
+        pool_bytes_ = 0;
     }
     if (pinned_arena_ > 0) {
         void* base = nullptr;

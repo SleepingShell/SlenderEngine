@@ -29,6 +29,7 @@
 
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/native_ckpt.hpp"
 #include "strata/core/ctx_bound.hpp"      // ctx_room / ctx_fits: the --max-context boundary the session refuses on
 #include "strata/models/backends.hpp"     // kNeedsLegacyPath
 #include "strata/models/inkling2.hpp"     // inkling2_open
@@ -36,6 +37,7 @@
 #include "strata/runtime/cli.hpp"         // runtime::model_path
 #include "strata/runtime/driver.hpp"      // runtime::has_flag
 #include "memory/detail.hpp"              // CK
+#include "models/inkling2/ink2_native_load_api.hpp"
 #include "models/inkling2/inkling2.hpp"
 #include "models/inkling2/inkling2_gpu.hpp"
 #include "models/model_types.hpp"
@@ -2067,7 +2069,23 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
         return nullptr;
     }
     try {
-        auto gm = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
+        // MR-7c P8: a native NVFP4 safetensors checkpoint (`--model <dir>` or one `*.safetensors` file) is converted
+        // into the same tensors a GGUF pack carries and assembled in memory, so everything below this line - the
+        // device model, the residency planner, the host forward - is the one code path for both artifacts.
+        std::shared_ptr<strata::GgufModel> gm;
+        if (strata::NativeCheckpoint::looks_native(path)) {
+            const bool dense_bf16 = std::getenv("STRATA_INK2_DENSE_BF16") != nullptr;
+            std::string nerr;
+            gm = std::const_pointer_cast<strata::GgufModel>(strata::inkling2native::open(path, dense_bf16, nerr));
+            if (!gm) {
+                err = nerr.empty() ? "native checkpoint: the load failed" : nerr;
+                return nullptr;
+            }
+            std::fprintf(stderr, "inkling2: native checkpoint %s: %zu tensors (%s trunk, NVFP4 experts)\n", path.c_str(),
+                         gm->meta().tensors().size(), dense_bf16 ? "BF16" : "Q8_0");
+        } else {
+            gm = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
+        }
         const strata::MetaValue* a = gm->meta().get("general.architecture");
         if (!a || a->s != "inkling2") {
             err = "not an inkling2 file";
@@ -2098,6 +2116,14 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
                 if (std::strcmp(req.argv[i], name) == 0) return req.argv[i + 1];
             return {};
         };
+        const std::string evram = arg_of("--expert-vram");
+        if (!evram.empty()) {
+#if defined(_WIN32)
+            _putenv_s("STRATA_INK2_EXPERT_VRAM_GIB", evram.c_str());
+#else
+            setenv("STRATA_INK2_EXPERT_VRAM_GIB", evram.c_str(), 1);
+#endif
+        }
         const std::string kv = arg_of("--inkling-kv");
         if (!kv.empty()) {
             if (kv != "q8_0" && kv != "q4_0" && kv != "f32") {
@@ -2164,11 +2190,14 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
             } else if (fmt == "q4_q4") {
                 sparse_cfg.kv_k = 2;
                 sparse_cfg.kv_v = 2;
+            } else if (fmt == "nvfp4") {
+                sparse_cfg.kv_k = 4;   // KV_MODE_NVFP4 == KvFmt::NVFP4 (80 B/head Hadamard-rotated)
+                sparse_cfg.kv_v = 4;
             } else if (fmt == "f32") {
                 sparse_cfg.kv_k = 0;
                 sparse_cfg.kv_v = 0;
             } else {
-                err = "--inkling-sparse-kv-fmt takes q8_q4, q8_q8, q4_q4 or f32 (got " + fmt + ")";
+                err = "--inkling-sparse-kv-fmt takes q8_q4, q8_q8, q4_q4, nvfp4 or f32 (got " + fmt + ")";
                 return nullptr;
             }
             const std::string h = arg_of("--inkling-sparse-hot-mib");
