@@ -198,6 +198,7 @@ int main(int argc, char** argv) {
     std::string model, dump_path, ref_path, tokens, kv = "f32", attn = "exact", dump_logits, ref_logits, text;
     int n_gen = 8, ctx = 512, gpu_layers = 15, reserve_mib = 1024, repeat = 1;
     double host_cap = 7.5;
+    bool tier = false, fast = false, fast_exp = false, dev_router = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -222,6 +223,12 @@ int main(int argc, char** argv) {
         else if (a == "--reserve-mib") reserve_mib = std::atoi(next().c_str());
         else if (a == "--repeat") repeat = std::atoi(next().c_str());
         else if (a == "--text") text = next();
+        // ---- G1b-2: the tier, the dp4a lane and the device router, the same spellings g4_run uses
+        else if (a == "--tier") tier = true;
+        else if (a == "--no-tier") tier = false;
+        else if (a == "--fast") fast = true;
+        else if (a == "--fast-experts") fast_exp = true;
+        else if (a == "--dev-router") dev_router = true;
         else if (a == "-h" || a == "--help") {
             model.clear();
             break;
@@ -533,11 +540,17 @@ int main(int argc, char** argv) {
         o.gpu_exp_layers = gpu_layers;
         o.host_cap_gib = host_cap;
         o.reserve_bytes = (size_t) reserve_mib << 20;
+        // G1b-2: the same lane switches g4_run has, so the gate can compare exact / tier / dp4a at one command shape.
+        o.tier = tier;
+        o.fast = fast;
+        o.fast_experts_only = fast_exp;
+        o.dev_router = dev_router;
         const std::vector<int> prompt = parse_ids_c(tokens);
         std::string err;
         std::printf("\ng4_test_parity: E2 - the %.1f B forward, %zu prompt tokens x %d greedy steps, ctx %d, kv %s, "
-                    "attn %s, %d expert layers on the card\n",
-                    (double) 0, prompt.size(), n_gen, ctx, kv.c_str(), attn.c_str(), gpu_layers);
+                    "attn %s, %d expert layers on the card, tier %s, fast %s, dev router %s\n",
+                    (double) 0, prompt.size(), n_gen, ctx, kv.c_str(), attn.c_str(), gpu_layers, tier ? "on" : "off",
+                    fast ? (fast_exp ? "experts" : "full") : "off", dev_router ? "on" : "off");
         const auto t0 = std::chrono::steady_clock::now();
         g4::G4Engine* e = g4::g4_open(model, o, err);
         if (!e) {

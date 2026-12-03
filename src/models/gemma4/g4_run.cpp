@@ -45,7 +45,9 @@ std::vector<int> parse_ids(const std::string& s) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string model, tokens, force, dump_full, dump_layers;
+    std::string model, tokens, force, dump_full, dump_layers, dump_picks, profile;
+    int tier_h = -1;
+    bool tier = true, fast = false, fast_exp = true, dev_router = false;
     int n_gen = 32, ctx = 4096, gpu_layers = -1, reserve_mib = 1024, bench_pp = 0, bench_tg = 0, repeat = 1;
     double host_cap = 7.5;
     std::string kv = "f32", attn = "exact";
@@ -85,11 +87,23 @@ int main(int argc, char** argv) {
         else if (a == "--bench-pp") bench_pp = std::atoi(next().c_str());
         else if (a == "--bench-tg") bench_tg = std::atoi(next().c_str());
         else if (a == "--repeat") repeat = std::atoi(next().c_str());
+        // ---- G1b-2: the tier, the fast lane and the router
+        else if (a == "--fast") fast = true;
+        else if (a == "--exact" || a == "--exact-dense") { fast = false; fast_exp = false; }   // the oracle lane
+        else if (a == "--fast-experts") { fast_exp = true; fast = false; }   // dp4a experts, exact dense GEMV (the default)
+        else if (a == "--no-tier") tier = false;
+        else if (a == "--tier") tier = true;
+        else if (a == "--tier-h") tier_h = std::atoi(next().c_str());
+        else if (a == "--profile") profile = next();
+        else if (a == "--dev-router") dev_router = true;   // opt-in: a 1-ulp exp gap against the host libm
+        else if (a == "--dump-picks") dump_picks = next();
         else {
             std::fprintf(stderr,
                          "usage: g4_run --model GGUF --tokens ID,ID,... | --bench-pp N [--n 32] [--ctx 4096] [--force IDS]\n"
-                         "              [--dump-full-logits F] [--kv f32|f16|fp8] [--attn exact|split|mma] [--repeat K]\n"
-                         "              [--gpu-exp-layers N] [--host-cap GIB] [--reserve-mib M]\n");
+                         "              [--dump-full-logits F] [--kv f32|f16|fp8|q8_0] [--attn exact|split|mma] [--repeat K]\n"
+                         "              [--gpu-exp-layers N] [--host-cap GIB] [--reserve-mib M]\n"
+                         "              [--fast] [--exact] [--fast-experts] [--no-tier] [--tier-h H] [--profile F]\n"
+                         "              [--dev-router] [--dump-picks F]\n");
             return 2;
         }
     }
@@ -105,6 +119,12 @@ int main(int argc, char** argv) {
     o.host_cap_gib = host_cap;
     o.gpu_exp_layers = gpu_layers;
     o.reserve_bytes = (size_t) reserve_mib << 20;
+    o.tier = tier;
+    o.tier_h = tier_h;
+    o.profile = profile;
+    o.fast = fast;
+    o.fast_experts_only = fast_exp;
+    o.dev_router = dev_router;
 
     std::string err;
     G4Engine* e = strata::models::gemma4::g4_open(model, o, err);
@@ -114,6 +134,7 @@ int main(int argc, char** argv) {
     }
     size_t free_b = 0, total_b = 0;
     double pinned = 0;
+    strata::models::gemma4::g4_set_picks_file(e, dump_picks.c_str());
     strata::models::gemma4::g4_memory(e, &free_b, &total_b, &pinned);
     std::fprintf(stderr, "g4_run: cudaMemGetInfo: %.1f MiB free of %.1f MiB; pinned host experts %.2f GiB; vocab %d\n",
                  (double) free_b / (1 << 20), (double) total_b / (1 << 20), pinned, strata::models::gemma4::g4_vocab(e));

@@ -21,6 +21,25 @@ struct G4Opts {
     double host_cap_gib = 7.5;        // pinned host memory the off-card experts may take
     int gpu_exp_layers = -1;          // < 0: place by free VRAM; >= 0: the first N layers' experts on the card
     size_t reserve_bytes = (size_t) 1024 << 20;   // VRAM that must stay free (1 GiB: below it WDDM spilled, 0.30 tok/s)
+    // ---- G1b-2: the fast lane, the per-expert tier and the router
+    bool tier = true;                 // per-expert hot/cold placement (h from both budgets) instead of whole layers
+    int tier_h = -1;                  // -1: size h from the budgets; > 0: the plan's h (the budgets still gate it)
+    std::string profile;              // a G4P1 / basalt expert profile; empty = the built-in layer order
+    // `fast` / `fast_experts_only` are TWO LANES and the difference is measured, not stylistic:
+    //
+    //   fast_experts_only  dp4a for the routed experts, the exact GEMV for the dense set and the head.  On the p1 gate this
+    //                      is BIT-IDENTICAL to the exact lane (KL 0.000, max 0, top-1 1.000 over 24 rows): the experts are
+    //                      the one place where dp4a's 1e-4 block rounding does not move the answer, because their output is
+    //                      a weighted sum of 8 and the weights renormalise.
+    //   fast               dp4a for the dense set and the 262,144-row head too.  Measured KL 2.37, max 15.98, top-1 0.750
+    //                      against the exact lane - the head's single-row GEMV has no 8-term sum to average the error out.
+    //                      It is 1.6x faster than the experts-only lane and it FAILS Q-STD, so it stays opt-in.
+    bool fast = false;                // the whole lane (dense + head dp4a too): FAILS Q-STD, opt-in only
+    bool fast_experts_only = true;    // dp4a experts, exact dense GEMV and head: the Q-STD-clean lane, the default
+    bool dev_router = false;          // the router's top-k on the device (opt-in: a 1-ulp exp gap vs the host's libm)
+    bool fast_attn = false;           // lane 1's split attention (row-invariant; a different summation tree)
+    int threads = 256;                // the paged attention's block width
+    size_t bench_staging_bytes = (size_t) 32 << 20;   // the scratch a chunked prefill stages into (never the arena's tail)
 };
 
 struct G4Engine;
@@ -35,12 +54,21 @@ void g4_reset(G4Engine* e);
 
 /// One position: the token's embedding through all layers; the logits are ready when this returns.
 void g4_step(G4Engine* e, int tok);
+/// Debug/gate only: append one (layer, expert) two-byte record an expert pick to `path`, so a routing profile can be
+/// fitted from a real run.  Called before the first step; an empty path is a no-op.
+void g4_set_picks_file(G4Engine* e, const char* path);
 int g4_argmax(const G4Engine* e);
 bool g4_copy_logits(const G4Engine* e, float* dst, int64_t n);
 const float* g4_logits(const G4Engine* e);
 
 /// cudaMemGetInfo and the pinned host bytes the experts hold (the 12 GB card's two safety numbers).
 void g4_memory(const G4Engine* e, size_t* free_bytes, size_t* total_bytes, double* pinned_gib);
+
+/// The tier's measured numbers: the share of the step's expert picks that hit a VRAM slot (`rho`), the pick and cold
+/// counts, and the bytes the cold lane DMAd.  false when no tier is open.
+bool g4_tier_stats(const G4Engine* e, double* rho, long long* picks, long long* cold, double* wire_gib);
+/// The open's tier line (`h`, resident/cold, both footprints); "" without a tier.
+const char* g4_tier_line(const G4Engine* e);
 
 /// Debug/gate only: copy the last step's residual stream (`n_layers * n_embd` floats, one layer after another) to the
 /// host.  This is g4ref's `--dump-layers` shape, so a divergence can be located layer by layer instead of at the logits.
