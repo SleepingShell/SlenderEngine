@@ -1,11 +1,11 @@
 // Stage 2 Prefill: Direct INT8 Tensor-Core GEMM for GGML Q8_0 weights (`mma.sync.aligned.m16n8k32.s8`, sm_80+ portable).
 //
-// Tile: BT=64 tokens x BN=64 weight rows x BK=128 (4 Q8_0 blocks), 2 stages, 128 threads (4 warps = 2x2):
-//   - A_q: 2 * 64 * 128 = 16 KiB (XOR-swizzled for bank-conflict-free `ldmatrix.x4`)
-//   - A_d: 2 * 64 * 4 * 4 = 2 KiB
-//   - B_raw: 2 * 64 * 176 = 22 KiB (coalesced 9 x cp.async.cg 16B per row, zero bank conflicts)
-//   - Total SMEM = 40 KiB -> 2 CTAs/SM on both Blackwell sm_120 and Ada sm_89!
-//   - Zero BF16 weight dequantization, zero extra VRAM, 100% sm_80+ portable.
+// Two tile shapes, both 0 stack/spills on Blackwell sm_120 and Ada sm_89:
+//   - 64x64x128   (4 warps = 1M x 4N, MT=4 NR=2, 36 KiB static SMEM, 2 CTAs/SM): medium projections (`b.k`, `b.v`, small `T`).
+//   - 128x128x128 (8 warps = 2M x 4N, MT=4 NR=4, 72 KiB dynamic SMEM): large projections (`b.proj`, `b.out`),
+//     halving A and B HBM/L2 traffic and maximizing MMA density per barrier.
+// Both use aligned LDS.32 + __funnelshift_r + w0 scale-reuse on even Q8_0 sub-blocks, zero-conflict kBRowStride=144,
+// and 16B cp.async.cg for all A_q, A_d, and B_raw loads. Zero BF16 dequantization, zero extra VRAM.
 
 #include "ink2_q8_gemm.hpp"
 #include "ink2_kernels.hpp"
@@ -22,20 +22,31 @@
 namespace strata::ink2gpu::q8pf {
 namespace {
 
+// 64x64x128 tile constants (small/medium projections: 36 KiB static SMEM -> 2 CTAs/SM on sm_89 & sm_120)
 constexpr int kBT = 64;
 constexpr int kBN = 64;
 constexpr int kBK = 128;          // 4 Q8_0 blocks of 32 elements
 constexpr int kST = 2;
-constexpr int kThreads = 128;     // 4 warps (2 token halves x 2 row halves)
+constexpr int kThreads = 128;     // 4 warps (1M x 4N -> MT=4, NR=2 -> 4x B-unpack reuse, 32 acc regs)
 
 constexpr int kBRowBytes = (kBK / 32) * 34;  // 136 bytes per 128-element K-tile
-constexpr int kBRowChunks = 9;               // 9 * 16B = 144B covers shift=0 (136B) and shift=8 (144B)
-constexpr int kBRowStride = 176;             // 44 uint32 words -> 8 distinct banks across group=0..7 (zero bank conflicts)
+constexpr int kBRowChunks = 9;               // 9 * 16B = 144B covers shift=0 (136B) and shift=8 (144B), zero overread
+constexpr int kBRowStride = 144;             // 36 uint32 words (36 mod 32 = 4) -> all 32 banks distinct (zero bank conflicts)
 
 constexpr int kAQStage = kBT * kBK;          // 8,192 B
 constexpr int kADStage = kBT * 4 * 4;        // 1,024 B (float)
-constexpr int kBStage  = kBN * kBRowStride;  // 11,264 B
-constexpr int kSmemBytes = kST * (kAQStage + kADStage + kBStage);  // 40,960 B (40 KiB)
+constexpr int kBStage  = kBN * kBRowStride;  // 9,216 B
+constexpr int kSmemBytes = kST * (kAQStage + kADStage + kBStage);  // 36,864 B (36 KiB)
+
+// 128x128x128 tile constants (large projections: 72 KiB dynamic SMEM, minimum A/B traffic & barriers)
+constexpr int kBT128 = 128;
+constexpr int kBN128 = 128;
+constexpr int kThreads128 = 256;             // 8 warps (2 token halves x 4 row quarters -> MT=4, NR=4)
+
+constexpr int kAQStage128 = kBT128 * kBK;          // 16,384 B
+constexpr int kADStage128 = kBT128 * 4 * 4;        // 2,048 B (float)
+constexpr int kBStage128  = kBN128 * kBRowStride;  // 18,432 B
+constexpr int kSmemBytes128 = kST * (kAQStage128 + kADStage128 + kBStage128);  // 73,728 B (72 KiB)
 
 __device__ __forceinline__ uint32_t smem_addr(const void* p) {
     return (uint32_t) __cvta_generic_to_shared(p);
@@ -44,14 +55,6 @@ __device__ __forceinline__ uint32_t smem_addr(const void* p) {
 __device__ __forceinline__ void cp_async16_cg(void* dst, const void* src) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr(dst)), "l"(src));
-#else
-    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
-#endif
-}
-
-__device__ __forceinline__ void cp_async16_ca(void* dst, const void* src) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr(dst)), "l"(src));
 #else
     *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
 #endif
@@ -94,19 +97,22 @@ __device__ __forceinline__ void mma_s8_k32(int& d0, int& d1, int& d2, int& d3,
 #endif
 }
 
+// Bank-conflict-free XOR swizzle for A_q (`ldmatrix.x4` reads 8 rows x 16B = 32 words per phase).
+// BK=128 (32 banks/row): rows 0..7 XOR with ((row & 7) << 4) -> 8 distinct 4-bank groups (0 bank conflicts).
 __device__ __forceinline__ int sw_a(int row, int byte) {
     return row * kBK + (byte ^ ((row & 7) << 4));
 }
 
 // Read an aligned or 2-mod-4 uint32_t from shared memory (compile-time selected by sub-block parity).
+// For 2-mod-4 addresses inside a padded SMEM row, two aligned LDS.32 + __funnelshift_r replaces 2x LDS.U16 + shift/OR.
 template <bool Aligned4>
 __device__ __forceinline__ uint32_t load_u32_smem(const uint8_t* p) {
     if constexpr (Aligned4) {
         return *reinterpret_cast<const uint32_t*>(p);
     } else {
-        const uint16_t lo = *reinterpret_cast<const uint16_t*>(p);
-        const uint16_t hi = *reinterpret_cast<const uint16_t*>(p + 2);
-        return (uint32_t) lo | ((uint32_t) hi << 16);
+        const uint32_t w0 = *reinterpret_cast<const uint32_t*>(p - 2);
+        const uint32_t w1 = *reinterpret_cast<const uint32_t*>(p + 2);
+        return __funnelshift_r(w0, w1, 16);
     }
 }
 
@@ -141,7 +147,161 @@ quantize_q8_act_kernel(const float* __restrict__ x, int8_t* __restrict__ codes,
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Kernel 2: Direct Q8_0 x Q8_act INT8 Tensor-Core GEMM (`64x64x128`, 2-stage cp.async16, multi-segment epilogue)
+// Kernel 1b: Fused RMSNorm + block-32 Q8 activation quantizer (1 CTA of 256 threads per token)
+// ---------------------------------------------------------------------------------------------------------------
+// For K <= 4096 (e.g. NE=2304, 3072, 4096), keeps x in registers across the RMS reduction -> single HBM read of x!
+// Every warp executes __shfl_xor_sync uniformly across all 32 lanes (safe for any K % 32 == 0).
+__global__ void __launch_bounds__(256)
+rmsnorm_quantize_q8_act_kernel(const float* __restrict__ x, const float* __restrict__ w, float eps,
+                               int8_t* __restrict__ codes, float* __restrict__ scales,
+                               int ncols, int K) {
+    const int t = (int) blockIdx.x;
+    if (t >= ncols) return;
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int grp = tid >> 3;   // 0..31 (32 blocks of 32 floats per iteration across CTA)
+    const int sub = tid & 7;    // 0..7  (8 lanes per 32-float block, 4 floats/lane)
+    const int nb = K >> 5;
+
+    const float4* x4 = reinterpret_cast<const float4*>(x + (size_t) t * K);
+    const float4* w4 = reinterpret_cast<const float4*>(w);
+    uint32_t* c_u32 = reinterpret_cast<uint32_t*>(codes + (size_t) t * K);
+    float* s_row = scales + (size_t) t * nb;
+
+    __shared__ float sh_red[8];
+
+    if (nb <= 128) {
+        float4 vx[4];
+        float ss = 0.0f;
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int blk = it * 32 + grp;
+            if (blk < nb) {
+                const float4 v = x4[it * 256 + tid];
+                vx[it] = v;
+                ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            }
+        }
+        ss += __shfl_xor_sync(0xFFFFFFFFu, ss, 16);
+        ss += __shfl_xor_sync(0xFFFFFFFFu, ss, 8);
+        ss += __shfl_xor_sync(0xFFFFFFFFu, ss, 4);
+        ss += __shfl_xor_sync(0xFFFFFFFFu, ss, 2);
+        ss += __shfl_xor_sync(0xFFFFFFFFu, ss, 1);
+        if (lane == 0) sh_red[warp] = ss;
+        __syncthreads();
+        if (warp == 0) {
+            float bss = (lane < 8) ? sh_red[lane] : 0.0f;
+            bss += __shfl_xor_sync(0xFFFFFFFFu, bss, 4);
+            bss += __shfl_xor_sync(0xFFFFFFFFu, bss, 2);
+            bss += __shfl_xor_sync(0xFFFFFFFFu, bss, 1);
+            if (lane == 0) sh_red[0] = 1.0f / sqrtf(bss / (float) K + eps);
+        }
+        __syncthreads();
+        const float inv = sh_red[0];
+
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int blk = it * 32 + grp;
+            const bool active = (blk < nb);
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (active) {
+                v = vx[it];
+                if (w != nullptr) {
+                    const float4 wv = w4[it * 256 + tid];
+                    v.x = (v.x * inv) * wv.x;
+                    v.y = (v.y * inv) * wv.y;
+                    v.z = (v.z * inv) * wv.z;
+                    v.w = (v.w * inv) * wv.w;
+                } else {
+                    v.x *= inv;
+                    v.y *= inv;
+                    v.z *= inv;
+                    v.w *= inv;
+                }
+            }
+            float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+            if (active) {
+                const float d = amax * (1.0f / 127.0f);
+                const float inv_d = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                const uint32_t q0 = (uint32_t) (uint8_t) (int8_t) __float2int_rn(v.x * inv_d);
+                const uint32_t q1 = (uint32_t) (uint8_t) (int8_t) __float2int_rn(v.y * inv_d);
+                const uint32_t q2 = (uint32_t) (uint8_t) (int8_t) __float2int_rn(v.z * inv_d);
+                const uint32_t q3 = (uint32_t) (uint8_t) (int8_t) __float2int_rn(v.w * inv_d);
+                c_u32[it * 256 + tid] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+                if (sub == 0) s_row[blk] = d;
+            }
+        }
+    } else {
+        const int n_iters = (nb + 31) >> 5;
+        float ss = 0.0f;
+        for (int it = 0; it < n_iters; ++it) {
+            const int blk = it * 32 + grp;
+            if (blk < nb) {
+                const float4 v = x4[it * 256 + tid];
+                ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            }
+        }
+        ss += __shfl_xor_sync(0xFFFFFFFFu, ss, 16);
+        ss += __shfl_xor_sync(0xFFFFFFFFu, ss, 8);
+        ss += __shfl_xor_sync(0xFFFFFFFFu, ss, 4);
+        ss += __shfl_xor_sync(0xFFFFFFFFu, ss, 2);
+        ss += __shfl_xor_sync(0xFFFFFFFFu, ss, 1);
+        if (lane == 0) sh_red[warp] = ss;
+        __syncthreads();
+        if (warp == 0) {
+            float bss = (lane < 8) ? sh_red[lane] : 0.0f;
+            bss += __shfl_xor_sync(0xFFFFFFFFu, bss, 4);
+            bss += __shfl_xor_sync(0xFFFFFFFFu, bss, 2);
+            bss += __shfl_xor_sync(0xFFFFFFFFu, bss, 1);
+            if (lane == 0) sh_red[0] = 1.0f / sqrtf(bss / (float) K + eps);
+        }
+        __syncthreads();
+        const float inv = sh_red[0];
+
+        for (int it = 0; it < n_iters; ++it) {
+            const int blk = it * 32 + grp;
+            const bool active = (blk < nb);
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (active) {
+                v = x4[it * 256 + tid];
+                if (w != nullptr) {
+                    const float4 wv = w4[it * 256 + tid];
+                    v.x = (v.x * inv) * wv.x;
+                    v.y = (v.y * inv) * wv.y;
+                    v.z = (v.z * inv) * wv.z;
+                    v.w = (v.w * inv) * wv.w;
+                } else {
+                    v.x *= inv;
+                    v.y *= inv;
+                    v.z *= inv;
+                    v.w *= inv;
+                }
+            }
+            float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+            if (active) {
+                const float d = amax * (1.0f / 127.0f);
+                const float inv_d = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                const uint32_t q0 = (uint32_t) (uint8_t) (int8_t) __float2int_rn(v.x * inv_d);
+                const uint32_t q1 = (uint32_t) (uint8_t) (int8_t) __float2int_rn(v.y * inv_d);
+                const uint32_t q2 = (uint32_t) (uint8_t) (int8_t) __float2int_rn(v.z * inv_d);
+                const uint32_t q3 = (uint32_t) (uint8_t) (int8_t) __float2int_rn(v.w * inv_d);
+                c_u32[it * 256 + tid] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+                if (sub == 0) s_row[blk] = d;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Shared GEMM arguments & 32-element Q8_0 sub-block MMA helper
 // ---------------------------------------------------------------------------------------------------------------
 struct GemmQ8Args {
     const uint8_t* w_q8;
@@ -152,34 +312,49 @@ struct GemmQ8Args {
     OutSeg seg[kMaxSegs];
 };
 
-// Helper for one 32-element Q8_0 sub-block (compile-time parity S avoids unaligned SMEM uint32 reads).
-template <int S, int MT>
-__device__ __forceinline__ void q8_sub_step(const uint8_t* aq_st, const float* ad_st, const uint8_t* b_st,
+// Helper for one 32-element Q8_0 sub-block:
+// - Compile-time parity S uses aligned LDS.32 + __funnelshift_r on even S (reusing w0 at tig==0 for fp16 scale
+//   to eliminate 1 LDS.U16 per row) and single aligned LDS.32 on odd S.
+// - Parameterized by MT (m16 tiles/warp) and NR (n8 tiles/warp): 64x64 uses MT=4, NR=2; 128x128 uses MT=4, NR=4.
+template <int S, int MT, int NR>
+__device__ __forceinline__ void q8_sub_step(uint32_t aq_st_addr, const float* ad_st, const uint8_t* b_st,
                                             int shift, int warp_m, int warp_n, int group, int tig,
                                             int a_row, int a_col, int shfl_c0, int shfl_c1,
-                                            float (&acc)[MT][4][4]) {
-    uint32_t b0[4], b1[4];
-    float bd0[4], bd1[4];
+                                            float (&acc)[MT][NR][4]) {
+    constexpr bool kAligned = ((S & 1) == 1);
+    const uint8_t* b_row0 = b_st + (warp_n * (NR * 8) + group) * kBRowStride + shift + S * 34;
+
+    uint32_t b0[NR], b1[NR];
+    float bd0[NR], bd1[NR];
 #pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        const int sr = warp_n * 32 + r * 8 + group;
-        const uint8_t* bp = b_st + sr * kBRowStride + shift + S * 34;
-        const float bd_self = __half2float(*reinterpret_cast<const __half*>(bp));
+    for (int r = 0; r < NR; ++r) {
+        const uint8_t* bp = b_row0 + r * (8 * kBRowStride);
+        float bd_self;
+        if constexpr (kAligned) {
+            bd_self = __half2float(*reinterpret_cast<const __half*>(bp));
+            b0[r] = load_u32_smem<true>(bp + 2 + 4 * tig);
+            b1[r] = load_u32_smem<true>(bp + 18 + 4 * tig);
+        } else {
+            const uint32_t w0 = *reinterpret_cast<const uint32_t*>(bp + 4 * tig);
+            const uint32_t w1 = *reinterpret_cast<const uint32_t*>(bp + 4 + 4 * tig);
+            bd_self = __half2float(__ushort_as_half((uint16_t) w0));
+            b0[r] = __funnelshift_r(w0, w1, 16);
+            b1[r] = load_u32_smem<false>(bp + 18 + 4 * tig);
+        }
         bd0[r] = __shfl_sync(0xFFFFFFFFu, bd_self, shfl_c0);
         bd1[r] = __shfl_sync(0xFFFFFFFFu, bd_self, shfl_c1);
-        constexpr bool kAligned = ((S & 1) == 1);
-        b0[r] = load_u32_smem<kAligned>(bp + 2 + 4 * tig);
-        b1[r] = load_u32_smem<kAligned>(bp + 18 + 4 * tig);
     }
+    // Single swizzled base address for mt=0; mt*16 rows add constant immediate `mt * 16 * kBK` (2048 B).
+    const uint32_t aq_addr0 = aq_st_addr + (uint32_t) sw_a(warp_m * (MT * 16) + a_row, S * 32 + a_col);
+    const float* ad_row0 = ad_st + (warp_m * (MT * 16) + group) * 4 + S;
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
-        const int tr = warp_m * (MT * 16) + mt * 16 + a_row;
         uint32_t af0, af1, af2, af3;
-        ldmatrix_x4(af0, af1, af2, af3, smem_addr(aq_st + sw_a(tr, S * 32 + a_col)));
-        const float ad0 = ad_st[(warp_m * (MT * 16) + mt * 16 + group) * 4 + S];
-        const float ad1 = ad_st[(warp_m * (MT * 16) + mt * 16 + group + 8) * 4 + S];
+        ldmatrix_x4(af0, af1, af2, af3, aq_addr0 + (uint32_t) (mt * 16 * kBK));
+        const float ad0 = ad_row0[mt * 64];
+        const float ad1 = ad_row0[mt * 64 + 32];
 #pragma unroll
-        for (int r = 0; r < 4; ++r) {
+        for (int r = 0; r < NR; ++r) {
             int id0, id1, id2, id3;
             mma_s8_k32(id0, id1, id2, id3, af0, af1, af2, af3, b0[r], b1[r]);
             acc[mt][r][0] = fmaf((float) id0, ad0 * bd0[r], acc[mt][r][0]);
@@ -190,6 +365,9 @@ __device__ __forceinline__ void q8_sub_step(const uint8_t* aq_st, const float* a
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Kernel 2: Direct Q8_0 x Q8_act INT8 TC GEMM (`64x64x128`, 4 warps = 1M x 4N, 36 KiB static SMEM, 2 CTAs/SM)
+// ---------------------------------------------------------------------------------------------------------------
 __global__ __launch_bounds__(kThreads, 2)
 void q8_0_gemm_tc_kernel(const GemmQ8Args p) {
     __shared__ __align__(128) uint8_t smem[kSmemBytes];
@@ -212,12 +390,12 @@ void q8_0_gemm_tc_kernel(const GemmQ8Args p) {
     const int t0 = tt * kBT;
     const int nb = p.K >> 5;
     const int nkt = p.K / kBK;
-    const size_t row_bytes = (size_t) nb * 34;
+    const uint32_t row_bytes = (uint32_t) nb * 34u;
 
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31;
-    const int warp_m = warp >> 1;  // 0..1 (32 tokens each)
-    const int warp_n = warp & 1;   // 0..1 (32 rows each)
+    const int warp_m = 0;          // all 4 warps cover 64 tokens (MT=4 -> 4x B-unpack reuse!)
+    const int warp_n = warp;       // 0..3 (16 rows each = NR=2)
     const int group = lane >> 2;   // 0..7
     const int tig = lane & 3;      // 0..3
     const int a_row = (lane & 7) + (((lane >> 3) & 1) << 3);
@@ -238,10 +416,10 @@ void q8_0_gemm_tc_kernel(const GemmQ8Args p) {
             const int tr = (t0 + r < p.T) ? (t0 + r) : (p.T - 1);
             cp_async16_cg(aq_st + sw_a(r, c16 * 16), p.act_q + (size_t) tr * p.K + k0 + c16 * 16);
         }
-        // 2. Load A_d (64 x 4 floats = 64 float4s -> threads 0..63)
+        // 2. Load A_d (64 x 4 floats = 64 float4s -> threads 0..63 via 16B cp.async.cg)
         if (tid < kBT) {
             const int tr = (t0 + tid < p.T) ? (t0 + tid) : (p.T - 1);
-            cp_async16_ca(ad_st + tid * 4, p.act_d + (size_t) tr * nb + kt * 4);
+            cp_async16_cg(ad_st + tid * 4, p.act_d + (size_t) tr * nb + kt * 4);
         }
         // 3. Load B_raw (64 rows x 9 chunks of 16B = 576 chunks -> coalesced 128B HBM lines!)
         const int shift = (kt & 1) * 8;
@@ -256,7 +434,7 @@ void q8_0_gemm_tc_kernel(const GemmQ8Args p) {
         cp_commit();
     };
 
-    float acc[2][4][4] = {};
+    float acc[4][2][4] = {};
     load_stage(0, 0);
     for (int kt = 0; kt < nkt; ++kt) {
         const bool has_next = kt + 1 < nkt;
@@ -269,25 +447,24 @@ void q8_0_gemm_tc_kernel(const GemmQ8Args p) {
         __syncthreads();
 
         const int st = kt & 1;
-        const uint8_t* aq_st = aq_base + st * kAQStage;
+        const uint32_t aq_st_addr = smem_addr(aq_base + st * kAQStage);
         const float* ad_st = ad_base + st * (kBT * 4);
         const uint8_t* b_st = b_base + st * kBStage;
         const int shift = (kt & 1) * 8;
 
-        q8_sub_step<0, 2>(aq_st, ad_st, b_st, shift, warp_m, warp_n, group, tig, a_row, a_col, shfl_c0, shfl_c1, acc);
-        q8_sub_step<1, 2>(aq_st, ad_st, b_st, shift, warp_m, warp_n, group, tig, a_row, a_col, shfl_c0, shfl_c1, acc);
-        q8_sub_step<2, 2>(aq_st, ad_st, b_st, shift, warp_m, warp_n, group, tig, a_row, a_col, shfl_c0, shfl_c1, acc);
-        q8_sub_step<3, 2>(aq_st, ad_st, b_st, shift, warp_m, warp_n, group, tig, a_row, a_col, shfl_c0, shfl_c1, acc);
+        q8_sub_step<0, 4, 2>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, a_row, a_col, shfl_c0, shfl_c1, acc);
+        q8_sub_step<1, 4, 2>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, a_row, a_col, shfl_c0, shfl_c1, acc);
+        q8_sub_step<2, 4, 2>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, a_row, a_col, shfl_c0, shfl_c1, acc);
+        q8_sub_step<3, 4, 2>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, a_row, a_col, shfl_c0, shfl_c1, acc);
 
         if (has_next) __syncthreads();
     }
 
     // Epilogue: scatter coalesced float2 directly into each output segment's buffer!
 #pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        const int col = n0 + warp_n * 32 + r * 8 + 2 * tig;
+    for (int r = 0; r < 2; ++r) {
+        const int col = n0 + warp_n * 16 + r * 8 + 2 * tig;
         if (col >= p.N) continue;
-        // Resolve segment for this column (every segment boundary is a multiple of 8, so col and col+1 match).
         float* seg_dst = p.seg[0].dst;
         int seg_row0 = p.seg[0].row0;
         int seg_rows = p.seg[0].rows;
@@ -304,8 +481,8 @@ void q8_0_gemm_tc_kernel(const GemmQ8Args p) {
         const int lc = col - seg_row0;
         if (lc + 1 >= seg_rows) continue;
 #pragma unroll
-        for (int mt = 0; mt < 2; ++mt) {
-            const int ta = t0 + warp_m * 32 + mt * 16 + group;
+        for (int mt = 0; mt < 4; ++mt) {
+            const int ta = t0 + mt * 16 + group;
             const int tb = ta + 8;
             if (ta < p.T) {
                 *reinterpret_cast<float2*>(seg_dst + (size_t) ta * seg_rows + lc) =
@@ -320,17 +497,11 @@ void q8_0_gemm_tc_kernel(const GemmQ8Args p) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Kernel 3: Large-tile 128x128x128 (8 warps = 2x4, 80 KiB dynamic SMEM) for large Q8_0 projections (`b.proj`, `b.out`)
+// Kernel 3: Large-tile 128x128x128 (8 warps = 2M x 4N, MT=4 NR=4, 72 KiB dynamic SMEM, 0 stack/spills)
 // ---------------------------------------------------------------------------------------------------------------
-// Halves A and B HBM traffic and quadruples MMA density per barrier vs 64x64. 100% sm_80+ portable (sm_89 & sm_120).
-constexpr int kBT128 = 128;
-constexpr int kBN128 = 128;
-constexpr int kThreads128 = 256;
-constexpr int kAQStage128 = kBT128 * kBK;           // 16,384 B
-constexpr int kADStage128 = kBT128 * 4 * 4;         // 2,048 B
-constexpr int kBStage128  = kBN128 * kBRowStride;   // 22,528 B
-constexpr int kSmemBytes128 = kST * (kAQStage128 + kADStage128 + kBStage128);  // 81,920 B (80 KiB)
-
+// Keeps full 128x128x128 tile (minimum A & B HBM/L2 traffic and fewest barriers on large projections `b.proj`, `b.out`),
+// upgraded with zero-conflict kBRowStride=144 (72 KiB vs 80 KiB), 16B cp.async.cg for A_d, and aligned LDS.32 +
+// __funnelshift_r + w0 scale-reuse on even sub-blocks S=0,2.
 __global__ __launch_bounds__(kThreads128, 1)
 void q8_0_gemm_128x128_kernel(const GemmQ8Args p) {
     extern __shared__ __align__(128) uint8_t smem[];
@@ -352,7 +523,7 @@ void q8_0_gemm_128x128_kernel(const GemmQ8Args p) {
     const int t0 = tt * kBT128;
     const int nb = p.K >> 5;
     const int nkt = p.K / kBK;
-    const size_t row_bytes = (size_t) nb * 34;
+    const uint32_t row_bytes = (uint32_t) nb * 34u;
 
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31;
@@ -378,12 +549,12 @@ void q8_0_gemm_128x128_kernel(const GemmQ8Args p) {
             const int tr = (t0 + r < p.T) ? (t0 + r) : (p.T - 1);
             cp_async16_cg(aq_st + sw_a(r, c16 * 16), p.act_q + (size_t) tr * p.K + k0 + c16 * 16);
         }
-        // 2. Load A_d (128 x 4 floats = 128 float4s -> threads 0..127)
+        // 2. Load A_d (128 x 4 floats = 128 float4s -> threads 0..127 via 16B cp.async.cg)
         if (tid < kBT128) {
             const int tr = (t0 + tid < p.T) ? (t0 + tid) : (p.T - 1);
-            cp_async16_ca(ad_st + tid * 4, p.act_d + (size_t) tr * nb + kt * 4);
+            cp_async16_cg(ad_st + tid * 4, p.act_d + (size_t) tr * nb + kt * 4);
         }
-        // 3. Load B_raw (128 rows x 9 chunks = 1152 chunks -> 4.5 per thread)
+        // 3. Load B_raw (128 rows x 9 chunks of 16B = 1152 chunks -> 4.5 per thread)
         const int shift = (kt & 1) * 8;
 #pragma unroll
         for (int i = tid; i < kBN128 * kBRowChunks; i += kThreads128) {
@@ -409,19 +580,20 @@ void q8_0_gemm_128x128_kernel(const GemmQ8Args p) {
         __syncthreads();
 
         const int st = kt & 1;
-        const uint8_t* aq_st = aq_base + st * kAQStage128;
+        const uint32_t aq_st_addr = smem_addr(aq_base + st * kAQStage128);
         const float* ad_st = ad_base + st * (kBT128 * 4);
         const uint8_t* b_st = b_base + st * kBStage128;
         const int shift = (kt & 1) * 8;
 
-        q8_sub_step<0, 4>(aq_st, ad_st, b_st, shift, warp_m, warp_n, group, tig, a_row, a_col, shfl_c0, shfl_c1, acc);
-        q8_sub_step<1, 4>(aq_st, ad_st, b_st, shift, warp_m, warp_n, group, tig, a_row, a_col, shfl_c0, shfl_c1, acc);
-        q8_sub_step<2, 4>(aq_st, ad_st, b_st, shift, warp_m, warp_n, group, tig, a_row, a_col, shfl_c0, shfl_c1, acc);
-        q8_sub_step<3, 4>(aq_st, ad_st, b_st, shift, warp_m, warp_n, group, tig, a_row, a_col, shfl_c0, shfl_c1, acc);
+        q8_sub_step<0, 4, 4>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, a_row, a_col, shfl_c0, shfl_c1, acc);
+        q8_sub_step<1, 4, 4>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, a_row, a_col, shfl_c0, shfl_c1, acc);
+        q8_sub_step<2, 4, 4>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, a_row, a_col, shfl_c0, shfl_c1, acc);
+        q8_sub_step<3, 4, 4>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, a_row, a_col, shfl_c0, shfl_c1, acc);
 
         if (has_next) __syncthreads();
     }
 
+    // Epilogue: scatter coalesced float2 directly into each output segment's buffer!
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
         const int col = n0 + warp_n * 32 + r * 8 + 2 * tig;
@@ -474,6 +646,7 @@ size_t align256(size_t v) { return (v + 255u) & ~size_t(255u); }
 void warmup() {
     cudaFuncAttributes attr{};
     (void) cudaFuncGetAttributes(&attr, quantize_q8_act_kernel);
+    (void) cudaFuncGetAttributes(&attr, rmsnorm_quantize_q8_act_kernel);
     (void) cudaFuncGetAttributes(&attr, q8_0_gemm_tc_kernel);
     (void) cudaFuncSetAttribute(q8_0_gemm_128x128_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes128);
     (void) cudaGetLastError();
@@ -494,6 +667,16 @@ void quantize_act(const float* x, void* act_buf, int T, int K, void* stream) {
     const dim3 grid((unsigned) ((nb + 31) / 32), (unsigned) T);
     ink2_launch();
     quantize_q8_act_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(x, codes, scales, T, K);
+}
+
+void rmsnorm_quantize_q8_act(const float* x, const float* w, float eps, void* q8_out, int ncols, int K, void* stream) {
+    if (ncols <= 0 || K <= 0) return;
+    const size_t codes_bytes = align256((size_t) ncols * (size_t) K);
+    int8_t* codes = static_cast<int8_t*>(q8_out);
+    float* scales = reinterpret_cast<float*>(static_cast<uint8_t*>(q8_out) + codes_bytes);
+    ink2_launch();
+    rmsnorm_quantize_q8_act_kernel<<<(unsigned) ncols, 256, 0, (cudaStream_t) stream>>>(
+        x, w, eps, codes, scales, ncols, K);
 }
 
 void gemm_q8_0_multi(const void* w_q8, const void* act_buf, int T, int N, int K,

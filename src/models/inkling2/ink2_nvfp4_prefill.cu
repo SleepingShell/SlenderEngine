@@ -6,9 +6,9 @@
 //     2-stage `cp.async.cg 16B` coalesced pipeline, `ldmatrix.x4` XOR-swizzled A loads, `mxf4nvf4` Tensor Cores,
 //     token-space X quantization (8x fewer quantize rows), FP16 H intermediate, and FP16 rank-ordered combine.
 //   - Ada/Ampere (`sm_89`/`sm_80+`): 128 weight rows x 64 tokens x K=64, 2-stage `cp.async.cg 16B` coalesced pipeline
-//     (28 KiB static SMEM -> 3 CTAs/SM), `ldmatrix.x4` XOR-swizzled FP16 A loads, branchless `__byte_perm` E2M1->FP16
-//     weight decode (exact 0-ULP `e2m1 * ue4m3` product in FP16), and `mma.m16n8k16.f32.f16.f16.f32` FP16 Tensor Cores
-//     with native FP32 accumulation (zero scalar FMA after MMA, zero 2-term overhead, zero H quantize kernel).
+//     (28 KiB static SMEM -> 2+ CTAs/SM), `ldmatrix.x4` XOR-swizzled FP16 A loads, `__constant__` 2^-4-prescaled
+//     UE4M3->FP16 LUT + branchless `__byte_perm` E2M1->FP16 decode (exact 0-ULP normal FP16 product), and
+//     `mma.m16n8k16.f16.f16.f16.f16` (160 TFLOPS on Ada) inner accumulation promoted to FP32 once per K-tile.
 
 #include "ink2_nvfp4_prefill.hpp"
 #include "ink2_kernels.hpp"
@@ -205,6 +205,29 @@ __device__ __forceinline__ float e2m1_residual(float* x, const uint32_t* w, floa
     return m;
 }
 
+// Exact IEEE FP16 bit patterns for `ue4m3(u) * 2^-4` (`u = 0..127`; `0x0000` for `u == 0` and `u == 0x7F` NaN).
+// Prescaling by `2^-4 = 0.0625f` keeps even min UE4M3 (`2^-9 * 2^-4 = 2^-13`) and min non-zero `e2m1 * sb`
+// (`0.5 * 2^-13 = 2^-14`) in normal FP16 (0-ULP exact!) while preventing FP16 overflow during K-tile `mma.f16`
+// accumulation; compensated by `* 16.0f` in the FP32 epilogue.
+__constant__ uint16_t kUe4m3ToF16Prescaled[128] = {
+    0x0000u, 0x0800u, 0x0C00u, 0x0E00u, 0x1000u, 0x1100u, 0x1200u, 0x1300u,
+    0x1400u, 0x1480u, 0x1500u, 0x1580u, 0x1600u, 0x1680u, 0x1700u, 0x1780u,
+    0x1800u, 0x1880u, 0x1900u, 0x1980u, 0x1A00u, 0x1A80u, 0x1B00u, 0x1B80u,
+    0x1C00u, 0x1C80u, 0x1D00u, 0x1D80u, 0x1E00u, 0x1E80u, 0x1F00u, 0x1F80u,
+    0x2000u, 0x2080u, 0x2100u, 0x2180u, 0x2200u, 0x2280u, 0x2300u, 0x2380u,
+    0x2400u, 0x2480u, 0x2500u, 0x2580u, 0x2600u, 0x2680u, 0x2700u, 0x2780u,
+    0x2800u, 0x2880u, 0x2900u, 0x2980u, 0x2A00u, 0x2A80u, 0x2B00u, 0x2B80u,
+    0x2C00u, 0x2C80u, 0x2D00u, 0x2D80u, 0x2E00u, 0x2E80u, 0x2F00u, 0x2F80u,
+    0x3000u, 0x3080u, 0x3100u, 0x3180u, 0x3200u, 0x3280u, 0x3300u, 0x3380u,
+    0x3400u, 0x3480u, 0x3500u, 0x3580u, 0x3600u, 0x3680u, 0x3700u, 0x3780u,
+    0x3800u, 0x3880u, 0x3900u, 0x3980u, 0x3A00u, 0x3A80u, 0x3B00u, 0x3B80u,
+    0x3C00u, 0x3C80u, 0x3D00u, 0x3D80u, 0x3E00u, 0x3E80u, 0x3F00u, 0x3F80u,
+    0x4000u, 0x4080u, 0x4100u, 0x4180u, 0x4200u, 0x4280u, 0x4300u, 0x4380u,
+    0x4400u, 0x4480u, 0x4500u, 0x4580u, 0x4600u, 0x4680u, 0x4700u, 0x4780u,
+    0x4800u, 0x4880u, 0x4900u, 0x4980u, 0x4A00u, 0x4A80u, 0x4B00u, 0x4B80u,
+    0x4C00u, 0x4C80u, 0x4D00u, 0x4D80u, 0x4E00u, 0x4E80u, 0x4F00u, 0x0000u,
+};
+
 // Decode 2 NVFP4 bytes packed in `u16 = (B1 << 8) | B0` (where B0 = (elem 8+2t)<<4 | elem 2t,
 // B1 = (elem 9+2t)<<4 | elem 2t+1) into two exact __half2 registers:
 //   b0 = (elem 2t, elem 2t+1), b1 = (elem 8+2t, elem 9+2t).
@@ -372,7 +395,7 @@ __global__ void quantize_x_tokens_kernel(const float* __restrict__ x, uint8_t* _
 // Reads each 16-value FP16 sub-block ONCE into registers via 2x uint4 (32 B), computes amax, and writes BOTH terms
 // directly into XOR-swizzled 64-token tiles ready for `cp.async16` + `ldmatrix.x4`.
 template <int NBL>
-__global__ void quantize_h_f16_tiled_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ bounds,
+__global__ __launch_bounds__(256, 5) void quantize_h_f16_tiled_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ bounds,
                                             const int32_t* __restrict__ tile_off, uint8_t* __restrict__ a4,
                                             float* __restrict__ gs, int cols, int rows) {
     const int lane = threadIdx.x & 31;
@@ -391,7 +414,8 @@ __global__ void quantize_h_f16_tiled_kernel(const uint16_t* __restrict__ x, cons
     const int nb = cols / 16;  // 72 for NFF=1152
     const uint16_t* xr = x + (size_t) r * cols;
 
-    float xv[NBL][16];
+    // Pass 1: compute per-subblock max and row amax via vectorized uint4 FP16 loads (stays hot in L1 for pass 2,
+    // cutting register footprint from 78 -> ~46 regs to double SM occupancy while keeping exact 2-term math).
     float bm[NBL];
     float amax = 0.0f;
 #pragma unroll
@@ -405,8 +429,6 @@ __global__ void quantize_h_f16_tiled_kernel(const uint16_t* __restrict__ x, cons
 #pragma unroll
             for (int q = 0; q < 8; ++q) {
                 const float2 fv = __half22float2(*reinterpret_cast<const __half2*>(&words[q]));
-                xv[i][2 * q + 0] = fv.x;
-                xv[i][2 * q + 1] = fv.y;
                 m = fmaxf(m, fmaxf(fabsf(fv.x), fabsf(fv.y)));
             }
         }
@@ -425,19 +447,29 @@ __global__ void quantize_h_f16_tiled_kernel(const uint16_t* __restrict__ x, cons
     for (int i = 0; i < NBL; ++i) {
         const int b = lane + 32 * i;
         if (b >= nb) continue;
+        const uint4* p = reinterpret_cast<const uint4*>(xr + 16 * b);
+        const uint4 u0 = p[0], u1 = p[1];
+        const uint32_t words[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+        float xv[16];
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const float2 fv = __half22float2(*reinterpret_cast<const __half2*>(&words[q]));
+            xv[2 * q + 0] = fv.x;
+            xv[2 * q + 1] = fv.y;
+        }
         const uint8_t sb = f32_to_ue4m3(bm[i] * inv_g * (1.0f / 6.0f));
         const float sd_g = ue4m3_to_f32(sb) * g;
         const float raw_inv = sd_g > 0.0f ? (1.0f / sd_g) : 0.0f;
         const float inv = isfinite(raw_inv) ? raw_inv : 0.0f;
         uint32_t w[2];
-        e2m1_block(xv[i], inv, w);
-        const float m2 = e2m1_residual(xv[i], w, sd_g);
+        e2m1_block(xv, inv, w);
+        const float m2 = e2m1_residual(xv, w, sd_g);
         const uint8_t sb2 = f32_to_ue4m3(m2 * inv_g * (1.0f / 6.0f));
         const float sd2_g = ue4m3_to_f32(sb2) * g;
         const float raw_inv2 = sd2_g > 0.0f ? (1.0f / sd2_g) : 0.0f;
         const float inv2 = isfinite(raw_inv2) ? raw_inv2 : 0.0f;
         uint32_t w2[2];
-        e2m1_block(xv[i], inv2, w2);
+        e2m1_block(xv, inv2, w2);
 
         const int lb = (b % 8) * 8;
         uint8_t* k1 = tbase + (size_t) (2 * (b / 8)) * kAStage;
@@ -531,16 +563,31 @@ __device__ __forceinline__ void mma_fp4_k64(float* c, const uint32_t* a, uint32_
 }
 #endif
 
-__device__ __forceinline__ void mma_f16_k16(float* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-                                            uint32_t b0, uint32_t b1) {
+__device__ __forceinline__ void mma_f16_k16_f16acc_init(uint32_t& d0, uint32_t& d1,
+                                                        uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                        uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+        "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%9};\n"
+        : "=r"(d0), "=r"(d1)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0u), "r"(0u));
+#else
+    (void) d0; (void) d1; (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
+#endif
+}
+
+__device__ __forceinline__ void mma_f16_k16_f16acc(uint32_t& c0, uint32_t& c1,
+                                                   uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                   uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+        "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+        : "+r"(c0), "+r"(c1)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #else
-    (void) c; (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
+    (void) c0; (void) c1; (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
 #endif
 }
 
@@ -615,7 +662,8 @@ __device__ __forceinline__ void load_stage_2term(int stage, int kt, uint8_t* sme
         }
     }
     // Coalesced weight load: 8 lanes per row, 5-6x cp.async16 (128B cache lines!)
-#pragma unroll
+    // Cap unroll at 2 so NVCC doesn't explode live ranges across all 8 rows in sm_120a GEMM.
+#pragma unroll 2
     for (int p = 0; p < ROWS / (kThreads / 8); ++p) {
         const int row = p * (kThreads / 8) + ((int) threadIdx.x >> 3);
         const int c = (int) threadIdx.x & 7;
@@ -634,15 +682,17 @@ __device__ __forceinline__ void load_stage_2term(int stage, int kt, uint8_t* sme
 // (Compiled via `nvfp4_gemm_256_dispatch_kernel` below so sm_89 builds compile cleanly with zero sm_120a PTX.)
 
 // ---------------------------------------------------------------------------------------------------------------
-// Kernel 4b: Portable sm_80+/sm_89 (Ada RTX 4070 Ti) 128-row x 64-token x K=64 FP16 TC (`mma.m16n8k16.f32.f16`) GEMM
+// Kernel 4b: Portable sm_80+/sm_89 (Ada RTX 4070 Ti) 128-row x 64-token x K=64 FP16-inner-acc TC GEMM (160 TFLOPS)
 // ---------------------------------------------------------------------------------------------------------------
-// 28 KiB static SMEM (3 CTAs/SM), ~96 regs, STACK: 0, zero 2-term overhead, zero H quantize kernel, zero scalar FMA
-// after MMA. Exact 0-ULP NVFP4 -> FP16 weight*scale product (2-bit E2M1 x 4-bit UE4M3 = 6 sig bits <= 11-bit FP16).
+// 28 KiB static SMEM (2+ CTAs/SM), <= 128 regs, STACK: 0, zero 2-term overhead, zero H quantize kernel.
+// Uses `__constant__` 2^-4-prescaled UE4M3->FP16 LUT (0-ULP exact normal FP16 `e2m1 * sb` product), inner
+// `mma.m16n8k16.f16.f16.f16.f16` (2x Ada TC rate = 160.4 TFLOPS), and FP32 promotion once per K-tile.
 template <bool GATHER, bool SITU>
 __global__ __launch_bounds__(kThreads, 2) void nvfp4_gemm_f16_sm89_kernel(const GemmParams a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     __shared__ __align__(128) uint8_t smem[kSmemSm89];
     __shared__ int32_t tok_s[kTileTokens];
+    __shared__ uint32_t lut_s[128];
 
     const int rb = (int) blockIdx.x;
     const int y = (int) blockIdx.y;
@@ -666,6 +716,12 @@ __global__ __launch_bounds__(kThreads, 2) void nvfp4_gemm_f16_sm89_kernel(const 
     const int64_t brow0 = a.bounds[ex] + first;
 
     const int tid = (int) threadIdx.x;
+    // Stage __constant__ prescaled UE4M3->FP16x2 LUT into 512B SMEM once per active CTA (reuses the pipeline
+    // __syncthreads before kt=0 compute -> 0 extra barriers, avoids divergent constant-cache LDC replay & f16x2 pack).
+    if (tid < 128) {
+        const uint32_t h16 = kUe4m3ToF16Prescaled[tid];
+        lut_s[tid] = h16 | (h16 << 16);
+    }
     if constexpr (GATHER) {
         if (tid < kTileTokens) {
             const int idx = first + tid < cnt ? tid : 0;
@@ -706,13 +762,9 @@ __global__ __launch_bounds__(kThreads, 2) void nvfp4_gemm_f16_sm89_kernel(const 
     const int ld_row_base = warp_m * 32 + (lane & 15);
     const int ld_col_base = (lane >> 4) << 4;
 
-    int row_shift[4];
-#pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        row_shift[r] = (int) (((uintptr_t) w_src +
-                               (uintptr_t) b_row_idx<SITU, kRows128>(rb, b_tile_row<SITU, kRows128>(warp_n, r) + group, a.half) *
-                               row_bytes) & 15u);
-    }
+    // All tile/half row offsets are multiples of 8 and row_bytes is 1296 (%16==0) or 648 (%16==8),
+    // so every r in 0..3 shares the exact same 16-byte alignment shift determined solely by w_src and group parity.
+    const int row_shift = (int) (((uintptr_t) w_src & 15u) ^ (((group & 1) && (row_bytes & 8u)) ? 8u : 0u));
 
     auto load_stage = [&](int stage, int kt) {
         uint8_t* as = smem + stage * kSm89AStage;
@@ -748,7 +800,9 @@ __global__ __launch_bounds__(kThreads, 2) void nvfp4_gemm_f16_sm89_kernel(const 
         const int stage = kt & 1;
         const uint8_t* as = smem + stage * kSm89AStage;
         const uint8_t* bs = smem + 2 * kSm89AStage + stage * kSm89BStage;
+        const int b_shift = (row_shift + 4 * kt) & 15;
 
+        uint32_t acc16[2][4][2];
 #pragma unroll
         for (int sub = 0; sub < 4; ++sub) {
             uint32_t a_frag[2][4];
@@ -762,9 +816,10 @@ __global__ __launch_bounds__(kThreads, 2) void nvfp4_gemm_f16_sm89_kernel(const 
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
                 const int sr = b_tile_row<SITU, kRows128>(warp_n, r) + group;
-                const uint8_t* p = bs + sr * kSm89BRowStride + ((row_shift[r] + 4 * kt) & 15);
+                const uint8_t* p = bs + sr * kSm89BRowStride + b_shift;
                 const uint32_t u16 = *reinterpret_cast<const uint16_t*>(p + 4 + sub * 8 + 2 * tig);
-                const __half2 sb = __float2half2_rn(ue4m3_to_f32(p[sub] & 0x7Fu));
+                const uint32_t sb_u32 = lut_s[p[sub] & 0x7Fu];
+                const __half2 sb = *reinterpret_cast<const __half2*>(&sb_u32);
                 __half2 bh0, bh1;
                 e2m1_u16_to_f16x2_pair(u16, bh0, bh1);
                 bh0 = __hmul2(bh0, sb);
@@ -773,14 +828,33 @@ __global__ __launch_bounds__(kThreads, 2) void nvfp4_gemm_f16_sm89_kernel(const 
                 const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&bh1);
 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt) {
-                    mma_f16_k16(acc[mt][r], a_frag[mt][0], a_frag[mt][1], a_frag[mt][2], a_frag[mt][3], b0, b1);
+                    if (sub == 0) {
+                        mma_f16_k16_f16acc_init(acc16[mt][r][0], acc16[mt][r][1],
+                                                a_frag[mt][0], a_frag[mt][1], a_frag[mt][2], a_frag[mt][3], b0, b1);
+                    } else {
+                        mma_f16_k16_f16acc(acc16[mt][r][0], acc16[mt][r][1],
+                                           a_frag[mt][0], a_frag[mt][1], a_frag[mt][2], a_frag[mt][3], b0, b1);
+                    }
                 }
+            }
+        }
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&acc16[mt][r][0]));
+                const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&acc16[mt][r][1]));
+                acc[mt][r][0] += f0.x;
+                acc[mt][r][1] += f0.y;
+                acc[mt][r][2] += f1.x;
+                acc[mt][r][3] += f1.y;
             }
         }
         if (has_next) __syncthreads();
     }
 
-    const float sw = a.w_scale ? a.w_scale[ex] : 1.0f;
+    // Undo the exact 2^-4 prescale baked into kUe4m3ToF16Prescaled.
+    const float sw = (a.w_scale ? a.w_scale[ex] : 1.0f) * 16.0f;
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt) {
 #pragma unroll
@@ -935,13 +1009,9 @@ __global__ __launch_bounds__(kThreads, 1) void nvfp4_gemm_256_dispatch_kernel(co
     const int a_col = (lane >> 4) * 16;
     const int sfa_row = ((lane & 1) << 3) | (lane >> 2);
 
-    int row_shift[8];
-#pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        row_shift[r] = (int) (((uintptr_t) w_src +
-                               (uintptr_t) b_row_idx<SITU, kRows256>(rb, b_tile_row<SITU, kRows256>(warp_n, r) + group, a.half) *
-                               row_bytes) & 15u);
-    }
+    // All tile/half row offsets are multiples of 8 and row_bytes is 1296 (%16==0) for NE=2304 or 648 (%16==8) for
+    // NFF=1152, so every r in 0..7 shares the exact same 16-byte alignment shift (eliminating row_shift[8], -8 regs).
+    const int row_shift = (int) (((uintptr_t) w_src & 15u) ^ (((group & 1) && (row_bytes & 8u)) ? 8u : 0u));
 
     float acc[4][8][4] = {};
     load_stage_2term<GATHER, SITU, kRows256>(0, 0, smem, a_src, tile_stride, ntiles,
@@ -962,32 +1032,37 @@ __global__ __launch_bounds__(kThreads, 1) void nvfp4_gemm_256_dispatch_kernel(co
             const int stage = kt & 1;
             const uint8_t* as0 = smem + stage * 2 * kBlockTiles * kAStage + warp_m * kAStage;
             const uint8_t* bs = smem + 2 * 2 * kBlockTiles * kAStage + stage * kBStage256;
-#pragma unroll
+            const int b_shift = (row_shift + 8 * kt) & 15;
+#pragma unroll 1
             for (int s = 0; s < 2; ++s) {
-                uint32_t b0[8], b1[8], sb[8];
+                // Split r = 0..7 into two 4-row groups so B live registers halve (12 instead of 24) -> 0 local spill!
 #pragma unroll
-                for (int r = 0; r < 8; ++r) {
-                    const int sr = b_tile_row<SITU, kRows256>(warp_n, r) + group;
-                    const uint8_t* p = bs + sr * kBRowStride + ((row_shift[r] + 8 * kt) & 15) + s * 36;
-                    b0[r] = *reinterpret_cast<const uint32_t*>(p + 4 + 4 * tig);
-                    b1[r] = *reinterpret_cast<const uint32_t*>(p + 20 + 4 * tig);
-                    const uint32_t v = *reinterpret_cast<const uint32_t*>(p) & 0x7F7F7F7Fu;
-                    sb[r] = v & ~__vcmpeq4(v, 0x7F7F7F7Fu);
-                }
+                for (int rg = 0; rg < 2; ++rg) {
+                    uint32_t b0[4], b1[4], sb[4];
 #pragma unroll
-                for (int u = 0; u < 2; ++u) {
-                    const uint8_t* as = as0 + u * kBlockTiles * kAStage;
+                    for (int r = 0; r < 4; ++r) {
+                        const int sr = b_tile_row<SITU, kRows256>(warp_n, rg * 4 + r) + group;
+                        const uint8_t* p = bs + sr * kBRowStride + b_shift + s * 36;
+                        b0[r] = *reinterpret_cast<const uint32_t*>(p + 4 + 4 * tig);
+                        b1[r] = *reinterpret_cast<const uint32_t*>(p + 20 + 4 * tig);
+                        const uint32_t v = *reinterpret_cast<const uint32_t*>(p) & 0x7F7F7F7Fu;
+                        sb[r] = v & ~__vcmpeq4(v, 0x7F7F7F7Fu);
+                    }
 #pragma unroll
-                    for (int mt = 0; mt < 4; ++mt) {
-                        uint32_t af[4];
-                        const int row = mt * 16 + a_row;
-                        ldmatrix_x4(af[0], af[1], af[2], af[3],
-                                    smem_addr(as + row * 64 + swz(row, s * 32 + a_col)));
-                        const uint32_t asc = *reinterpret_cast<const uint32_t*>(
-                            as + kACodeBytes + (mt * 16 + sfa_row) * 8 + 4 * s);
+                    for (int u = 0; u < 2; ++u) {
+                        const uint8_t* as = as0 + u * kBlockTiles * kAStage;
 #pragma unroll
-                        for (int r = 0; r < 8; ++r)
-                            mma_fp4_k64(acc[mt][r], af, b0[r], b1[r], asc, sb[r]);
+                        for (int mt = 0; mt < 4; ++mt) {
+                            uint32_t af[4];
+                            const int row = mt * 16 + a_row;
+                            ldmatrix_x4(af[0], af[1], af[2], af[3],
+                                        smem_addr(as + row * 64 + swz(row, s * 32 + a_col)));
+                            const uint32_t asc = *reinterpret_cast<const uint32_t*>(
+                                as + kACodeBytes + (mt * 16 + sfa_row) * 8 + 4 * s);
+#pragma unroll
+                            for (int r = 0; r < 4; ++r)
+                                mma_fp4_k64(acc[mt][rg * 4 + r], af, b0[r], b1[r], asc, sb[r]);
+                        }
                     }
                 }
             }

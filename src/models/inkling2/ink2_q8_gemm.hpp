@@ -24,12 +24,17 @@ size_t act_bytes(int T, int K);
 /// Quantize FP32 `x[T][K]` (`K % 128 == 0`) into block-32 Q8 activation planes inside `act_buf`.
 void quantize_act(const float* x, void* act_buf, int T, int K, void* stream);
 
+/// Fused RMSNorm + block-32 Q8 activation quantize (`x[ncols][K]` -> `q8_out` in `act_bytes(ncols, K)` layout).
+/// Applies `y[t][k] = x[t][k] * (1 / sqrt(mean(x[t]^2) + eps)) * (w ? w[k] : 1)` then quantizes into `q8_out`.
+/// Requires `K % 32 == 0` (and `x`, `w` 16B-aligned). Accepts `cudaStream_t` or `void*` for `stream`.
+void rmsnorm_quantize_q8_act(const float* x, const float* w, float eps, void* q8_out, int ncols, int K, void* stream);
+
 /// Compute `Y_seg[t][r - seg.row0] = dot(X[t], W_q8_0[r])` directly on INT8 Tensor Cores (`m16n8k32.s8`).
 /// Requires `K % 256 == 0` (so every Q8_0 weight row is 16-byte aligned: `NE=2304`, `3072`) and `w_q8` 16B-aligned.
 void gemm_q8_0_multi(const void* w_q8, const void* act_buf, int T, int N, int K,
                      const OutSeg* segs, int n_segs, void* stream);
 
-/// Pre-load CUDA module and configure 128x128 dynamic SMEM attribute at model open.
+/// Pre-load CUDA module and query kernel attributes at model open.
 void warmup();
 
 /// Single-output convenience wrapper.

@@ -44,6 +44,9 @@
 #include <cstddef>
 #include <cstdint>
 
+struct CUstream_st;
+typedef struct CUstream_st* cudaStream_t;
+
 namespace strata::ink2gpu {
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -529,5 +532,41 @@ void moe_down_q8_grouped_finish(const void* dn_w, size_t dn_stride, const uint8_
                                 const float* ffn_postconv, const float* hm, const int* filled_m,
                                 const float* ffn_inp, float* out_cur, float* vhist_moe,
                                 int ncols, void* stream);
+
+// ---------------------------------------------------------------------------------------------------------------
+// Stage 2 Prefill Glue Kernels (sm_80+ portable, 0-ULP bit-exact with unfused equivalents, STACK: 0).
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Fused static causal conv + optional residual add + conv-history update in 1 launch.
+/// Equivalent to `conv_static_nd` + optional `out += resid` + `hist_push_n`.
+/// Safe for `resid == nullptr` or non-null, `in != out`, `out != hist`, and any `n_cols >= 1` (including `n_cols < n_conv`).
+void conv_static_resid_hist_n(const float* in, const float* w, const float* resid,
+                              float* out, float* hist, int n_cols, int dim, int n_conv,
+                              cudaStream_t s);
+/// Overload that also respects & advances the device `filled_d` counter (for callers whose decode reads `filled_d`).
+void conv_static_resid_hist_n(const float* in, const float* w, const float* resid,
+                              float* out, float* hist, int* filled_d, int n_cols, int dim, int n_conv,
+                              cudaStream_t s);
+
+/// Fused `sigmoid_mul(attn, gate)` + `q8pf::quantize_act` directly into block-32 Q8 activation buffer `q8_out`.
+/// Matches `ink2_q8_gemm.cu`'s exact `codes` + `align256`-offset `scales` layout and quantization formula bit-for-bit.
+void sigmoid_mul_quantize_q8_act(const float* attn, const float* gate,
+                                 void* q8_out, int ncols, int dim, cudaStream_t s);
+
+/// Fused L2-clip on Q and R + optional full-attention `tau_scale` (`tau_alpha != 0.0f`) in 1 launch.
+void l2clip_qr_tau_n(float* q, float* r, float q_clip, float r_clip,
+                     int ncols, int n_heads, int hd, int rel_len,
+                     int64_t pos0, float tau_alpha, float tau_floor, cudaStream_t s);
+/// Overload accepting optional per-channel learned pre-clip scale weights (`b.qclip.f()`, `b.relclip.f()`).
+void l2clip_qr_tau_n(float* q, float* r, const float* q_scale, const float* r_scale,
+                     float q_clip, float r_clip,
+                     int ncols, int n_heads, int hd, int rel_len,
+                     int64_t pos0, float tau_alpha, float tau_floor, cudaStream_t s);
+
+/// Vectorized Q8_0 KV store for BOTH K and V in 1 launch (`grid=(ncols, 2)`, 256 threads, 100% active).
+/// Writes exact 34-byte GGML `block_q8_0` rows (bit-for-bit identical to `kv_store_kernel<KV_MODE_Q8>`).
+void kv_store_q8_vec(const float* k_in, const float* v_in,
+                     void* k_dst, void* v_dst, int ncols, int kv_dim,
+                     int64_t pos0, int64_t cap, bool ring, cudaStream_t s);
 
 }  // namespace strata::ink2gpu

@@ -89,16 +89,21 @@ int env_int(const char* name, int dflt) {
     return (v && *v) ? std::atoi(v) : dflt;
 }
 
-/// The prompt path's tile bytes: the BF16 weight tile, the BF16 activation tile, the FP32 product, the grouped MoE's
-/// BF16 Situ tile, the workspace.  At the default 512-column chunk that is 14.2 + 4.7 + 6.3 + 1.1 + 32 = 58.3 MiB, and
-/// it is held out of the expert budget.
-int64_t prefill_tile_bytes(int max_cols) {
+/// Stage 2 Prefill tile allocation plan (shared between `place_experts` budget reservation and `prefill_tiles_alloc`).
+struct TileLayoutCfg {
+    int64_t w_elems = kPfWElems;    ///< uint16 elements for `pf_w`
+    int64_t x_elems = 0;            ///< uint16 elements for `pf_x`
+    bool alloc_yh = true;           ///< allocate `pf_y` and `pf_h` (only needed for BF16 `moe_grouped`)
+};
+
+/// The prompt path's tile bytes: weight tile, activation tile, optional BF16 MoE tiles (`pf_y`/`pf_h`), and cuBLAS/fp4pf workspace.
+int64_t prefill_tile_bytes(int max_cols, const TileLayoutCfg& cfg) {
     const int64_t c = std::max(1, max_cols);
-    return kPfWElems * 2                       // pf_w
-           + c * kPfMaxK * 2                   // pf_x
-           + c * kPfMaxRows * 4                // pf_y
-           + c * NFF * 2                       // pf_h
-           + kPfWsBytes;
+    return cfg.w_elems * 2                                      // pf_w
+           + cfg.x_elems * 2                                    // pf_x
+           + (cfg.alloc_yh ? c * kPfMaxRows * 4 : 0)            // pf_y
+           + (cfg.alloc_yh ? c * NFF * 2 : 0)                   // pf_h
+           + kPfWsBytes;                                        // pf_ws
 }
 
 /// MR-7c P7a Part 2b: the fused MMQ prefill's scratch, at `max_cols` (the same expression `mmq_open` allocates).
@@ -271,6 +276,7 @@ struct Work {
     float* msg;
     float* msg_in;
     float* xi;
+    float* ctrl_scratch; ///< non-null under compact layout: 1*NE*c scratch for fused decode/verify control_bf16_fused
     float* proj;
     float* proj2;
     float* attn;      ///< attention-only set: aliased
@@ -283,13 +289,13 @@ struct Work {
     float* dyn;       ///< attention-only set: aliased
     float* sink;      ///< attention-only set: aliased
     float* wo;        ///< attention-only set: aliased
-    float* post;      ///< attention-only set: aliased
+    float* post;      ///< attention-only set: aliased (== ffn_inp when !no_alias)
     float* ffn_inp;   ///< FFN/MoE-only set: aliased
     float* cur2;      ///< FFN/MoE-only set: aliased
     float* router;    ///< FFN/MoE-only set: aliased
     float* moe;       ///< FFN/MoE-only set: aliased
-    float* ffn_out;   ///< FFN/MoE-only set: aliased
-    float* res;       ///< FFN/MoE-only set: aliased
+    float* ffn_out;   ///< FFN/MoE-only set: aliased (== cur2 when !no_alias)
+    float* res;       ///< FFN/MoE-only set: aliased (== parts when !no_alias)
     float* cat;
     float* g64;
     float* gain;
@@ -302,108 +308,167 @@ struct Work {
     float* logits;
 };
 
-/// floats of the attention-only set at `c` columns (the alias region's first half)
-///
-/// **Only buffers the FFN phase provably no longer reads.**  `tmp`, `cat`, `g64`, `gain` and `forget` are NOT here even
-/// though the attention phase is what mainly uses them: `control_into` runs again for the FFN's own control block
-/// (`j = 3`) and touches all five, so they must not share bytes with `ffn_inp`/`cur2`/`router`/`parts`/`moe`.  Putting
-/// them in the aliased half is exactly the bug a first version had (the FFN's control block wrote `tmp` over the live
-/// `cur2`, a KL of 4e-5 on the logits that the aliasing gate caught).
-int attn_only_floats(int c) {
-    return 2 * 3072 * c                   // proj, proj2
-           + 2 * (NHEADS * HD) * c        // attn, gate
-           + 4 * KVROW * c                // k, v, xk, xv
-           + (NHEADS * RELLEN) * c        // r
-           + (NCONV * NKVH) * c           // dyn
-           + NHEADS * c                   // sink
-           + NE * c                       // wo
-           + NE * c;                      // post
-}
-int moe_only_base_floats(int c) {
-    return 5 * NE * c                     // ffn_inp, cur2, moe, ffn_out, res
-           + NEXP * c;                    // router
-}
-int moe_only_floats(int c) {
-    return moe_only_base_floats(c)
-           + TOPK * NE * c;               // parts: lives at the tail of FFN/MoE region (saves ~38 MiB at c=1024!)
-}
-/// the workspace one application needs
-int work_floats(int c) {
-    const bool no_alias = std::getenv("STRATA_INK2_NO_WORK_ALIAS") != nullptr;
-    return 5 * NE * c                 // cur, inp_sa, inputs (3 columns)
-           + 3 * NE * c               // xi
-           + 4 * NE * c               // msg (msg_in is msg + 3*NE*c: no separate buffer)
-           + (no_alias ? 4 * NE * c : 0) // cat/gain/forget alias inside `parts` (dead during control_into!)
-           + 64 * c                   // g64
-           + NE * c                   // tmp (the FFN control block's, also never aliased)
-           + 4 * NE                     // q4
-           + 2 * TOPK * c             // ids, weights
-           + N_VOCAB_UNPADDED + 256   // logits
-           + (no_alias ? (attn_only_floats(c) + moe_only_floats(c))
-                       : std::max(attn_only_floats(c), moe_only_floats(c)));
+/// Single source of truth for workspace compaction (shared by `place_experts` budget & `ensure_work`/`split_work`).
+struct WorkLayoutCfg {
+    bool no_alias = false;      ///< STRATA_INK2_NO_WORK_ALIAS=1 (un-aliased oracle)
+    bool compact_ctrl = false;  ///< fused_decode && !dump_enabled() && !no_alias (`control_into` unreachable)
+    int parts_mode = 0;         ///< 0 = FP32 (8*NE*c), 1 = sm_120a FP16 (4*NE*c), 2 = sm_89 FP16+H (6*NE*c)
+};
+
+size_t parts_floats(int c, const WorkLayoutCfg& cfg) {
+    if (cfg.no_alias || cfg.parts_mode == 0 || c < kPfMoeCols) {
+        return (size_t) TOPK * (size_t) NE * (size_t) c;                  // 8 * NE * c (FP32)
+    }
+    if (cfg.parts_mode == 1) {
+        // sm_120a: fp4pf writes non-overlapping h_f16 [n_jobs][NFF] and parts_f16 [n_jobs][NE] uint16 = 4*NE*c floats.
+        // Also >= 8 * TOPK * NE for c >= 16 (and >= 4*NE*c for cat/gain/forget if ever touched).
+        return std::max<size_t>((size_t) 8 * TOPK * NE, (size_t) (TOPK / 2) * (size_t) NE * (size_t) c);
+    }
+    // sm_89 (parts_mode == 2): parts_f16 [n_jobs][NE] + h_f16_hi [n_jobs][NFF] uint16 = 6*NE*c floats.
+    return (size_t) (TOPK / 2) * (size_t) (NE + NFF) * (size_t) c;
 }
 
-Work split_work(float* base, int c) {
-    const bool no_alias = std::getenv("STRATA_INK2_NO_WORK_ALIAS") != nullptr;
+/// floats of the attention-only set at `c` columns (the alias region's first half)
+size_t attn_only_floats(int c, const WorkLayoutCfg& cfg) {
+    return (size_t) c * (
+        (size_t) 3072                         // proj (Q)
+        + (size_t) (NHEADS * RELLEN)          // proj2 (R: 384, shrunk from 3072)
+        + (size_t) (NHEADS * HD)              // attn (3072)
+        + (size_t) (NHEADS * HD)              // gate (3072)
+        + (size_t) 4 * KVROW                  // k, v, xk, xv (4096)
+        + (size_t) (NCONV * NKVH)             // r (verify dyn_v: 32, shrunk from 384)
+        + (size_t) (NCONV * NKVH)             // dyn (dyn_k: 32)
+        + (size_t) NHEADS                     // sink (24)
+        + (size_t) NE                         // wo (2304)
+        + (cfg.no_alias ? (size_t) NE : 0u)   // post (aliases ffn_inp when !no_alias)
+    );
+}
+size_t moe_only_base_floats(int c, const WorkLayoutCfg& cfg) {
+    // ffn_inp, cur2, moe (+ ffn_out, res only when no_alias; else ffn_out==cur2, res==parts) + router
+    return (size_t) c * ((cfg.no_alias ? 5u : 3u) * (size_t) NE + (size_t) NEXP);
+}
+size_t moe_only_floats(int c, const WorkLayoutCfg& cfg) {
+    return moe_only_base_floats(c, cfg) + parts_floats(c, cfg);
+}
+/// the workspace one application needs (in floats)
+size_t work_floats(int c, const WorkLayoutCfg& cfg) {
+    const size_t cu = (size_t) c;
+    const size_t alias_len = cfg.no_alias
+        ? (attn_only_floats(c, cfg) + moe_only_floats(c, cfg))
+        : std::max(attn_only_floats(c, cfg), moe_only_floats(c, cfg));
+    // Persistent (non-aliased) NE-wide slabs:
+    //   no_alias:     cur(1) + inp_sa(1) + inputs(3) + xi(3) + msg(4) + cat/gain/forget(4) + tmp(1) = 17*NE*c
+    //   !compact_ctrl:cur(1) + inputs(3) + xi(3) + msg(4)                                           = 11*NE*c
+    //   compact_ctrl: cur(1) + msg[3](1)  [inputs/xi at alias+0, msg[0..2] at alias tail!]          =  2*NE*c
+    const size_t ne_slabs = cfg.no_alias ? 17u : (cfg.compact_ctrl ? 2u : 11u);
+    return ne_slabs * (size_t) NE * cu
+           + (size_t) 64 * cu                    // g64
+           + (size_t) 4 * NE                     // q4
+           + (size_t) 2 * TOPK * cu              // ids, weights
+           + (size_t) (N_VOCAB_UNPADDED + 256)   // logits
+           + alias_len;
+}
+
+Work split_work(float* base, int c, const WorkLayoutCfg& cfg) {
+    const size_t cu = (size_t) c;
     Work w{};
-    auto take = [&](int count) {
+    auto take = [&](size_t count) {
         float* p = base;
         base += count;
         return p;
     };
-    w.cur = take(NE * c);
-    w.inp_sa = take(NE * c);
-    w.inputs = take(3 * NE * c);
-    w.msg = take(4 * NE * c);
-    w.msg_in = w.msg + (size_t) 3 * NE * c;
-    w.xi = take(3 * NE * c);
+    w.cur = take((size_t) NE * cu);
+    w.inp_sa = cfg.no_alias ? take((size_t) NE * cu) : w.cur;
+    if (!cfg.compact_ctrl) {
+        w.inputs = take((size_t) 3 * NE * cu);
+        w.msg = take((size_t) 4 * NE * cu);
+        w.msg_in = w.msg + (size_t) 3 * NE * cu;
+        w.xi = take((size_t) 3 * NE * cu);
+    }
     // ---- the alias region: attention-only vs FFN/MoE-only (including `parts` at the FFN tail) ----
     float* alias = base;
-    const size_t alias_len = no_alias ? (size_t) (attn_only_floats(c) + moe_only_floats(c))
-                                      : (size_t) std::max(attn_only_floats(c), moe_only_floats(c));
+    const size_t alias_len = cfg.no_alias
+        ? (attn_only_floats(c, cfg) + moe_only_floats(c, cfg))
+        : std::max(attn_only_floats(c, cfg), moe_only_floats(c, cfg));
     base += alias_len;
+    // Under `compact_ctrl` (`fused_decode && !dump_enabled() && !no_alias`):
+    //   - `w.k/v/attn/wo` occupy [0 .. 7424*c), NOT written until after `w.inputs`/`w.xi` are read.
+    //   - `w.proj..w.r` occupy [7424*c .. 16088*c), strictly disjoint from `w.inputs` [0 .. 6912*c).
+    //   - `w.msg[3]` (`msg3_slot`) sits immediately AFTER `alias` ([alias_len .. alias_len + 2304*c)), surviving
+    //     attention completely, while `w.msg[0..2]` sits at `[alias_len - 6912*c .. alias_len)` (start >= 9344*c,
+    //     strictly disjoint from `w.inputs` [0..6912*c) AND `w.ctrl_scratch` [6912*c..9216*c)!).
     float* a = alias;
-    w.proj = a;     a += 3072 * c;
-    w.proj2 = a;    a += 3072 * c;
-    w.attn = a;     a += NHEADS * HD * c;
-    w.gate = a;     a += NHEADS * HD * c;
-    w.k = a;        a += KVROW * c;
-    w.v = a;        a += KVROW * c;
-    w.xk = a;       a += KVROW * c;
-    w.xv = a;       a += KVROW * c;
-    w.r = a;        a += NHEADS * RELLEN * c;
-    w.dyn = a;      a += NCONV * NKVH * c;
-    w.sink = a;     a += NHEADS * c;
-    w.wo = a;       a += NE * c;
-    w.post = a;     a += NE * c;
-    // The FFN/MoE set starts over at `alias`, with `parts` at its tail (strictly disjoint from ffn_inp..res).
-    float* m = alias;
-    if (no_alias) m += attn_only_floats(c);
-    w.ffn_inp = m;  m += NE * c;
-    w.cur2 = m;     m += NE * c;
-    w.router = m;   m += NEXP * c;
-    w.moe = m;      m += NE * c;
-    w.ffn_out = m;  m += NE * c;
-    w.res = m;      m += NE * c;
-    w.parts = m;    m += TOPK * NE * c;
-    // ---- the rest ----
-    // `cat` (2*NE*c), `gain` (NE*c), `forget` (NE*c) are only live inside `control_into` (j=0..2 before attn,
-    // j=3 before router/moe_apply), when `w.parts` (8*NE*c) is completely dead -> alias inside `w.parts` (saves 36 MiB at c=1024!).
-    if (no_alias) {
-        w.cat = take(2 * NE * c);
-        w.gain = take(NE * c);
-        w.forget = take(NE * c);
+    if (cfg.compact_ctrl) {
+        w.k     = a; a += (size_t) KVROW * cu;            // [0      .. 1024*c)
+        w.v     = a; a += (size_t) KVROW * cu;            // [1024*c .. 2048*c)
+        w.attn  = a; a += (size_t) NHEADS * HD * cu;      // [2048*c .. 5120*c)
+        w.wo    = a; a += (size_t) NE * cu;               // [5120*c .. 7424*c)
+        w.proj  = a; a += (size_t) 3072 * cu;             // [7424*c .. 10496*c)
+        w.proj2 = a; a += (size_t) NHEADS * RELLEN * cu;  // [10496*c.. 10880*c)
+        w.gate  = a; a += (size_t) NHEADS * HD * cu;      // [10880*c.. 13952*c)
+        w.sink  = a; a += (size_t) NHEADS * cu;           // [13952*c.. 13976*c)
+        w.xk    = a; a += (size_t) KVROW * cu;            // [13976*c.. 15000*c)
+        w.xv    = a; a += (size_t) KVROW * cu;            // [15000*c.. 16024*c)
+        w.dyn   = a; a += (size_t) NCONV * NKVH * cu;     // [16024*c.. 16056*c)
+        w.r     = a; a += (size_t) NCONV * NKVH * cu;     // [16056*c.. 16088*c)
+        float* msg3 = take((size_t) NE * cu);
+        w.msg = msg3 - (size_t) 3 * NE * cu;
+        w.msg_in = msg3;
+        w.inputs = alias;
+        w.xi = alias;
+        w.ctrl_scratch = alias + (size_t) 3 * NE * cu;
     } else {
-        w.cat = w.parts;
-        w.gain = w.parts + (size_t) 2 * NE * c;
-        w.forget = w.parts + (size_t) 3 * NE * c;
+        w.proj  = a; a += (size_t) 3072 * cu;
+        w.proj2 = a; a += (size_t) NHEADS * RELLEN * cu;
+        w.attn  = a; a += (size_t) NHEADS * HD * cu;
+        w.gate  = a; a += (size_t) NHEADS * HD * cu;
+        w.k     = a; a += (size_t) KVROW * cu;
+        w.v     = a; a += (size_t) KVROW * cu;
+        w.xk    = a; a += (size_t) KVROW * cu;
+        w.xv    = a; a += (size_t) KVROW * cu;
+        w.r     = a; a += (size_t) NCONV * NKVH * cu;
+        w.dyn   = a; a += (size_t) NCONV * NKVH * cu;
+        w.sink  = a; a += (size_t) NHEADS * cu;
+        w.wo    = a; a += (size_t) NE * cu;
+        if (cfg.no_alias) {
+            w.post = a; a += (size_t) NE * cu;
+        }
+        w.ctrl_scratch = nullptr;
     }
-    w.g64 = take(64 * c);
-    w.tmp = take(NE * c);
-    w.q4 = take(4 * NE);
-    w.ids = (int32_t*) take(TOPK * c);
-    w.weights = take(TOPK * c);
-    w.logits = take(N_VOCAB_UNPADDED);
+    // The FFN/MoE set starts over at `alias`, with `parts` at its tail (strictly disjoint from ffn_inp..router).
+    float* m = alias;
+    if (cfg.no_alias) m += attn_only_floats(c, cfg);
+    w.ffn_inp = m; m += (size_t) NE * cu;
+    w.cur2    = m; m += (size_t) NE * cu;
+    w.moe     = m; m += (size_t) NE * cu;
+    if (cfg.no_alias) {
+        w.ffn_out = m; m += (size_t) NE * cu;
+        w.res     = m; m += (size_t) NE * cu;
+    }
+    w.router  = m; m += (size_t) NEXP * cu;
+    w.parts   = m; m += parts_floats(c, cfg);
+    if (!cfg.no_alias) {
+        w.post    = w.ffn_inp;  // disjoint from w.wo (starts at >= 5120*c > 2304*c)
+        w.ffn_out = w.cur2;     // cur2 is dead after moe_apply
+        w.res     = w.parts;    // parts is dead after moe_apply
+    }
+    // ---- the rest ----
+    if (cfg.no_alias) {
+        w.cat    = take((size_t) 2 * NE * cu);
+        w.gain   = take((size_t) NE * cu);
+        w.forget = take((size_t) NE * cu);
+        w.tmp    = take((size_t) NE * cu);
+    } else {
+        w.cat    = w.parts;
+        w.gain   = w.parts + (size_t) 2 * NE * cu;
+        w.forget = w.parts + (size_t) 3 * NE * cu;
+        w.tmp    = w.moe;       // moe is dead during control_into(j=3) and head_body/head_row
+    }
+    w.g64     = take((size_t) 64 * cu);
+    w.q4      = take((size_t) 4 * NE);
+    w.ids     = (int32_t*) take((size_t) TOPK * cu);
+    w.weights = take((size_t) TOPK * cu);
+    w.logits  = take((size_t) N_VOCAB_UNPADDED);
     return w;
 }
 
@@ -659,7 +724,7 @@ void dump_tensor_plain(const char* what, const float* p, int rows, int ncols, in
 /// device reads the host arena directly, so this is one launch and no host round trip.
 /// Gather the jobs' experts out of a pinned pair into a compact staging layout: one EXPERT's slice a job (the layer's
 /// tensor holds NEXP of them), so `stride` is the per-expert byte count, not the tensor's size.
-__global__ void moe_stage_jobs_kernel(const unsigned char* __restrict__ host_gu,
+[[maybe_unused]] __global__ void moe_stage_jobs_kernel(const unsigned char* __restrict__ host_gu,
                                       const unsigned char* __restrict__ host_dn, size_t gu_expert_bytes,
                                       size_t dn_expert_bytes, const float* __restrict__ s_gu,
                                       const float* __restrict__ s_dn, const ExpertJob* __restrict__ jobs, int n_jobs,
@@ -697,7 +762,7 @@ __global__ void moe_stage_jobs_kernel(const unsigned char* __restrict__ host_gu,
 }
 
 int g_dump_base = 0;
-int g_dump_nt = 0;
+[[maybe_unused]] int g_dump_nt = 0;
 
 
 
@@ -720,6 +785,8 @@ struct GpuModel::Impl {
 
     Dev d_work, d_bank, d_keep;
     Work work;
+    WorkLayoutCfg work_cfg{};
+    TileLayoutCfg tile_cfg{};
     int work_cols = 0;
     size_t bank_cols = 0;
     float* bank_buf[kMaxBank] = {};
@@ -793,6 +860,9 @@ struct GpuModel::Impl {
     bool moe_grouped_on = true;  ///< STRATA_INK2_MOE_NOGROUP=1: the per-job MoE path only (the grouped path's oracle)
     bool fp4_prefill_on = true;  ///< MR-7c P8 Step 3: 2-term NVFP4 grouped MoE prefill (STRATA_INK2_NO_FP4_PREFILL=1 off)
     bool fp4_prefill_f16 = false; ///< STRATA_INK2_FP4_PREFILL_F16=1: force portable sm_89 mma.f16 fallback
+    bool q8_gemm_on = true;      ///< Stage 2 Prefill: direct Q8_0 INT8 TC dense GEMM (STRATA_INK2_NO_Q8_GEMM=1 off)
+    bool all_exps_nvfp4 = false; ///< true when every layer's expert pair in the GGUF is NVFP4 (type 40)
+    bool all_dense_q8 = false;   ///< true when every layer has fused Q8_0 trunk and Q8_0 attn_output
     // MR-7b.2 P1a: the full-attention layers' tau, from the GGUF's own log_scale_floor / log_scale_alpha (the model
     // loader reads them, defaulting to 8192 / 0.1 only when the file carries neither).  Set once before any launch.
     int tau_floor = 8192;
@@ -948,7 +1018,8 @@ struct GpuModel::Impl {
         }
         staged_phys = -1;
     }
-    bool prefill_tiles_ok() const { return pf_w != nullptr && pf_x != nullptr && pf_y != nullptr; }
+    bool prefill_tiles_ok() const { return pf_w != nullptr && pf_x != nullptr; }
+    bool prefill_moe_tiles_ok() const { return pf_w != nullptr && pf_x != nullptr && pf_y != nullptr && pf_h != nullptr; }
 
     // -------------------------------------------------------------------------------------------------------------
     // MR-7c P7a: the decode's dense projection, on the dp4a dot when the weight type and width allow it.
@@ -1216,7 +1287,8 @@ bool GpuModel::Impl::gemm_rows(int ggml_type, const void* w, const float* x, flo
     if (!prefill_tiles_ok() || n_in <= 0 || n_out <= 0) return false;
     if (mmq_rows(ggml_type, w, x, y, n_in, n_out, ncols)) return true;
     if (n_in > kPfMaxK || n_out > kPfMaxRows || ncols > work_cols) return false;
-    if ((int64_t) n_out * n_in > kPfWElems) return false;
+    if ((int64_t) n_out * n_in > tile_cfg.w_elems) return false;
+    if ((int64_t) n_in * ncols > tile_cfg.x_elems) return false;
     // the weight tile is per chunk: dequantized again for every projection (vectorized for Q8_0 / F32).
     dequant_bf16_mat(ggml_type, w, n_out, n_in, nullptr, pf_w, stream);
     if (!reuse_x) cast_f32_to_bf16(x, pf_x, (int64_t) n_in * ncols, stream);
@@ -1849,13 +1921,51 @@ void GpuModel::Impl::place_experts() {
         state += 2 * (int64_t) (NCONV - 1) * NE * sizeof(float);
         state += 4 * (int64_t) sizeof(int);
     }
-    // the activation workspace: the work set, the depth bank and the keep buffer, at the widest chunk
-    const int64_t work = (int64_t) work_floats(max_cols) * (int64_t) sizeof(float);
+    // Inspect GGUF expert & dense quant types so workspace/tile compaction is exact before VRAM placement.
+    all_exps_nvfp4 = true;
+    for (int phys = 0; phys < NPHYS; ++phys) {
+        const strata::TensorInfo* tgu = gm->find("blk." + std::to_string(phys) + ".ffn_gate_up_exps.weight", nullptr);
+        const strata::TensorInfo* tdn = gm->find("blk." + std::to_string(phys) + ".ffn_down_exps.weight", nullptr);
+        if (tgu && tdn && (tgu->type != 40 || tdn->type != 40)) {
+            all_exps_nvfp4 = false;
+            break;
+        }
+    }
+    all_dense_q8 = true;
+    for (int phys = 0; phys < NPHYS; ++phys) {
+        if (!blocks[(size_t) phys].proj_fused || blocks[(size_t) phys].out.type != 8) {
+            all_dense_q8 = false;
+            break;
+        }
+    }
+    const bool no_alias = std::getenv("STRATA_INK2_NO_WORK_ALIAS") != nullptr;
+    const bool pinned_direct = std::getenv("STRATA_INK2_PINNED_DIRECT") != nullptr;
+    work_cfg.no_alias = no_alias;
+    work_cfg.compact_ctrl = !no_alias && fused_decode && !ink2::dump_enabled();
+    if (!no_alias && fp4_prefill_on && !gemv_prefill && all_exps_nvfp4 && moe_grouped_on && !pinned_direct) {
+        work_cfg.parts_mode = (!fp4_prefill_f16 && fp4pf::fp4_tc_available()) ? 1 : 2;
+    } else {
+        work_cfg.parts_mode = 0;
+    }
+    const bool need_bf16_moe = !all_exps_nvfp4 || !fp4_prefill_on || !moe_grouped_on || no_alias || pinned_direct;
+    const bool need_bf16_dense = !q8_gemm_on || !all_dense_q8 || !fused_decode || ink2::dump_enabled() || no_alias;
+    tile_cfg.w_elems = (need_bf16_moe || need_bf16_dense)
+                           ? kPfWElems
+                           : std::max<int64_t>((int64_t) NEXP * NE, (int64_t) 128 * 128);
+    {
+        const size_t c = (size_t) std::max(1, max_cols);
+        const size_t q8_act_b = q8pf::act_bytes((int) c, NHEADS * HD);
+        const size_t bf16_b = c * (size_t) (need_bf16_dense ? kPfMaxK : NE) * 2;
+        tile_cfg.x_elems = (int64_t) ((std::max(q8_act_b, bf16_b) + 1) / 2);
+    }
+    tile_cfg.alloc_yh = need_bf16_moe;
+
+    // the activation workspace: the work set, the depth bank and the keep buffer (`prelude`, `prev_bank`, `pass_out`)
+    const int64_t work = (int64_t) work_floats(max_cols, work_cfg) * (int64_t) sizeof(float);
     const int64_t bank = (int64_t) max_cols * NE * kMaxBank * (int64_t) sizeof(float);
-    const int64_t keep = (int64_t) 4 * max_cols * NE * (int64_t) sizeof(float);
-    // MR-7b.2 P1a: the prompt path's BF16 tiles and cuBLAS workspace, held back here so the placement never spends the
-    // VRAM they will need.  With STRATA_INK2_GEMV_PREFILL=1 nothing is allocated and nothing is held back.
-    const int64_t tiles = gemv_prefill ? 0 : prefill_tile_bytes(max_cols);
+    const int64_t keep = (int64_t) 3 * max_cols * NE * (int64_t) sizeof(float);
+    // MR-7b.2 P1a + Stage 2 Prefill: compact prompt tiles + cuBLAS/fp4pf workspace held back before expert placement.
+    const int64_t tiles = gemv_prefill ? 0 : prefill_tile_bytes(max_cols, tile_cfg);
     // MR-7c P7a Part 2b: the fused MMQ prefill's scratch is bought AFTER the experts are placed, so its bytes have to be
     // held back here too - otherwise the placement spends them and the chunk's first call is the out-of-VRAM one.
     const int64_t mmq_scratch = mmq_prefill ? mmq_scratch_bytes(max_cols, mmq_dense_on) : 0;
@@ -1877,6 +1987,13 @@ void GpuModel::Impl::place_experts() {
     if (!res.open(*gm, (size_t) budget, why)) {
         std::fprintf(stderr, "ink2gpu: expert placement failed: %s\n", why.c_str());
         std::exit(1);
+    }
+    // Defense-in-depth: if pinned layers exist but contiguous staging could not be allocated, fp4pf cannot stage
+    // pinned layers -> fall back to full FP32 `parts` and BF16 MoE tiles.
+    if (!res.pinned_layers().empty() && !res.staging_contiguous()) {
+        work_cfg.parts_mode = 0;
+        tile_cfg.alloc_yh = true;
+        tile_cfg.w_elems = kPfWElems;
     }
     std::fprintf(stderr, "ink2gpu: VRAM %lld MiB free, budget %lld MiB (reserve %lld + context %lld held back)\n",
                  (long long) (free_now >> 20), (long long) (budget >> 20), (long long) (reserve >> 20),
@@ -1975,16 +2092,16 @@ void GpuModel::Impl::place_experts() {
 /// MR-7b.2 P1a: the prompt path's persistent tiles and cuBLAS handle.  Allocated at open, after the experts are placed
 /// (the placement already took their size off the budget), and never freed or resized inside a step.
 bool GpuModel::Impl::prefill_tiles_alloc() {
-    pf_bytes = prefill_tile_bytes(max_cols);
+    pf_bytes = prefill_tile_bytes(max_cols, tile_cfg);
     pf_ws_bytes = (size_t) kPfWsBytes;
-    const size_t w_bytes = (size_t) kPfWElems * 2;
-    const size_t x_bytes = (size_t) max_cols * (size_t) kPfMaxK * 2;
-    const size_t y_bytes = (size_t) max_cols * (size_t) kPfMaxRows * 4;
-    const size_t h_bytes = (size_t) max_cols * (size_t) NFF * 2;
+    const size_t w_bytes = (size_t) tile_cfg.w_elems * 2;
+    const size_t x_bytes = (size_t) tile_cfg.x_elems * 2;
+    const size_t y_bytes = tile_cfg.alloc_yh ? (size_t) max_cols * (size_t) kPfMaxRows * 4 : 0;
+    const size_t h_bytes = tile_cfg.alloc_yh ? (size_t) max_cols * (size_t) NFF * 2 : 0;
     cudaError_t e = cudaMalloc((void**) &pf_w, w_bytes);
     if (e == cudaSuccess) e = cudaMalloc((void**) &pf_x, x_bytes);
-    if (e == cudaSuccess) e = cudaMalloc((void**) &pf_y, y_bytes);
-    if (e == cudaSuccess) e = cudaMalloc((void**) &pf_h, h_bytes);
+    if (e == cudaSuccess && y_bytes > 0) e = cudaMalloc((void**) &pf_y, y_bytes);
+    if (e == cudaSuccess && h_bytes > 0) e = cudaMalloc((void**) &pf_h, h_bytes);
     if (e == cudaSuccess) e = cudaMalloc(&pf_ws, pf_ws_bytes);
     if (e != cudaSuccess) {
         std::fprintf(stderr,
@@ -1993,7 +2110,7 @@ bool GpuModel::Impl::prefill_tiles_alloc() {
         return false;
     }
     std::string err;
-    if (!gemm.init_external(stream, pf_x, (int64_t) kPfMaxK * max_cols, pf_ws, pf_ws_bytes, err)) {
+    if (!gemm.init_external(stream, pf_x, tile_cfg.x_elems, pf_ws, pf_ws_bytes, err)) {
         std::fprintf(stderr, "ink2gpu: Gemm::init_external failed (%s); every chunk takes the GEMV path\n", err.c_str());
         return false;
     }
@@ -2075,10 +2192,10 @@ void GpuModel::Impl::reset_state() {
 
 void GpuModel::Impl::ensure_work(int ncols) {
     if (work_cols == ncols) return;
-    const size_t n = (size_t) work_floats(ncols);
+    const size_t n = work_floats(ncols, work_cfg);
     float* base = d_work.f(n, "d_work");
     CK(cudaMemsetAsync(base, 0, n * sizeof(float), stream));
-    work = split_work(base, ncols);
+    work = split_work(base, ncols, work_cfg);
     work_cols = ncols;
     workspace_bytes = std::max(workspace_bytes, n * sizeof(float));
 }
@@ -2651,7 +2768,7 @@ bool GpuModel::Impl::moe_mmq_group(const Block& b, int ncols) {
 }
 
 bool GpuModel::Impl::moe_grouped(const Block& b, int ncols) {
-    if (!grouped_ok || !moe_grouped_on || gemv_prefill || ncols < kPfMoeCols || !prefill_tiles_ok()) return false;
+    if (!grouped_ok || !moe_grouped_on || gemv_prefill || ncols < kPfMoeCols || !prefill_moe_tiles_ok()) return false;
     if (std::getenv("STRATA_INK2_PINNED_DIRECT") != nullptr) return false;   // the MR-7b UVA opt-in keeps its path
     const LayerExperts& L = b.ex;
     if (L.where == Residency::Missing) return false;
@@ -3176,7 +3293,8 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
                                       b.swa ? b.attn_norm.f() : b.vn.f()};
                 for (int j = 0; j < 3; ++j) {
                     const float* inp_j = b.swa ? w.inputs : (w.inputs + (size_t) j * c * NE);
-                    control_bf16_fused(w.xi + (size_t) j * c * NE, inp_j, w.msg + (size_t) j * c * NE,
+                    float* ctrl_dst = w.ctrl_scratch != nullptr ? w.ctrl_scratch : (w.xi + (size_t) j * c * NE);
+                    control_bf16_fused(ctrl_dst, inp_j, w.msg + (size_t) j * c * NE,
                                        (const uint16_t*) b.ctrl_down[j].p, (const uint16_t*) b.ctrl_gain[j].p,
                                        (const uint16_t*) b.ctrl_forget[j].p, w.g64, nw[j],
                                        q8_0 + (size_t) j * dec_q8_ne_stride, NE, c, stream);
@@ -3418,10 +3536,24 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
         return;
     }
 
-    CK(cudaMemcpyAsync(w.inp_sa, w.cur, sizeof(float) * (size_t) NE * c, cudaMemcpyDeviceToDevice, stream));
-    for (int j = 0; j < 3; ++j)
-        CK(cudaMemcpyAsync(w.inputs + (size_t) j * NE * c, w.cur, sizeof(float) * (size_t) NE * c,
-                           cudaMemcpyDeviceToDevice, stream));
+    const bool prefill_fast = (c > 1 && !verify_mode && !acc_double() && !ink2::dump_enabled());
+    const bool q8_gemm_prefill =
+        q8_gemm_on && !gemv_prefill && c >= kPfGemmCols && b.proj_fused && pf_x != nullptr &&
+        !ink2::dump_enabled() && !acc_double();
+
+    if (!prefill_fast) {
+        if (w.inp_sa != w.cur)
+            CK(cudaMemcpyAsync(w.inp_sa, w.cur, sizeof(float) * (size_t) NE * c, cudaMemcpyDeviceToDevice, stream));
+        for (int j = 0; j < 3; ++j)
+            CK(cudaMemcpyAsync(w.inputs + (size_t) j * NE * c, w.cur, sizeof(float) * (size_t) NE * c,
+                               cudaMemcpyDeviceToDevice, stream));
+    } else if (ip == 0 && (!b.swa || msg_on)) {
+        // ip == 0 is always SWA && !msg_on in Inkling 2 (where `inp0` reads `w.cur` directly); guard non-SWA just in case.
+        const int ncopy = b.swa ? 1 : 3;
+        for (int j = 0; j < ncopy; ++j)
+            CK(cudaMemcpyAsync(w.inputs + (size_t) j * NE * c, w.cur, sizeof(float) * (size_t) NE * c,
+                               cudaMemcpyDeviceToDevice, stream));
+    }
 
     if (ip > 0) {
         ProfZone zp(PC_MIX);   // the depth-mix of this application
@@ -3435,7 +3567,9 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
                 mix_states((const float* const*) bank_ptrs, nb, w.cur, b.resq.f() + (size_t) k * NE,
                            w.inputs + (size_t) k * NE * c, 1, NE, c, stream);
         }
-        if (b.swa) {
+        // On prefill SWA, skip copying w.inputs[0] -> w.inputs[1..2]: !msg_on never reads them, and msg_on reads
+        // w.inputs[0] directly in reverse order (j = 2, 1, 0) below!
+        if (b.swa && !prefill_fast) {
             for (int j = 1; j < 3; ++j)
                 CK(cudaMemcpyAsync(w.inputs + (size_t) j * NE * c, w.inputs, sizeof(float) * (size_t) NE * c,
                                    cudaMemcpyDeviceToDevice, stream));
@@ -3448,15 +3582,20 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
     if (msg_on) {
         ProfZone zc(PC_MIX);   // the control block (its three GEMVs and the apply)
         if (fused_decode && !ink2::dump_enabled() && b.ctrl_down[0].type == 30) {
-            for (int j = 0; j < 3; ++j)
-                control_bf16_fused(w.inputs + (size_t) j * NE * c, w.inputs + (size_t) j * NE * c,
+            for (int step = 0; step < 3; ++step) {
+                const int j = (b.swa && prefill_fast) ? (2 - step) : step;
+                const float* cur_j = (b.swa && prefill_fast) ? w.inputs : (w.inputs + (size_t) j * NE * c);
+                control_bf16_fused(w.inputs + (size_t) j * NE * c, cur_j,
                                    w.msg + (size_t) j * NE * c,
                                    (const uint16_t*) b.ctrl_down[j].p, (const uint16_t*) b.ctrl_gain[j].p,
                                    (const uint16_t*) b.ctrl_forget[j].p, w.g64, nullptr, nullptr, NE, c, stream);
+            }
         } else {
-            for (int j = 0; j < 3; ++j)
-                control_into(w.inputs + (size_t) j * NE * c, w.inputs + (size_t) j * NE * c, w.msg + (size_t) j * NE * c, b,
-                             j, c);
+            for (int step = 0; step < 3; ++step) {
+                const int j = (b.swa && prefill_fast) ? (2 - step) : step;
+                const float* cur_j = (b.swa && prefill_fast) ? w.inputs : (w.inputs + (size_t) j * NE * c);
+                control_into(w.inputs + (size_t) j * NE * c, cur_j, w.msg + (size_t) j * NE * c, b, j, c);
+            }
         }
         if (ink2::dump_enabled() && ink2::dump_wants(il)) {
             dump_tensor_blocks_col("messages", il, w.msg, NE, 4, c, base - g_dump_base, stream);
@@ -3465,27 +3604,30 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
     }
 
     const bool shared_xi = (b.swa && !msg_on);
-    {
-    ProfZone ze(PC_ELEM);   // the attention norms and their broadcast copies
-    if (b.swa) {
-        if (msg_on) {
-            for (int j = 0; j < 3; ++j)
-                rmsnorm(w.inputs + (size_t) j * NE * c, b.attn_norm.f(), w.xi + (size_t) j * NE * c, NE, c, stream);
-        } else {
-            rmsnorm(w.inputs, b.attn_norm.f(), w.xi, NE, c, stream);
-            // When `shared_xi` is true, `k` and `v` read `w.xi` directly below (skipping 2 redundant D2D copies!)
-            // unless tensor dumping or fused decode needs the copied slices.
-            if (ink2::dump_enabled()) {
-                for (int j = 1; j < 3; ++j)
-                    CK(cudaMemcpyAsync(w.xi + (size_t) j * NE * c, w.xi, sizeof(float) * (size_t) NE * c,
-                                       cudaMemcpyDeviceToDevice, stream));
+    const float* inp0 = (ip == 0 && prefill_fast && b.swa && !msg_on) ? w.cur : w.inputs;
+    if (!q8_gemm_prefill) {
+        ProfZone ze(PC_ELEM);   // the attention norms (skipped under q8_gemm_prefill: fused into rmsnorm_quantize_q8_act!)
+        auto do_norm = [&](const float* src, const float* nw, float* dst) {
+            if (src == dst) rmsnorm_copy_into(dst, nw, NE, c, src, stream);
+            else rmsnorm(src, nw, dst, NE, c, stream);
+        };
+        if (b.swa) {
+            if (msg_on) {
+                for (int j = 0; j < 3; ++j)
+                    do_norm(w.inputs + (size_t) j * NE * c, b.attn_norm.f(), w.xi + (size_t) j * NE * c);
+            } else {
+                do_norm(inp0, b.attn_norm.f(), w.xi);
+                if (ink2::dump_enabled()) {
+                    for (int j = 1; j < 3; ++j)
+                        CK(cudaMemcpyAsync(w.xi + (size_t) j * NE * c, w.xi, sizeof(float) * (size_t) NE * c,
+                                           cudaMemcpyDeviceToDevice, stream));
+                }
             }
+        } else {
+            do_norm(w.inputs, b.qn.f(), w.xi);
+            do_norm(w.inputs + (size_t) NE * c, b.kn.f(), w.xi + (size_t) NE * c);
+            do_norm(w.inputs + (size_t) 2 * NE * c, b.vn.f(), w.xi + (size_t) 2 * NE * c);
         }
-    } else {
-        rmsnorm(w.inputs, b.qn.f(), w.xi, NE, c, stream);
-        rmsnorm(w.inputs + (size_t) NE * c, b.kn.f(), w.xi + (size_t) NE * c, NE, c, stream);
-        rmsnorm(w.inputs + (size_t) 2 * NE * c, b.vn.f(), w.xi + (size_t) 2 * NE * c, NE, c, stream);
-    }
     }   // PC_ELEM: the attention norms
 
     const bool use_fused_trunk = (c == 1 && mmvq_on && b.proj_fused && d_trunk_out != nullptr);
@@ -3499,11 +3641,6 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
     float* dyn_v_ptr = use_fused_trunk ? (d_trunk_out + kTrunkOffVTaps) : w.dyn;
     const float* xi_k = shared_xi ? w.xi : (w.xi + (size_t) NE * c);
     const float* xi_v = shared_xi ? w.xi : (w.xi + (size_t) 2 * NE * c);
-
-    const bool q8_gemm_prefill = [&]() {
-        static const bool allow_q8 = (std::getenv("STRATA_INK2_NO_Q8_GEMM") == nullptr);
-        return allow_q8 && !gemv_prefill && c >= kPfGemmCols && b.proj_fused && pf_x != nullptr && !ink2::dump_enabled();
-    }();
 
     bool gate_done = use_fused_trunk;
     if (use_fused_trunk) {
@@ -3524,10 +3661,10 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
         l2clip(r_ptr, NHEADS * RELLEN, 1, RELLEN, b.relclip.f(), RELCLIP, stream);
         if (!b.swa) tau_scale(q_ptr, r_ptr, base, tau_alpha, tau_floor, 1, 1, stream, pa);
     } else if (q8_gemm_prefill) {
-        // Stage 2 Prefill: Direct INT8 TC Q8_0 GEMM on fused `b.proj` (zero BF16 dequant, 2x-4x higher TC peak on sm_120 & sm_89!)
+        // Stage 2 Prefill: fused RMSNorm + Q8 quantize -> direct INT8 TC Q8_0 GEMM on fused `b.proj`!
         {
         ProfZone zde(PC_DENSE);
-        q8pf::quantize_act(w.xi, pf_x, c, NE, stream);
+        q8pf::rmsnorm_quantize_q8_act(inp0, b.swa ? b.attn_norm.f() : b.qn.f(), EPS, pf_x, c, NE, stream);
         if (b.swa && !msg_on) {
             const q8pf::OutSeg segs[6] = {
                 {q_ptr,    kTrunkOffQ,    3072},
@@ -3547,33 +3684,44 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
             };
             q8pf::gemm_q8_0_multi(b.proj.p, pf_x, c, kTrunkProjQ, NE, segs, 4, stream);
             if (b.swa) {
-                q8pf::quantize_act(xi_k, pf_x, c, NE, stream);
+                q8pf::rmsnorm_quantize_q8_act(w.inputs + (size_t) NE * c, b.attn_norm.f(), EPS, pf_x, c, NE, stream);
                 q8pf::gemm_q8_0(b.k.p, pf_x, xk_ptr, c, KVROW, NE, stream);
-                q8pf::quantize_act(xi_v, pf_x, c, NE, stream);
+                q8pf::rmsnorm_quantize_q8_act(w.inputs + (size_t) 2 * NE * c, b.attn_norm.f(), EPS, pf_x, c, NE, stream);
                 q8pf::gemm_q8_0(b.v.p, pf_x, xv_ptr, c, KVROW, NE, stream);
             } else {
-                q8pf::quantize_act(xi_k, pf_x, c, NE, stream);
+                q8pf::rmsnorm_quantize_q8_act(w.inputs + (size_t) NE * c, b.kn.f(), EPS, pf_x, c, NE, stream);
                 const q8pf::OutSeg ksegs[2] = {{xk_ptr, 0, KVROW}, {dyn_k_ptr, KVROW, NCONV * NKVH}};
                 q8pf::gemm_q8_0_multi(b.k.p, pf_x, c, kTrunkProjKVFull, NE, ksegs, 2, stream);
             }
         }
         gate_done = true;
-        l2clip(q_ptr, 3072, c, HD, b.qclip.f(), QKCLIP, stream);
-        l2clip(r_ptr, NHEADS * RELLEN, c, RELLEN, b.relclip.f(), RELCLIP, stream);
-        if (!b.swa) tau_scale(q_ptr, r_ptr, base, tau_alpha, tau_floor, 1, c, stream, pa);
+        if (prefill_fast) {
+            l2clip_qr_tau_n(q_ptr, r_ptr, b.qclip.f(), b.relclip.f(), QKCLIP, RELCLIP,
+                            c, NHEADS, HD, RELLEN, (int64_t) base,
+                            b.swa ? 0.0f : tau_alpha, (float) tau_floor, stream);
+        } else {
+            l2clip(q_ptr, 3072, c, HD, b.qclip.f(), QKCLIP, stream);
+            l2clip(r_ptr, NHEADS * RELLEN, c, RELLEN, b.relclip.f(), RELCLIP, stream);
+            if (!b.swa) tau_scale(q_ptr, r_ptr, base, tau_alpha, tau_floor, 1, c, stream, pa);
+        }
         }
     } else {
         {
         ProfZone zde(PC_DENSE);   // q, rel, sink, gate (all share `w.xi` -> single BF16 cast in `pf_x`!)
         const bool q_gemm = gemm_rows(b.q.type, b.q.p, w.xi, q_ptr, NE, 3072, c, false);
         if (!q_gemm) gemv_decode(b.q.type, b.q.p, w.xi, q_ptr, NE, 3072, c);
-        l2clip(q_ptr, 3072, c, HD, b.qclip.f(), QKCLIP, stream);
-        if (!b.swa) tau_scale(q_ptr, nullptr, base, tau_alpha, tau_floor, 1, c, stream, pa);
-
         if (!gemm_rows(b.rel.type, b.rel.p, w.xi, r_ptr, NE, NHEADS * RELLEN, c, q_gemm))
             gemv_decode(b.rel.type, b.rel.p, w.xi, r_ptr, NE, NHEADS * RELLEN, c);
-        l2clip(r_ptr, NHEADS * RELLEN, c, RELLEN, b.relclip.f(), RELCLIP, stream);
-        if (!b.swa) tau_scale(nullptr, r_ptr, base, tau_alpha, tau_floor, 1, c, stream, pa);
+        if (prefill_fast) {
+            l2clip_qr_tau_n(q_ptr, r_ptr, b.qclip.f(), b.relclip.f(), QKCLIP, RELCLIP,
+                            c, NHEADS, HD, RELLEN, (int64_t) base,
+                            b.swa ? 0.0f : tau_alpha, (float) tau_floor, stream);
+        } else {
+            l2clip(q_ptr, 3072, c, HD, b.qclip.f(), QKCLIP, stream);
+            if (!b.swa) tau_scale(q_ptr, nullptr, base, tau_alpha, tau_floor, 1, c, stream, pa);
+            l2clip(r_ptr, NHEADS * RELLEN, c, RELLEN, b.relclip.f(), RELCLIP, stream);
+            if (!b.swa) tau_scale(nullptr, r_ptr, base, tau_alpha, tau_floor, 1, c, stream, pa);
+        }
 
         if (!gemm_rows(b.sink.type, b.sink.p, w.xi, sink_ptr, NE, NHEADS, c, q_gemm))
             gemv_decode(b.sink.type, b.sink.p, w.xi, sink_ptr, NE, NHEADS, c);
@@ -3608,7 +3756,7 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
         conv_dynamic_nd(xk_ptr, b.kconv.f(), dyn_k_ptr, slot.hk, slot.filled_k, KVROW, c, w.k, stream);
         if (!use_fused_trunk) {
             if (q8_gemm_prefill) {
-                q8pf::quantize_act(xi_v, pf_x, c, NE, stream);
+                q8pf::rmsnorm_quantize_q8_act(w.inputs + (size_t) 2 * NE * c, b.vn.f(), EPS, pf_x, c, NE, stream);
                 const q8pf::OutSeg vsegs[2] = {{xv_ptr, 0, KVROW}, {dyn_v_ptr, KVROW, NCONV * NKVH}};
                 q8pf::gemm_q8_0_multi(b.v.p, pf_x, c, kTrunkProjKVFull, NE, vsegs, 2, stream);
             } else {
@@ -3668,13 +3816,13 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
             // BOTH Full attention (4-stage cp.async far fast-path) and SWA (chunk-staged so ring never overwrites).
             if (!b.swa) {
                 ensure_cap(slot, base + c - 1);
-                kv_store(kv_mode, slot.ck, slot.cv, w.k, w.v, base, nullptr, c, 0, slot.cap, stream);
+                kv_store_q8_vec(w.k, w.v, slot.ck, slot.cv, c, KVROW, (int64_t) base, (int64_t) slot.cap, false, stream);
                 attention_prompt_q8_tc(q_ptr, r_ptr, sink_ptr, b.relbias.f(),
                                        slot.ck, slot.cv, slot.cap,
                                        nullptr, nullptr, base, c, 0, w.attn, stream);
             } else {
                 ensure_swa_stage(c);
-                kv_store(kv_mode, d_swa_stage_k, d_swa_stage_v, w.k, w.v, 0, nullptr, c, 0, c, stream);
+                kv_store_q8_vec(w.k, w.v, d_swa_stage_k, d_swa_stage_v, c, KVROW, 0, (int64_t) c, false, stream);
                 attention_prompt_q8_tc(q_ptr, r_ptr, sink_ptr, b.relbias.f(),
                                        slot.ck, slot.cv, slot.cap,
                                        d_swa_stage_k, d_swa_stage_v, base, c, RELEXT, w.attn, stream);
@@ -3728,35 +3876,54 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
         if (!gemm_rows(b.gate.type, b.gate.p, w.xi, gate_ptr, NE, NHEADS * HD, c))
             gemv_decode(b.gate.type, b.gate.p, w.xi, gate_ptr, NE, NHEADS * HD, c);
     }
-    sigmoid_mul(w.attn, gate_ptr, NHEADS * HD * c, stream);
     if (q8_gemm_prefill && b.out.type == 8) {
-        q8pf::quantize_act(w.attn, pf_x, c, NHEADS * HD, stream);
+        sigmoid_mul_quantize_q8_act(w.attn, gate_ptr, pf_x, c, NHEADS * HD, stream);
         q8pf::gemm_q8_0(b.out.p, pf_x, w.wo, c, NE, NHEADS * HD, stream);
-    } else if (!gemm_rows(b.out.type, b.out.p, w.attn, w.wo, NHEADS * HD, NE, c)) {
-        gemv_decode(b.out.type, b.out.p, w.attn, w.wo, NHEADS * HD, NE, c);
-    }
-    }
-
-    {
-    ProfZone zpc(PC_CONV);    // the post-conv
-    const int keep_from = std::max(0, c - (NCONV - 1));
-    conv_static_nd(w.wo, b.postconv.f(), slot.hp, slot.filled_p, NE, c, w.post, stream);
-    // Push post-conv history immediately while `w.wo` is live (before FFN/MoE aliases the region).
-    hist_push_n(slot.hp, slot.filled_p, w.wo, NE, c, keep_from, stream);
-    }
-
-    if (ip % 6 == 0) {
-        if (bank_n >= kMaxBank) {
-            std::fprintf(stderr, "ink2gpu: the depth bank overflowed (%d entries) at slot %d\n", bank_n, il);
-            std::exit(1);
-        }
-        CK(cudaMemcpyAsync(bank_buf[bank_n], w.inp_sa, sizeof(float) * (size_t) NE * c, cudaMemcpyDeviceToDevice,
-                           stream));
-        ++bank_n;
     } else {
-        add_inplace(w.post, w.inp_sa, NE * c, stream);
+        sigmoid_mul(w.attn, gate_ptr, NHEADS * HD * c, stream);
+        if (!gemm_rows(b.out.type, b.out.p, w.attn, w.wo, NHEADS * HD, NE, c)) {
+            gemv_decode(b.out.type, b.out.p, w.attn, w.wo, NHEADS * HD, NE, c);
+        }
     }
-    CK(cudaMemcpyAsync(w.ffn_inp, w.post, sizeof(float) * (size_t) NE * c, cudaMemcpyDeviceToDevice, stream));
+    }
+
+    if (prefill_fast) {
+        ProfZone zpc(PC_CONV);    // fused post-conv + optional resid + hist_push(hp) in 1 launch
+        const bool push_bank = (ip % 6 == 0);
+        if (push_bank) {
+            if (bank_n >= kMaxBank) {
+                std::fprintf(stderr, "ink2gpu: the depth bank overflowed (%d entries) at slot %d\n", bank_n, il);
+                std::exit(1);
+            }
+            CK(cudaMemcpyAsync(bank_buf[bank_n], w.cur, sizeof(float) * (size_t) NE * c, cudaMemcpyDeviceToDevice,
+                               stream));
+            ++bank_n;
+        }
+        conv_static_resid_hist_n(w.wo, b.postconv.f(), push_bank ? nullptr : w.cur,
+                                 w.ffn_inp, slot.hp, slot.filled_p, c, NE, NCONV, stream);
+    } else {
+        {
+        ProfZone zpc(PC_CONV);    // the post-conv
+        const int keep_from = std::max(0, c - (NCONV - 1));
+        conv_static_nd(w.wo, b.postconv.f(), slot.hp, slot.filled_p, NE, c, w.post, stream);
+        // Push post-conv history immediately while `w.wo` is live (before FFN/MoE aliases the region).
+        hist_push_n(slot.hp, slot.filled_p, w.wo, NE, c, keep_from, stream);
+        }
+
+        if (ip % 6 == 0) {
+            if (bank_n >= kMaxBank) {
+                std::fprintf(stderr, "ink2gpu: the depth bank overflowed (%d entries) at slot %d\n", bank_n, il);
+                std::exit(1);
+            }
+            CK(cudaMemcpyAsync(bank_buf[bank_n], w.inp_sa, sizeof(float) * (size_t) NE * c, cudaMemcpyDeviceToDevice,
+                               stream));
+            ++bank_n;
+        } else {
+            add_inplace(w.post, w.inp_sa, NE * c, stream);
+        }
+        if (w.ffn_inp != w.post)
+            CK(cudaMemcpyAsync(w.ffn_inp, w.post, sizeof(float) * (size_t) NE * c, cudaMemcpyDeviceToDevice, stream));
+    }
 
     {
     ProfZone zm(PC_MIX);   // the FFN's depth mix, the control block and its norm
@@ -3796,40 +3963,47 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
     moe_apply(b, c, base);   // zones itself: PC_MOE_RES, or PC_PIN_COPY + PC_PIN_COMP
 
 
-    {
-    ProfZone zc2(PC_CONV);   // the FFN post-conv
-    conv_static_nd(w.moe, b.ffnpostconv.f(), slot.hm, slot.filled_m, NE, c, w.ffn_out, stream);
-    }
-    {
-    ProfZone ze3(PC_ELEM);   // the residual add and the four history pushes
-    CK(cudaMemcpyAsync(w.res, w.ffn_inp, sizeof(float) * (size_t) NE * c, cudaMemcpyDeviceToDevice, stream));
-    add_inplace(w.res, w.ffn_out, NE * c, stream);
-
-    // Push FFN post-conv history (hk/hv/hp were already pushed immediately after their respective convs).
-    const int keep_from = std::max(0, c - (NCONV - 1));
-    hist_push_n(slot.hm, slot.filled_m, w.moe, NE, c, keep_from, stream);
-    }
-
-    if (ink2::dump_enabled()) {
-        dump_tensor_col("l_in", il, w.inp_sa, NE, c, base - g_dump_base, stream);
-        dump_tensor_col("l_out", il, w.res, NE, c, base - g_dump_base, stream);
-        if (ink2::dump_wants(il)) {
-            dump_tensor_col("Q", il, q_ptr, 3072, c, base - g_dump_base, stream);
-            dump_tensor_col("K", il, w.k, KVROW, c, base - g_dump_base, stream);
-            dump_tensor_col("V", il, w.v, KVROW, c, base - g_dump_base, stream);
-            dump_tensor_col("R", il, r_ptr, NHEADS * RELLEN, c, base - g_dump_base, stream);
-            dump_tensor_col("attn", il, w.attn, NHEADS * HD, c, base - g_dump_base, stream);
-            dump_tensor_col("router", il, w.router, NEXP, c, base - g_dump_base, stream);
-            dump_tensor_i32_col("topk", il, w.ids, TOPK, c, base - g_dump_base, stream);
-            dump_tensor_rank_col("weights", il, w.weights, TOPK, c, base - g_dump_base, stream);            dump_tensor_col("sink", il, sink_ptr, NHEADS, c, base - g_dump_base, stream);
-            dump_tensor_col("gate", il, gate_ptr, NHEADS * HD, c, base - g_dump_base, stream);
-            dump_tensor_col("moe", il, w.moe, NE, c, base - g_dump_base, stream);
-            dump_tensor_col("ffn_inp", il, w.ffn_inp, NE, c, base - g_dump_base, stream);
-            dump_tensor_col("ffn_out", il, w.ffn_out, NE, c, base - g_dump_base, stream);
+    if (prefill_fast) {
+        ProfZone zc2(PC_CONV);   // fused FFN post-conv + resid add + hist_push(hm) -> w.cur in 1 launch
+        conv_static_resid_hist_n(w.moe, b.ffnpostconv.f(), w.ffn_inp,
+                                 w.cur, slot.hm, slot.filled_m, c, NE, NCONV, stream);
+    } else {
+        {
+        ProfZone zc2(PC_CONV);   // the FFN post-conv
+        conv_static_nd(w.moe, b.ffnpostconv.f(), slot.hm, slot.filled_m, NE, c, w.ffn_out, stream);
         }
-    }
+        {
+        ProfZone ze3(PC_ELEM);   // the residual add and the four history pushes
+        CK(cudaMemcpyAsync(w.res, w.ffn_inp, sizeof(float) * (size_t) NE * c, cudaMemcpyDeviceToDevice, stream));
+        add_inplace(w.res, w.ffn_out, NE * c, stream);
 
-    CK(cudaMemcpyAsync(w.cur, w.res, sizeof(float) * (size_t) NE * c, cudaMemcpyDeviceToDevice, stream));
+        // Push FFN post-conv history (hk/hv/hp were already pushed immediately after their respective convs).
+        const int keep_from = std::max(0, c - (NCONV - 1));
+        hist_push_n(slot.hm, slot.filled_m, w.moe, NE, c, keep_from, stream);
+        }
+
+        if (ink2::dump_enabled()) {
+            dump_tensor_col("l_in", il, w.inp_sa, NE, c, base - g_dump_base, stream);
+            dump_tensor_col("l_out", il, w.res, NE, c, base - g_dump_base, stream);
+            if (ink2::dump_wants(il)) {
+                dump_tensor_col("Q", il, q_ptr, 3072, c, base - g_dump_base, stream);
+                dump_tensor_col("K", il, w.k, KVROW, c, base - g_dump_base, stream);
+                dump_tensor_col("V", il, w.v, KVROW, c, base - g_dump_base, stream);
+                dump_tensor_col("R", il, r_ptr, NHEADS * RELLEN, c, base - g_dump_base, stream);
+                dump_tensor_col("attn", il, w.attn, NHEADS * HD, c, base - g_dump_base, stream);
+                dump_tensor_col("router", il, w.router, NEXP, c, base - g_dump_base, stream);
+                dump_tensor_i32_col("topk", il, w.ids, TOPK, c, base - g_dump_base, stream);
+                dump_tensor_rank_col("weights", il, w.weights, TOPK, c, base - g_dump_base, stream);
+                dump_tensor_col("sink", il, sink_ptr, NHEADS, c, base - g_dump_base, stream);
+                dump_tensor_col("gate", il, gate_ptr, NHEADS * HD, c, base - g_dump_base, stream);
+                dump_tensor_col("moe", il, w.moe, NE, c, base - g_dump_base, stream);
+                dump_tensor_col("ffn_inp", il, w.ffn_inp, NE, c, base - g_dump_base, stream);
+                dump_tensor_col("ffn_out", il, w.ffn_out, NE, c, base - g_dump_base, stream);
+            }
+        }
+
+        CK(cudaMemcpyAsync(w.cur, w.res, sizeof(float) * (size_t) NE * c, cudaMemcpyDeviceToDevice, stream));
+    }
 }
 
 /// copy `rows` rows of a weight tensor starting at `row0` into a contiguous buffer (the message query rows)
@@ -4013,9 +4187,11 @@ void GpuModel::Impl::core_passes(int n, int base, float* prelude, float* keep_ba
     for (int pass = 0; pass < NPASS; ++pass) {
         if (pass > 0) {
             CK(cudaMemcpyAsync(w.cur, prelude, sizeof(float) * nke, cudaMemcpyDeviceToDevice, stream));
-            for (int i = 0; i < prelude_bank; ++i)
-                CK(cudaMemcpyAsync(bank_buf[i], keep_bank + (size_t) i * nke, sizeof(float) * nke,
-                                   cudaMemcpyDeviceToDevice, stream));
+            if (keep_bank != nullptr) {
+                for (int i = 0; i < prelude_bank; ++i)
+                    CK(cudaMemcpyAsync(bank_buf[i], keep_bank + (size_t) i * nke, sizeof(float) * nke,
+                                       cudaMemcpyDeviceToDevice, stream));
+            }
             bank_n = prelude_bank;
         }
         for (int ip = CORE0; ip < CORE1; ++ip) {
@@ -4135,12 +4311,14 @@ void GpuModel::Impl::forward(const int32_t* ids, int n, float* logits_host) {
     constexpr int kPreludeBank = (CORE0 + 5) / 6;
     static_assert(CORE0 == 6, "the prelude's bank depth below assumes the prelude is applications 0..5");
     constexpr int prev_max = 1;  // core pushes ip=6 and ip=12 -> i = prelude_bank+1 .. bank_n-1 is 1 entry (ip=12)
+    // `bank_buf[0]` (pushed at ip=0) is never overwritten during `core_passes` (passes reset `bank_n = prelude_bank`),
+    // so no `keep_bank` copy is needed -> 3 slots (`prelude`, `prev_bank`, `pass_out`), saving 18 MiB at c=2048!
     const size_t nke = (size_t) n * NE;
-    const size_t keep_n = 1 + (size_t) kPreludeBank + (size_t) prev_max + 1;
+    const size_t keep_n = 1 + (size_t) prev_max + 1;
     float* keep = d_keep.f(keep_n * nke, "d_keep");
     float* prelude = keep;
-    float* keep_bank = prelude + nke;
-    float* prev_bank = keep_bank + (size_t) kPreludeBank * nke;
+    float* keep_bank = nullptr;
+    float* prev_bank = prelude + nke;
     float* pass_out = prev_bank + (size_t) prev_max * nke;
     static bool prev_alloc = false;
     if (!prev_alloc) {
@@ -4186,9 +4364,6 @@ void GpuModel::Impl::forward(const int32_t* ids, int n, float* logits_host) {
                 std::fprintf(stderr, "ink2gpu: the prelude pushed %d bank entries, the buffers were sized for %d\n", pb,
                              kPreludeBank);
             CK(cudaMemcpyAsync(prelude, w.cur, sizeof(float) * nke, cudaMemcpyDeviceToDevice, stream));
-            for (int i = 0; i < pb && i < kPreludeBank; ++i)
-                CK(cudaMemcpyAsync(keep_bank + (size_t) i * nke, bank_buf[i], sizeof(float) * nke,
-                                   cudaMemcpyDeviceToDevice, stream));
             core_passes(1, base, prelude, keep_bank, prev_bank, pass_out, nke, pb, false, true);
             for (int il = CORE1; il < NPHYS; ++il) apply(il, il, 1, base);
             head_body(1);
@@ -4203,9 +4378,6 @@ void GpuModel::Impl::forward(const int32_t* ids, int n, float* logits_host) {
             for (int il = 0; il < CORE0; ++il) apply(il, il, 1, base);
             const int pb = bank_n;
             CK(cudaMemcpyAsync(prelude, w.cur, sizeof(float) * nke, cudaMemcpyDeviceToDevice, stream));
-            for (int i = 0; i < pb; ++i)
-                CK(cudaMemcpyAsync(keep_bank + (size_t) i * nke, bank_buf[i], sizeof(float) * nke,
-                                   cudaMemcpyDeviceToDevice, stream));
             core_passes(1, base, prelude, keep_bank, prev_bank, pass_out, nke, pb, true, false);
             for (int il = CORE1; il < NPHYS; ++il) apply(il, il, 1, base);
             head_body(1);
@@ -4261,9 +4433,6 @@ void GpuModel::Impl::forward(const int32_t* ids, int n, float* logits_host) {
     const int prelude_bank = bank_n;
 
     CK(cudaMemcpyAsync(prelude, w.cur, sizeof(float) * nke, cudaMemcpyDeviceToDevice, stream));
-    for (int i = 0; i < prelude_bank; ++i)
-        CK(cudaMemcpyAsync(keep_bank + (size_t) i * nke, bank_buf[i], sizeof(float) * nke, cudaMemcpyDeviceToDevice,
-                           stream));
 
     // The loop core: the three passes over applications 6..17.  Eagerly inline; captured, ONE graph.  Everything the
     // captured body needs (`prelude`, `keep_bank`, `prev_bank`, `pass_out`, `prev_max`) has just been sized, and the KV
@@ -4468,14 +4637,13 @@ void GpuModel::Impl::forward_verify(const int32_t* ids, int M, int32_t* out_argm
     Work& w = work;
     expert_cache.begin_decode(stream);
 
-    constexpr int kPreludeBank = (CORE0 + 5) / 6;
     constexpr int prev_max = 1;
     const size_t nke = (size_t) M * NE;
-    const size_t keep_n = 1 + (size_t) kPreludeBank + (size_t) prev_max + 1;
+    const size_t keep_n = 1 + (size_t) prev_max + 1;
     float* keep = d_keep.f(keep_n * nke, "d_keep");
     float* prelude = keep;
-    float* keep_bank = prelude + nke;
-    float* prev_bank = keep_bank + (size_t) kPreludeBank * nke;
+    float* keep_bank = nullptr;
+    float* prev_bank = prelude + nke;
     float* pass_out = prev_bank + (size_t) prev_max * nke;
     if (!bank_prev_ptrs) CK(cudaMalloc(&bank_prev_ptrs, sizeof(float*) * (size_t) prev_max));
 
@@ -4498,9 +4666,6 @@ void GpuModel::Impl::forward_verify(const int32_t* ids, int M, int32_t* out_argm
         for (int il = 0; il < CORE0; ++il) apply(il, il, M, base);
         const int pb = bank_n;
         CK(cudaMemcpyAsync(prelude, w.cur, sizeof(float) * nke, cudaMemcpyDeviceToDevice, stream));
-        for (int i = 0; i < pb && i < kPreludeBank; ++i)
-            CK(cudaMemcpyAsync(keep_bank + (size_t) i * nke, bank_buf[i], sizeof(float) * nke,
-                               cudaMemcpyDeviceToDevice, stream));
         core_passes(M, base, prelude, keep_bank, prev_bank, pass_out, nke, pb, false, graphable);
         for (int il = CORE1; il < NPHYS; ++il) apply(il, il, M, base);
         head_body(M);
@@ -4650,12 +4815,14 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t co
                                      "counted launches and drains)\n", Prof::kMaxZones);
         }
     }
-    // Stage 2 Prefill: adaptive default chunk width — 1024 on >=16 GB GPUs (RTX 5060 Ti), 512 on 12 GB GPUs (RTX 4070 Ti).
+    // Stage 2 Prefill: adaptive default chunk width — 2048 on >=14 GiB GPUs (RTX 5060 Ti 16 GB, ~332 MiB workspace ->
+    // keeps all 23 resident layers), 1024 on >=10 GiB GPUs (RTX 4070 Ti 12 GB, ~201 MiB workspace), 512 on <10 GiB.
     {
         int def_cols = kMaxColsDefault;
         size_t free_b = 0, total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= (14ULL << 30)) {
-            def_cols = 1024;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            if (total_b >= (14ULL << 30)) def_cols = 2048;
+            else if (total_b >= (10ULL << 30)) def_cols = 1024;
         }
         impl->max_cols = std::max(1, std::min(kMaxColsCeiling, env_int("STRATA_INK2_COLS", def_cols)));
     }
@@ -4671,6 +4838,16 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t co
         const char* e = std::getenv("STRATA_INK2_MOE_NOGROUP");
         return !(e != nullptr && e[0] == '1');
     }();
+    // Read Stage 2 Prefill switches BEFORE `place_experts()` so workspace & tile compaction match exact runtime usage!
+    impl->fp4_prefill_on = [] {
+        const char* e = std::getenv("STRATA_INK2_NO_FP4_PREFILL");
+        return !(e != nullptr && e[0] == '1');
+    }();
+    impl->fp4_prefill_f16 = [] {
+        const char* e = std::getenv("STRATA_INK2_FP4_PREFILL_F16");
+        return e != nullptr && e[0] == '1';
+    }();
+    impl->q8_gemm_on = (std::getenv("STRATA_INK2_NO_Q8_GEMM") == nullptr) && !acc_double() && !ink2::dump_enabled();
     // MR-7c P7a Part 2b: the fused MMQ prefill.  **OPT-IN AND EXPERIMENTAL, and NOT for quality work.**
     //
     // Measured on 5060Ti-Linux-sm120 at a 2,048-column chunk on a 1K prompt: 1.15x the BF16 path's tok/s, and the
@@ -4729,21 +4906,13 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t co
                              "%s\n", impl->pf_bytes / 1048576.0, kPfGemmCols,
                      impl->grouped_ok ? "; grouped Top-8 Situ MoE from 16 columns (staged, double-buffered)" :
                                        "; the grouped MoE is off (the per-job path)");
-        impl->fp4_prefill_on = [] {
-            const char* e = std::getenv("STRATA_INK2_NO_FP4_PREFILL");
-            return !(e != nullptr && e[0] == '1');
-        }();
-        impl->fp4_prefill_f16 = [] {
-            const char* e = std::getenv("STRATA_INK2_FP4_PREFILL_F16");
-            return e != nullptr && e[0] == '1';
-        }();
         if (impl->fp4_prefill_on) {
             const bool tc = !impl->fp4_prefill_f16 && fp4pf::fp4_tc_available();
             std::fprintf(stderr, "ink2gpu: P8 2-term NVFP4 grouped MoE prefill on (%s, zero host syncs; "
                                  "STRATA_INK2_NO_FP4_PREFILL=1 is the BF16 oracle)\n",
                          tc ? "Blackwell sm_120a mxf4nvf4 TC" : "portable sm_89 mma.f16 TC");
         }
-        if (std::getenv("STRATA_INK2_NO_Q8_GEMM") == nullptr && !acc_double()) {
+        if (impl->q8_gemm_on) {
             std::fprintf(stderr, "ink2gpu: Stage 2 direct Q8_0 INT8 TC dense GEMM on (m16n8k32.s8, sm_80+; "
                                  "STRATA_INK2_NO_Q8_GEMM=1 is the BF16 cuBLAS oracle)\n");
         }
@@ -4816,8 +4985,9 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t co
         if (impl->fp4_prefill_on) fp4pf::warmup();
         q8pf::warmup();
         if (impl->kv_mode == KV_MODE_Q8 && attn_prompt_tc_available()) attn_prompt_warmup();
-        if (impl->prefill_tiles_ok()) {
-            impl->gemm.bf16(impl->pf_x, impl->pf_w, impl->pf_y, 32, 128, 128);
+        if (impl->prefill_tiles_ok() && impl->max_cols >= kPfGemmCols) {
+            float* warm_y = impl->pf_y != nullptr ? impl->pf_y : impl->work.proj;
+            impl->gemm.bf16(impl->pf_x, impl->pf_w, warm_y, 32, 128, 128);
         }
         if (impl->mmvq_on && impl->d_dec_q8 != nullptr && gemv_q8_supported(impl->head.type, NE)) {
             CK(cudaMemsetAsync(impl->d_dec_q8, 0, impl->dec_q8_ne_stride, impl->stream));
