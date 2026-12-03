@@ -990,6 +990,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_library(strata_inkling2 STATIC src/models/inkling2/inkling2.cu src/models/inkling2/ink2_kernels.cu
                                    src/models/inkling2/ink2_residency.cu
                                    src/models/inkling2/ink2_expert_cache.cu
+                                   src/models/inkling2/ink2_dspark.cu
                                     src/models/inkling2/inkling2_gpu.cu
                                     src/models/inkling2/ink2_native_load.cpp
                                     src/models/inkling2/ink2_cpu_moe.cpp)

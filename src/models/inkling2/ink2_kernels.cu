@@ -1553,7 +1553,7 @@ void control_apply(float* dst, const float* cur, const float* msg, const float* 
 // ---------------------------------------------------------------------------------------------------------------
 namespace {
 
-__device__ __forceinline__ size_t kv_slot(int swa, int pos) { return swa ? (size_t) (pos % WINDOW) : (size_t) pos; }
+__device__ __forceinline__ size_t kv_slot(int swa, int pos) { return swa ? (size_t) (pos % kSwaRing) : (size_t) pos; }
 
 /// the device twin of kv_row_bytes, for a compile-time mode
 template <int Mode>
@@ -1973,31 +1973,24 @@ void attention_launch_captured(const float* q, const void* ck, const void* cv, c
     const unsigned char* kp = (const unsigned char*) ck;
     const unsigned char* vp = (const unsigned char*) cv;
     const bool dbl = g_acc_double;
-    for (int c = 0; c < ncols; ++c) {
-        // `key_pos` is the bucket's top position: what the shared memory and `tiled` were sized for.  `pos` and `lo`
-        // inside the kernel come from `args`, which the caller wrote before the launch.
-        const int pos = key_pos + c;
-        const int lo = swa ? (pos - RELEXT + 1 > 0 ? pos - RELEXT + 1 : 0) : 0;
-        const float* qc = q + (size_t) c * (size_t) (NHEADS * HD);
-        const float* rc = r + (size_t) c * (size_t) (NHEADS * RELLEN);
-        const float* sk = sink + (size_t) c * NHEADS;
-        float* ac = attn + (size_t) c * (size_t) (NHEADS * HD);
-        ink2_launch();
-        if (!tiled) {
-            if (dbl)
-                attention_single_kernel<Mode, double><<<dim3(NHEADS, 1), kAttnThreads, smem, s>>>(
-                    qc, kp, vp, rc, sk, relbias, pos, args, lo, swa, ac);
-            else
-                attention_single_kernel<Mode, float><<<dim3(NHEADS, 1), kAttnThreads, smem, s>>>(
-                    qc, kp, vp, rc, sk, relbias, pos, args, lo, swa, ac);
-        } else {
-            if (dbl)
-                attention_tiled_kernel<Mode, double><<<dim3(NHEADS, 1), kAttnThreads, smem, s>>>(
-                    qc, kp, vp, rc, sk, relbias, pos, args, lo, swa, ac);
-            else
-                attention_tiled_kernel<Mode, float><<<dim3(NHEADS, 1), kAttnThreads, smem, s>>>(
-                    qc, kp, vp, rc, sk, relbias, pos, args, lo, swa, ac);
-        }
+    // `key_pos` is the bucket's top position; `pos` and `lo` inside the kernel come from `args->pos + blockIdx.y`.
+    const int pos = key_pos;
+    const int lo = swa ? (pos - RELEXT + 1 > 0 ? pos - RELEXT + 1 : 0) : 0;
+    ink2_launch();
+    if (!tiled) {
+        if (dbl)
+            attention_single_kernel<Mode, double><<<dim3(NHEADS, (unsigned) ncols), kAttnThreads, smem, s>>>(
+                q, kp, vp, r, sink, relbias, pos, args, lo, swa, attn);
+        else
+            attention_single_kernel<Mode, float><<<dim3(NHEADS, (unsigned) ncols), kAttnThreads, smem, s>>>(
+                q, kp, vp, r, sink, relbias, pos, args, lo, swa, attn);
+    } else {
+        if (dbl)
+            attention_tiled_kernel<Mode, double><<<dim3(NHEADS, (unsigned) ncols), kAttnThreads, smem, s>>>(
+                q, kp, vp, r, sink, relbias, pos, args, lo, swa, attn);
+        else
+            attention_tiled_kernel<Mode, float><<<dim3(NHEADS, (unsigned) ncols), kAttnThreads, smem, s>>>(
+                q, kp, vp, r, sink, relbias, pos, args, lo, swa, attn);
     }
 }
 
@@ -3752,9 +3745,9 @@ __global__ void moe_down_finish_q8_fused_kernel(const unsigned char* __restrict_
             const float h1 = (filled >= 2) ? hm[(size_t) 1 * NE + row] : 0.0f;
             const float h2 = (filled >= 3) ? hm[(size_t) 2 * NE + row] : 0.0f;
             const float* wc = ffn_postconv + (size_t) row * NCONV;
-            const float ffn_out = (moe_sum + wc[0] * h2 + wc[1] * h1 + wc[2] * h0 + wc[3] * moe_sum) *
-                                  rsqrtf((float) NCONV + 1.0f);
-            out_cur[(size_t) col * NE + row] = ffn_inp[(size_t) col * NE + row] + ffn_out;
+            const float ffn_out = __fmul_rn(moe_sum + wc[0] * h2 + wc[1] * h1 + wc[2] * h0 + wc[3] * moe_sum,
+                                            rsqrtf((float) NCONV + 1.0f));
+            out_cur[(size_t) col * NE + row] = __fadd_rn(ffn_inp[(size_t) col * NE + row], ffn_out);
             if (push_hist && ncols == 1) {
                 hm[(size_t) 2 * NE + row] = h1;
                 hm[(size_t) 1 * NE + row] = h0;
@@ -3880,6 +3873,449 @@ void moe_down_finish_q8_fused(const void* dn_w, size_t dn_stride, const uint8_t*
     moe_down_finish_q8_fused_kernel<<<dim3((unsigned) (NE / 16), (unsigned) ncols), 256, 0, (cudaStream_t) stream>>>(
         (const unsigned char*) dn_w, dn_stride, dn_ptrs, s_dn, jobs, (const Q8_1Blk*) h_q8_1,
         ffn_postconv, hm, filled_m, ffn_inp, out_cur, push_hist, ncols);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// MR-7c P7b: Batched M=1..8 verify helpers
+// ---------------------------------------------------------------------------------------------------------------
+namespace {
+
+__global__ void trunk_deinterleave_kernel(const float* __restrict__ src, float* __restrict__ q, float* __restrict__ r,
+                                          float* __restrict__ gate, float* __restrict__ sink,
+                                          float* __restrict__ xk, float* __restrict__ xv,
+                                          int swa_fused_kv, int ncols) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int col = blockIdx.y;
+    const int n_out = swa_fused_kv ? (NHEADS * HD + NHEADS * RELLEN + NHEADS * HD + NHEADS + 2 * KVROW)
+                                   : (NHEADS * HD + NHEADS * RELLEN + NHEADS * HD + NHEADS);
+    if (i >= n_out || col >= ncols) return;
+    const float v = src[(size_t) col * n_out + i];
+    constexpr int oR = NHEADS * HD;                       // 3072
+    constexpr int oG = oR + NHEADS * RELLEN;              // 4608
+    constexpr int oS = oG + NHEADS * HD;                  // 7680
+    constexpr int oK = oS + NHEADS;                       // 7704
+    constexpr int oV = oK + KVROW;                        // 8728
+    if (i < oR) q[(size_t) col * (NHEADS * HD) + i] = v;
+    else if (i < oG) r[(size_t) col * (NHEADS * RELLEN) + (i - oR)] = v;
+    else if (i < oS) gate[(size_t) col * (NHEADS * HD) + (i - oG)] = v;
+    else if (i < oK) sink[(size_t) col * NHEADS + (i - oS)] = v;
+    else if (i < oV) xk[(size_t) col * KVROW + (i - oK)] = v;
+    else xv[(size_t) col * KVROW + (i - oV)] = v;
+}
+
+__global__ void trunk_kv_deinterleave_kernel(const float* __restrict__ src, float* __restrict__ xkv,
+                                             float* __restrict__ dyn, int ncols) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int col = blockIdx.y;
+    constexpr int kDyn = NCONV * NKVH;   // 32
+    constexpr int kTot = KVROW + kDyn;   // 1056
+    if (i >= kTot || col >= ncols) return;
+    const float v = src[(size_t) col * kTot + i];
+    if (i < KVROW) xkv[(size_t) col * KVROW + i] = v;
+    else dyn[(size_t) col * kDyn + (i - KVROW)] = v;
+}
+
+__global__ void argmax_rows_kernel(const float* __restrict__ logits, int32_t* __restrict__ out_ids,
+                                   int vocab, int ncols) {
+    const int col = blockIdx.x;
+    if (col >= ncols) return;
+    const float* row = logits + (size_t) col * vocab;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    float best_v = -1e30f;
+    int best_i = 0;
+    for (int i = tid; i < vocab; i += 256) {
+        const float v = row[i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    for (int off = 16; off; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+        const int oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    if (lane == 0) {
+        sv[warp] = best_v;
+        si[warp] = best_i;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float bv = sv[0];
+        int bi = si[0];
+        for (int w = 1; w < 8; ++w) {
+            if (sv[w] > bv || (sv[w] == bv && si[w] < bi)) {
+                bv = sv[w];
+                bi = si[w];
+            }
+        }
+        out_ids[col] = bi;
+    }
+}
+
+__device__ __forceinline__ void advance_hist_vec(float* __restrict__ hist, int* __restrict__ filled_p,
+                                                 const float* __restrict__ cols, int rows, int a) {
+    const int tid = threadIdx.x;
+    const int filled = *filled_p;
+    for (int i = tid; i < rows; i += blockDim.x) {
+        const float h0 = (filled >= 1) ? hist[(size_t) 0 * rows + i] : 0.0f;
+        const float h1 = (filled >= 2) ? hist[(size_t) 1 * rows + i] : 0.0f;
+        const float n0 = cols[(size_t) (a - 1) * rows + i];
+        const float n1 = (a >= 2) ? cols[(size_t) (a - 2) * rows + i] : h0;
+        const float n2 = (a >= 3) ? cols[(size_t) (a - 3) * rows + i] : (a == 2 ? h0 : h1);
+        hist[(size_t) 0 * rows + i] = n0;
+        hist[(size_t) 1 * rows + i] = n1;
+        hist[(size_t) 2 * rows + i] = n2;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int nf = filled + a;
+        if (nf > NCONV - 1) nf = NCONV - 1;
+        *filled_p = nf;
+    }
+}
+
+__global__ void verify_hist_commit_kernel(const VerifyHistSlot* __restrict__ slots, int n_slots,
+                                          const float* __restrict__ v_xk, const float* __restrict__ v_xv,
+                                          const float* __restrict__ v_wo, const float* __restrict__ v_moe,
+                                          int max_cols, int accepted) {
+    const int il = blockIdx.x;
+    if (il >= n_slots || accepted <= 0) return;
+    const VerifyHistSlot s = slots[il];
+    advance_hist_vec(s.hk, s.filled_k, v_xk + (size_t) il * max_cols * KVROW, KVROW, accepted);
+    advance_hist_vec(s.hv, s.filled_v, v_xv + (size_t) il * max_cols * KVROW, KVROW, accepted);
+    advance_hist_vec(s.hp, s.filled_p, v_wo + (size_t) il * max_cols * NE, NE, accepted);
+    advance_hist_vec(s.hm, s.filled_m, v_moe + (size_t) il * max_cols * NE, NE, accepted);
+}
+
+__global__ void swa_kv_backup_kernel(size_t rb, unsigned char* const* __restrict__ ck_ptrs,
+                                     unsigned char* const* __restrict__ cv_ptrs,
+                                     int n_swa, int pos0, int ncols,
+                                     unsigned char* __restrict__ bak_k, unsigned char* __restrict__ bak_v) {
+    const int s = blockIdx.x;
+    const int c = blockIdx.y;
+    if (s >= n_swa || c >= ncols - 1) return;
+    const size_t slot = kv_slot(1, pos0 + 1 + c);
+    const unsigned char* sk = ck_ptrs[s] + slot * rb;
+    const unsigned char* sv = cv_ptrs[s] + slot * rb;
+    unsigned char* dk = bak_k + ((size_t) s * (ncols - 1) + c) * rb;
+    unsigned char* dv = bak_v + ((size_t) s * (ncols - 1) + c) * rb;
+    for (size_t i = threadIdx.x; i < rb; i += blockDim.x) {
+        dk[i] = sk[i];
+        dv[i] = sv[i];
+    }
+}
+
+__global__ void swa_kv_restore_kernel(size_t rb, unsigned char* const* __restrict__ ck_ptrs,
+                                      unsigned char* const* __restrict__ cv_ptrs,
+                                      int n_swa, int pos0, int accepted, int ncols,
+                                      const unsigned char* __restrict__ bak_k,
+                                      const unsigned char* __restrict__ bak_v) {
+    const int s = blockIdx.x;
+    const int c = blockIdx.y;
+    if (s >= n_swa || c >= ncols - 1 || (1 + c) < accepted) return;
+    const size_t slot = kv_slot(1, pos0 + 1 + c);
+    unsigned char* dk = ck_ptrs[s] + slot * rb;
+    unsigned char* dv = cv_ptrs[s] + slot * rb;
+    const unsigned char* sk = bak_k + ((size_t) s * (ncols - 1) + c) * rb;
+    const unsigned char* sv = bak_v + ((size_t) s * (ncols - 1) + c) * rb;
+    for (size_t i = threadIdx.x; i < rb; i += blockDim.x) {
+        dk[i] = sk[i];
+        dv[i] = sv[i];
+    }
+}
+
+}  // namespace
+
+void trunk_deinterleave(const float* src, float* q, float* r, float* gate, float* sink,
+                        float* xk, float* xv, int swa_fused_kv, int ncols, void* stream) {
+    if (ncols <= 0) return;
+    const int n_out = swa_fused_kv ? (NHEADS * HD + NHEADS * RELLEN + NHEADS * HD + NHEADS + 2 * KVROW)
+                                   : (NHEADS * HD + NHEADS * RELLEN + NHEADS * HD + NHEADS);
+    ink2_launch();
+    trunk_deinterleave_kernel<<<dim3((unsigned) ((n_out + 255) / 256), (unsigned) ncols), 256, 0,
+                                (cudaStream_t) stream>>>(src, q, r, gate, sink, xk, xv, swa_fused_kv, ncols);
+}
+
+void trunk_kv_deinterleave(const float* src, float* xkv, float* dyn, int ncols, void* stream) {
+    if (ncols <= 0) return;
+    constexpr int kTot = KVROW + NCONV * NKVH;
+    ink2_launch();
+    trunk_kv_deinterleave_kernel<<<dim3((unsigned) ((kTot + 255) / 256), (unsigned) ncols), 256, 0,
+                                   (cudaStream_t) stream>>>(src, xkv, dyn, ncols);
+}
+
+void argmax_rows(const float* logits, int32_t* out_ids, int vocab, int ncols, void* stream) {
+    if (ncols <= 0) return;
+    ink2_launch();
+    argmax_rows_kernel<<<(unsigned) ncols, 256, 0, (cudaStream_t) stream>>>(logits, out_ids, vocab, ncols);
+}
+
+void verify_hist_commit(const VerifyHistSlot* slots_d, int n_slots,
+                        const float* v_xk, const float* v_xv, const float* v_wo, const float* v_moe,
+                        int max_cols, int accepted, void* stream) {
+    if (n_slots <= 0 || accepted <= 0) return;
+    ink2_launch();
+    verify_hist_commit_kernel<<<(unsigned) n_slots, 256, 0, (cudaStream_t) stream>>>(
+        slots_d, n_slots, v_xk, v_xv, v_wo, v_moe, max_cols, accepted);
+}
+
+void swa_kv_backup(int kv_mode, unsigned char* const* ck_ptrs, unsigned char* const* cv_ptrs,
+                   int n_swa, int pos0, int ncols, unsigned char* bak_k, unsigned char* bak_v, void* stream) {
+    if (n_swa <= 0 || ncols <= 1) return;
+    const size_t rb = kv_row_bytes(kv_mode, KVROW);
+    ink2_launch();
+    swa_kv_backup_kernel<<<dim3((unsigned) n_swa, (unsigned) (ncols - 1)), 256, 0, (cudaStream_t) stream>>>(
+        rb, ck_ptrs, cv_ptrs, n_swa, pos0, ncols, bak_k, bak_v);
+}
+
+void swa_kv_restore(int kv_mode, unsigned char* const* ck_ptrs, unsigned char* const* cv_ptrs,
+                    int n_swa, int pos0, int accepted, int ncols,
+                    const unsigned char* bak_k, const unsigned char* bak_v, void* stream) {
+    if (n_swa <= 0 || ncols <= 1 || accepted >= ncols) return;
+    const size_t rb = kv_row_bytes(kv_mode, KVROW);
+    ink2_launch();
+    swa_kv_restore_kernel<<<dim3((unsigned) n_swa, (unsigned) (ncols - 1)), 256, 0, (cudaStream_t) stream>>>(
+        rb, ck_ptrs, cv_ptrs, n_swa, pos0, accepted, ncols, bak_k, bak_v);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// MR-7c P7b: Expert-deduplicated grouped NVFP4 MoE for batched M=2..8 verify (100% GPU, graph-capturable, portable)
+// ---------------------------------------------------------------------------------------------------------------
+namespace {
+
+__global__ void moe_group_verify_jobs_kernel(const ExpertJob* __restrict__ jobs, int n_jobs,
+                                             VerifyExpertGroup* __restrict__ groups,
+                                             int32_t* __restrict__ n_unique_d) {
+    if (threadIdx.x != 0) return;
+    int8_t exp_to_u[NEXP];
+    for (int e = 0; e < NEXP; ++e) exp_to_u[e] = -1;
+    int nu = 0;
+    for (int jb = 0; jb < n_jobs; ++jb) {
+        const ExpertJob j = jobs[jb];
+        const int e = j.expert;
+        int u = exp_to_u[e];
+        if (u < 0) {
+            u = nu++;
+            exp_to_u[e] = (int8_t) u;
+            groups[u].expert = e;
+            groups[u].cnt = 0;
+        }
+        const int k = groups[u].cnt;
+        if (k < 8) {
+            groups[u].jobs[k] = jb;
+            groups[u].toks[k] = j.tok;
+            groups[u].wts[k] = j.weight;
+            groups[u].cnt = k + 1;
+        }
+    }
+    *n_unique_d = nu;
+}
+
+template <int MaxC>
+__global__ void moe_gu_situ_q8_grouped_kernel(const unsigned char* __restrict__ gu_w, size_t gu_stride,
+                                              const uint8_t* const* __restrict__ gu_ptrs,
+                                              const float* __restrict__ s_gu,
+                                              const VerifyExpertGroup* __restrict__ groups,
+                                              const int32_t* __restrict__ n_unique_d,
+                                              const Q8_1Blk* __restrict__ xq_all,
+                                              Q8_1Blk* __restrict__ hq_all) {
+    const int u = blockIdx.y;
+    if (u >= *n_unique_d) return;
+    const int blk32 = blockIdx.x;  // 0 .. NFF/32 - 1 (36)
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+
+    __shared__ VerifyExpertGroup sh_g;
+    if (tid == 0) sh_g = groups[u];
+    __syncthreads();
+    const int cnt = sh_g.cnt;
+    const int ex = sh_g.expert;
+    const unsigned char* base = gu_ptrs != nullptr ? gu_ptrs[ex] : (gu_w + (size_t) ex * gu_stride);
+    const size_t rb = (size_t) (NE / 64) * 36;
+    const float sc = s_gu != nullptr ? s_gu[ex] : 1.0f;
+
+    __shared__ uint32_t sh_xq_raw[MaxC * (NE / 32) * 9];
+    __shared__ float sh_h[MaxC * 32];
+    for (int c = 0; c < cnt; ++c) {
+        const uint32_t* src = (const uint32_t*) (xq_all + (size_t) sh_g.toks[c] * (NE / 32));
+        uint32_t* dst = sh_xq_raw + (size_t) c * (NE / 32) * 9;
+        for (int i = tid; i < (NE / 32) * 9; i += 128) dst[i] = src[i];
+    }
+    __syncthreads();
+    const Q8_1Blk* sh_xq = (const Q8_1Blk*) sh_xq_raw;
+
+    const int nk = (NE / 64) * 2;
+#pragma unroll
+    for (int r_iter = 0; r_iter < 8; ++r_iter) {
+        const int r_local = warp * 8 + r_iter;
+        const int row = blk32 * 32 + r_local;
+        const NvFp4Blk* gw = (const NvFp4Blk*) (base + (size_t) row * rb);
+        const NvFp4Blk* uw = (const NvFp4Blk*) (base + (size_t) (NFF + row) * rb);
+
+        float sg[MaxC], su[MaxC];
+#pragma unroll
+        for (int c = 0; c < MaxC; ++c) { sg[c] = 0.0f; su[c] = 0.0f; }
+
+        for (int k = lane; k < nk; k += 32) {
+            const int kbx = k >> 1, iqs = 4 * (k & 1);
+            const NvFp4Split ga = nvfp4_load(gw, kbx, iqs);
+            const NvFp4Split ua = nvfp4_load(uw, kbx, iqs);
+#pragma unroll
+            for (int c = 0; c < MaxC; ++c) {
+                if (c < cnt) {
+                    const Q8_1Blk* bq = sh_xq + (size_t) c * (NE / 32) + kbx * 2;
+                    sg[c] += nvfp4_apply(ga, bq, iqs);
+                    su[c] += nvfp4_apply(ua, bq, iqs);
+                }
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < MaxC; ++c) {
+            if (c < cnt) {
+                const float gv = warp_sum(sg[c]) * sc;
+                const float uv = warp_sum(su[c]) * sc;
+                if (lane == 0) {
+                    sh_h[c * 32 + r_local] = SITU_BETA * tanhf(gv / SITU_BETA) * (1.0f / (1.0f + expf(-gv))) *
+                                             (SITU_LB * tanhf(uv / SITU_LB));
+                }
+            }
+        }
+    }
+    __syncthreads();
+    for (int c = warp; c < cnt; c += 4) {
+        Q8_1Blk* dst = hq_all + (size_t) sh_g.jobs[c] * (NFF / 32) + blk32;
+        warp_store_q8_1(sh_h[c * 32 + lane], dst, lane);
+    }
+}
+
+template <int MaxC>
+__global__ void moe_down_q8_grouped_kernel(const unsigned char* __restrict__ dn_w, size_t dn_stride,
+                                           const uint8_t* const* __restrict__ dn_ptrs,
+                                           const float* __restrict__ s_dn,
+                                           const VerifyExpertGroup* __restrict__ groups,
+                                           const int32_t* __restrict__ n_unique_d,
+                                           const Q8_1Blk* __restrict__ hq_all,
+                                           float* __restrict__ parts) {
+    const int u = blockIdx.y;
+    if (u >= *n_unique_d) return;
+    const int tid = threadIdx.x;
+    const int hw = tid >> 4;
+    const int lane16 = tid & 15;
+    const int row = blockIdx.x * 16 + hw;
+    if (row >= NE) return;
+
+    __shared__ VerifyExpertGroup sh_g;
+    if (tid == 0) sh_g = groups[u];
+    __syncthreads();
+    const int cnt = sh_g.cnt;
+    const int ex = sh_g.expert;
+    const unsigned char* base = dn_ptrs != nullptr ? dn_ptrs[ex] : (dn_w + (size_t) ex * dn_stride);
+    const size_t rb = (size_t) (NFF / 64) * 36;
+    const float sc = s_dn != nullptr ? s_dn[ex] : 1.0f;
+
+    __shared__ uint32_t sh_hq_raw[MaxC * (NFF / 32) * 9];
+    for (int c = 0; c < cnt; ++c) {
+        const uint32_t* src = (const uint32_t*) (hq_all + (size_t) sh_g.jobs[c] * (NFF / 32));
+        uint32_t* dst = sh_hq_raw + (size_t) c * (NFF / 32) * 9;
+        for (int i = tid; i < (NFF / 32) * 9; i += 256) dst[i] = src[i];
+    }
+    __syncthreads();
+    const Q8_1Blk* sh_hq = (const Q8_1Blk*) sh_hq_raw;
+
+    const NvFp4Blk* dw = (const NvFp4Blk*) (base + (size_t) row * rb);
+    const int nk = (NFF / 64) * 2;
+    float acc[MaxC];
+#pragma unroll
+    for (int c = 0; c < MaxC; ++c) acc[c] = 0.0f;
+
+    for (int k = lane16; k < nk; k += 16) {
+        const int kbx = k >> 1, iqs = 4 * (k & 1);
+        const NvFp4Split r = nvfp4_load(dw, kbx, iqs);
+#pragma unroll
+        for (int c = 0; c < MaxC; ++c) {
+            if (c < cnt) acc[c] += nvfp4_apply(r, sh_hq + (size_t) c * (NFF / 32) + kbx * 2, iqs);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < MaxC; ++c) {
+        if (c < cnt) {
+            float s = acc[c];
+            s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
+            s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
+            s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
+            s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
+            if (lane16 == 0) {
+                parts[(size_t) sh_g.jobs[c] * NE + row] = s * sc;
+            }
+        }
+    }
+}
+
+__global__ void moe_sum_parts_kernel(const float* __restrict__ parts, const ExpertJob* __restrict__ jobs,
+                                     float* __restrict__ out_moe, int ncols) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int col = blockIdx.y;
+    if (i >= NE || col >= ncols) return;
+    float sum = 0.0f;
+    const float* p = parts + (size_t) col * TOPK * NE + i;
+    const ExpertJob* jc = jobs + (size_t) col * TOPK;
+#pragma unroll
+    for (int r = 0; r < TOPK; ++r) sum += p[(size_t) r * NE] * jc[r].weight;
+    out_moe[(size_t) col * NE + i] = sum;
+}
+
+}  // namespace
+
+void moe_group_verify_jobs(const ExpertJob* jobs, int n_jobs,
+                           VerifyExpertGroup* groups, int32_t* n_unique_d, void* stream) {
+    if (n_jobs <= 0) return;
+    ink2_launch();
+    moe_group_verify_jobs_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(jobs, n_jobs, groups, n_unique_d);
+}
+
+void moe_gu_situ_q8_grouped(const void* gu_w, size_t gu_stride, const uint8_t* const* gu_ptrs,
+                            const float* s_gu, const VerifyExpertGroup* groups, const int32_t* n_unique_d,
+                            int max_groups, const void* x_q8_1, void* h_q8_1, void* stream) {
+    if (max_groups <= 0) return;
+    ink2_launch();
+    if (max_groups <= 32) {
+        moe_gu_situ_q8_grouped_kernel<4><<<dim3((unsigned) (NFF / 32), (unsigned) max_groups), 128, 0,
+                                           (cudaStream_t) stream>>>(
+            (const unsigned char*) gu_w, gu_stride, gu_ptrs, s_gu, groups, n_unique_d,
+            (const Q8_1Blk*) x_q8_1, (Q8_1Blk*) h_q8_1);
+    } else {
+        moe_gu_situ_q8_grouped_kernel<8><<<dim3((unsigned) (NFF / 32), (unsigned) max_groups), 128, 0,
+                                           (cudaStream_t) stream>>>(
+            (const unsigned char*) gu_w, gu_stride, gu_ptrs, s_gu, groups, n_unique_d,
+            (const Q8_1Blk*) x_q8_1, (Q8_1Blk*) h_q8_1);
+    }
+}
+
+void moe_down_q8_grouped_combine(const void* dn_w, size_t dn_stride, const uint8_t* const* dn_ptrs,
+                                 const float* s_dn, const VerifyExpertGroup* groups, const int32_t* n_unique_d,
+                                 int max_groups, const ExpertJob* jobs, const void* h_q8_1, float* parts,
+                                 float* out_moe, int ncols, void* stream) {
+    if (max_groups <= 0 || ncols <= 0) return;
+    ink2_launch();
+    if (ncols <= 4) {
+        moe_down_q8_grouped_kernel<4><<<dim3((unsigned) (NE / 16), (unsigned) max_groups), 256, 0,
+                                        (cudaStream_t) stream>>>(
+            (const unsigned char*) dn_w, dn_stride, dn_ptrs, s_dn, groups, n_unique_d,
+            (const Q8_1Blk*) h_q8_1, parts);
+    } else {
+        moe_down_q8_grouped_kernel<8><<<dim3((unsigned) (NE / 16), (unsigned) max_groups), 256, 0,
+                                        (cudaStream_t) stream>>>(
+            (const unsigned char*) dn_w, dn_stride, dn_ptrs, s_dn, groups, n_unique_d,
+            (const Q8_1Blk*) h_q8_1, parts);
+    }
+    ink2_launch();
+    moe_sum_parts_kernel<<<dim3((unsigned) ((NE + 255) / 256), (unsigned) ncols), 256, 0,
+                           (cudaStream_t) stream>>>(parts, jobs, out_moe, ncols);
 }
 
 }  // namespace strata::ink2gpu

@@ -64,6 +64,9 @@ constexpr int N_VOCAB_UNPADDED = 200058;
 constexpr int NLOG = NPHYS + (NPASS - 1) * (CORE1 - CORE0);   ///< 48 logical applications
 constexpr int KVROW = NKVH * HD;
 constexpr int WINDOW = RELEXT;
+/// MR-7c P7b: SWA ring holds WINDOW + 8 cells (1032) so batched M=1..8 verify never overwrites any cell in
+/// [pos0 - RELEXT + 1 .. pos0] before col 0 attends, and rejected drafts never alias committed history!
+constexpr int kSwaRing = WINDOW + 8;
 
 constexpr float QKCLIP = 22.627416997969522f;
 constexpr float RELCLIP = 8.0f;
@@ -479,5 +482,50 @@ void moe_down_finish_q8_fused(const void* dn_w, size_t dn_stride, const uint8_t*
                               const float* ffn_postconv, float* hm, int* filled_m,
                               const float* ffn_inp, float* out_cur,
                               int push_hist, int ncols, void* stream);
+
+// ---------------------------------------------------------------------------------------------------------------
+// MR-7c P7b: Batched M=1..8 verify helpers (trunk deinterleave, device argmax, conv-history commit, SWA KV backup).
+// ---------------------------------------------------------------------------------------------------------------
+void trunk_deinterleave(const float* src, float* q, float* r, float* gate, float* sink,
+                        float* xk, float* xv, int swa_fused_kv, int ncols, void* stream);
+void trunk_kv_deinterleave(const float* src, float* xkv, float* dyn, int ncols, void* stream);
+void argmax_rows(const float* logits, int32_t* out_ids, int vocab, int ncols, void* stream);
+
+struct VerifyHistSlot {
+    float* hk;
+    int* filled_k;
+    float* hv;
+    int* filled_v;
+    float* hp;
+    int* filled_p;
+    float* hm;
+    int* filled_m;
+};
+void verify_hist_commit(const VerifyHistSlot* slots_d, int n_slots,
+                        const float* v_xk, const float* v_xv, const float* v_wo, const float* v_moe,
+                        int max_cols, int accepted, void* stream);
+void swa_kv_backup(int kv_mode, unsigned char* const* ck_ptrs, unsigned char* const* cv_ptrs,
+                   int n_swa, int pos0, int ncols, unsigned char* bak_k, unsigned char* bak_v, void* stream);
+void swa_kv_restore(int kv_mode, unsigned char* const* ck_ptrs, unsigned char* const* cv_ptrs,
+                    int n_swa, int pos0, int accepted, int ncols,
+                    const unsigned char* bak_k, const unsigned char* bak_v, void* stream);
+
+// MR-7c P7b: Expert-deduplicated grouped NVFP4 MoE for batched M=2..8 verify (reads each unique expert ONCE!).
+struct VerifyExpertGroup {
+    int32_t expert;
+    int32_t cnt;
+    int32_t jobs[8];
+    int32_t toks[8];
+    float   wts[8];
+};
+void moe_group_verify_jobs(const ExpertJob* jobs, int n_jobs,
+                           VerifyExpertGroup* groups, int32_t* n_unique_d, void* stream);
+void moe_gu_situ_q8_grouped(const void* gu_w, size_t gu_stride, const uint8_t* const* gu_ptrs,
+                            const float* s_gu, const VerifyExpertGroup* groups, const int32_t* n_unique_d,
+                            int max_groups, const void* x_q8_1, void* h_q8_1, void* stream);
+void moe_down_q8_grouped_combine(const void* dn_w, size_t dn_stride, const uint8_t* const* dn_ptrs,
+                                 const float* s_dn, const VerifyExpertGroup* groups, const int32_t* n_unique_d,
+                                 int max_groups, const ExpertJob* jobs, const void* h_q8_1, float* parts,
+                                 float* out_moe, int ncols, void* stream);
 
 }  // namespace strata::ink2gpu

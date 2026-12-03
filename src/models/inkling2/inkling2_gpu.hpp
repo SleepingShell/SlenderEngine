@@ -53,6 +53,8 @@ public:
         int64_t prefill_threshold = 65536;
         int kv_k = 1;               ///< KV_MODE_Q8 (the store's q8_0)
         int kv_v = 2;               ///< KV_MODE_Q4 (the store's q4_0)
+        int spec_max = 0;           ///< MR-7c P7b: DSpark block size M (0/1 = off, 2..8 = draft up to M-1 + verify M)
+        std::string mtp_path;       ///< path to mtp.safetensors (auto-detected if empty when spec_max >= 2)
     };
 
     /// Load the dense weights from `gm`, place the experts (the loop core resident, the outer layers as far as the
@@ -75,6 +77,12 @@ public:
     bool prefill(const std::vector<int>& ids, std::vector<float>& logits);
     /// Run one token at the state's next position; its logit row goes to `logits`.
     bool step(int token, std::vector<float>& logits);
+    /// MR-7c P7b: DSpark speculative step (draft K tokens + row-invariant batched M=K+1 verify + exact rollback).
+    /// Feeds `anchor_token` at `position()`, commits `a` (`1..M`) accepted positions, and writes the `a` newly
+    /// predicted greedy target tokens into `out_tokens`.
+    bool spec_step(int anchor_token, std::vector<int>& out_tokens);
+    bool spec_enabled() const;
+    int spec_max() const;
     /// The next free position.
     int64_t position() const;
     /// Back to a fresh sequence: caches, histories and the pass output cleared.  The weights stay.

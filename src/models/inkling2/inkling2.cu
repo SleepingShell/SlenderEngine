@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <map>
@@ -1884,6 +1885,9 @@ public:
         for (int64_t i = 0; i < n; ++i) ids_.push_back((int) ids[i]);
         if (replay_) return run() && sink.on_chunk(n);
         if (gpu_) {
+            spec_buf_.clear();
+            spec_idx_ = 0;
+            spec_pick_ = -1;
             if (!gpu_->prefill(ids_, logits_)) return false;
             if (std::getenv("INK2_HEAD_DEBUG"))
                 std::fprintf(stderr, "ink2: after gpu prefill logits_ size %zu head %g\n", logits_.size(),
@@ -1904,6 +1908,21 @@ public:
         for (int k = 0; k < rows[0].n; ++k) ids_.push_back((int) rows[0].tok[k]);
         if (replay_) return run();
         if (gpu_) {
+            if (gpu_->spec_enabled() && rows[0].n == 1) {
+                const int tok = (int) rows[0].tok[0];
+                if (spec_idx_ + 1 < spec_buf_.size() && tok == spec_buf_[spec_idx_]) {
+                    ++spec_idx_;
+                    spec_pick_ = (int32_t) spec_buf_[spec_idx_];
+                    return true;
+                }
+                spec_buf_.clear();
+                spec_idx_ = 0;
+                spec_pick_ = -1;
+                if (!gpu_->spec_step(tok, spec_buf_) || spec_buf_.empty()) return false;
+                spec_idx_ = 0;
+                spec_pick_ = (int32_t) spec_buf_[0];
+                return true;
+            }
             for (int k = 0; k < rows[0].n; ++k)
                 if (!gpu_->step((int) rows[0].tok[k], logits_)) return false;
             return true;
@@ -1914,6 +1933,7 @@ public:
     }
 
     int32_t pick(int) const override {
+        if (spec_pick_ >= 0) return spec_pick_;
         if (std::getenv("INK2_HEAD_DEBUG") && !logits_.empty())
             std::fprintf(stderr, "ink2: session logits_ size %zu head %g %g %g\n", logits_.size(), logits_[0],
                          logits_[1], logits_[2]);
@@ -1934,12 +1954,18 @@ public:
         logits_.clear();
         held_.clear();
         imgs_.clear();
+        spec_buf_.clear();
+        spec_idx_ = 0;
+        spec_pick_ = -1;
         if (gpu_) gpu_->reset();
         if (!replay_ && cpu_) st_.reset_seq();
     }
 
 private:
     static constexpr int64_t kMaxTokens = 1 << 20;
+    std::vector<int> spec_buf_;
+    size_t spec_idx_ = 0;
+    int32_t spec_pick_ = -1;
     int64_t ctx_ = kMaxTokens;   ///< the cells this run serves (--max-context); the sequence may not pass it
     int tau_floor_ = ink2::TAU_FLOOR;  ///< MR-7b.2 P1a: from the GGUF (or the loader's default), see inkling2.cu's log line
     float tau_alpha_ = ink2::TAU_ALPHA;
@@ -2220,6 +2246,25 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
                              "tokens)\n",
                              sparse_cfg.sparse_topk > 0 ? std::to_string(sparse_cfg.sparse_topk).c_str() : "all",
                              fmt.c_str(), sparse_cfg.hot_mib, (long long) sparse_cfg.prefill_threshold);
+        }
+        // MR-7c P7b: DSpark speculative drafting (`--spec N` or `STRATA_INK2_SPEC=N`, N=2..8; `--mtp <path>` optional).
+        {
+            const std::string sp = arg_of("--spec");
+            const char* spe = std::getenv("STRATA_INK2_SPEC");
+            const int sm = !sp.empty() ? std::atoi(sp.c_str()) : (spe != nullptr ? std::atoi(spe) : 0);
+            if (sm >= 2) {
+                sparse_cfg.spec_max = std::min(8, sm);
+                std::string mtp = arg_of("--mtp");
+                if (mtp.empty()) {
+                    std::error_code ec;
+                    std::filesystem::path mp(path);
+                    std::filesystem::path cand = std::filesystem::is_directory(mp, ec)
+                                                     ? (mp / "mtp.safetensors")
+                                                     : (mp.parent_path() / "mtp.safetensors");
+                    if (std::filesystem::exists(cand, ec)) mtp = cand.string();
+                }
+                sparse_cfg.mtp_path = mtp;
+            }
         }
         return std::make_unique<InkBackend>(std::move(gm), replay, cpu,
                                             strata::runtime::context_from_args(req.argc, req.argv, kInkDefaultContext),

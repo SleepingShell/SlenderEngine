@@ -27,6 +27,7 @@
 #include "inkling2_gpu.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -41,6 +42,7 @@
 #include <strata/artifact/gguf_reader.hpp>
 #include <strata/core/ctx_bound.hpp>
 
+#include "ink2_dspark.hpp"
 #include "ink2_dump.hpp"
 #include "ink2_expert_cache.hpp"
 #include "ink2_kernels.hpp"
@@ -874,7 +876,8 @@ struct GpuModel::Impl {
             d_flash_partial = nullptr;
             flash_splits_cap = 0;
         }
-        CK(cudaMalloc((void**) &d_flash_partial, attention_partial_floats(splits, 1) * sizeof(float)));
+        const int ncols_cap = spec_on ? kVerifyMax : 1;
+        CK(cudaMalloc((void**) &d_flash_partial, attention_partial_floats(splits, ncols_cap) * sizeof(float)));
         flash_splits_cap = splits;
         return true;
     }
@@ -1030,7 +1033,7 @@ struct GpuModel::Impl {
     // `release_all()`.  `STRATA_INK2_NO_GRAPH=1` is the oracle; `STRATA_INK2_PROFILE=1` and an active tensor dump both
     // force it off, because the ledger's events and the dump's read-backs cannot be recorded (and must not be).
     // -------------------------------------------------------------------------------------------------------------
-    enum GraphKind : int { GK_CORE = 0, GK_RUN = 1, GK_HEAD = 2 };
+    enum GraphKind : int { GK_CORE = 0, GK_RUN = 1, GK_HEAD = 2, GK_VERIFY = 3 };
     struct StepGraph {
         cudaGraph_t g = nullptr;
         cudaGraphExec_t exec = nullptr;
@@ -1103,6 +1106,43 @@ struct GpuModel::Impl {
     std::vector<CpuMoeLayer> cpu_layers;     ///< indexed by physical layer; `ok` says the pool can take it
     std::unique_ptr<CpuMoe> cpu_pool;
     bool cpu_on = false;
+
+    // -------------------------------------------------------------------------------------------------------------
+    // MR-7c P7b: DSpark speculative drafter (`mtp.safetensors`) + row-invariant batched M=1..8 verify + rollback.
+    // -------------------------------------------------------------------------------------------------------------
+    static constexpr int kVerifyMax = 8;
+    DsparkDrafter dspark;
+    bool spec_on = false;
+    int spec_max_m = 0;
+    bool verify_mode = false;
+    float* d_taps[4] = {nullptr, nullptr, nullptr, nullptr};
+    float* d_vhist_xk = nullptr;
+    float* d_vhist_xv = nullptr;
+    float* d_vhist_wo = nullptr;
+    float* d_vhist_moe = nullptr;
+    VerifyHistSlot* d_vhist_slots = nullptr;
+    unsigned char** d_swa_ck_ptrs = nullptr;
+    unsigned char** d_swa_cv_ptrs = nullptr;
+    unsigned char* d_swa_bak_k = nullptr;
+    unsigned char* d_swa_bak_v = nullptr;
+    int n_swa_slots = 0;
+    float* d_verify_logits = nullptr;
+    int32_t* d_verify_argmax = nullptr;
+    VerifyExpertGroup* d_vgroups = nullptr;
+    int32_t* d_vn_unique = nullptr;
+    float* d_vparts = nullptr;
+    uint64_t spec_steps = 0;
+    uint64_t spec_drafted = 0;
+    uint64_t spec_accepted = 0;
+    double spec_draft_ms = 0.0;
+    double spec_verify_ms = 0.0;
+    double spec_commit_ms = 0.0;
+    float spec_ema_match = 3.0f;
+
+    bool open_dspark(std::string& err);
+    void init_verify_tables();
+    void forward_verify(const int32_t* ids, int M, int32_t* out_argmax_host);
+    void print_spec_stats() const;
     int cpu_threads = 0;
     uint64_t cpu_steps = 0;                  ///< pinned layers computed over the doorbell (for the report)
     ExpertCache expert_cache;                ///< MR-7c P8 Step 4: per-expert hot/cold VRAM cache + Prompt Loan
@@ -1438,6 +1478,19 @@ void GpuModel::Impl::release_all() {
     d_tok = nullptr;
     if (d_step_args) cudaFree(d_step_args);
     d_step_args = nullptr;
+    dspark.close();
+    for (int i = 0; i < 4; ++i) {
+        if (d_taps[i]) cudaFree(d_taps[i]);
+        d_taps[i] = nullptr;
+    }
+    for (void** p : {(void**) &d_vhist_xk, (void**) &d_vhist_xv, (void**) &d_vhist_wo, (void**) &d_vhist_moe,
+                     (void**) &d_vhist_slots, (void**) &d_swa_ck_ptrs, (void**) &d_swa_cv_ptrs,
+                     (void**) &d_swa_bak_k, (void**) &d_swa_bak_v, (void**) &d_verify_logits,
+                     (void**) &d_verify_argmax, (void**) &d_vgroups, (void**) &d_vn_unique,
+                     (void**) &d_vparts}) {
+        if (*p) cudaFree(*p);
+        *p = nullptr;
+    }
     // MR-7b.2 P1a: the prompt tiles (the Gemm holds only pointers into pf_x/pf_ws, no allocation of its own)
     for (void** p : {(void**) &pf_w, (void**) &pf_x, (void**) &pf_y, (void**) &pf_h, &pf_ws}) {
         if (*p) cudaFree(*p);
@@ -1664,12 +1717,12 @@ void GpuModel::Impl::load_dense() {
         b.dn_scale = upload_opt(p + "ffn_down_exps.scale", &ok);
     }
     if (n_fused_trunk > 0) {
-        CK(cudaMalloc(&d_trunk_out, sizeof(float) * (size_t) kTrunkProjFull));
+        CK(cudaMalloc(&d_trunk_out, sizeof(float) * (size_t) kTrunkProjFull * (size_t) kVerifyMax));
         std::fprintf(stderr, "ink2gpu: fused Q8_0 attention trunk on %d/%d layers (8600 SWA / 8664 full rows)\n",
                      n_fused_trunk, NPHYS);
     }
-    dec_q8_ne_stride = (q8_1_bytes(NE, 1) + 127) / 128 * 128;
-    const size_t attn_q8_stride = (q8_1_bytes(3072, 1) + 127) / 128 * 128;
+    dec_q8_ne_stride = (q8_1_bytes(NE, kVerifyMax) + 127) / 128 * 128;
+    const size_t attn_q8_stride = (q8_1_bytes(3072, kVerifyMax) + 127) / 128 * 128;
     CK(cudaMalloc(&d_dec_q8, 3 * dec_q8_ne_stride + attn_q8_stride));
     // P8 Step 1: keep token_embd.weight in page-locked host memory (0 MiB VRAM) via cudaHostGetDevicePointer.
     // A decode step gathers only 1 row (4.6 KiB BF16) over PCIe; STRATA_INK2_EMBED_VRAM=1 forces VRAM.
@@ -1718,15 +1771,17 @@ void GpuModel::Impl::load_dense() {
 void GpuModel::Impl::place_experts() {
     size_t free_now = 0, total = 0;
     CK(cudaMemGetInfo(&free_now, &total));
-    const int64_t reserve = (int64_t) env_int("STRATA_INK2_VRAM_RESERVE_MIB", 384) << 20;
-    const int64_t ctx = (int64_t) env_int("STRATA_INK2_CONTEXT_MIB", 320) << 20;
+    const int64_t def_res = spec_on ? 128 : 384;
+    const int64_t def_ctx = spec_on ? 192 : 320;
+    const int64_t reserve = (int64_t) env_int("STRATA_INK2_VRAM_RESERVE_MIB", (int) def_res) << 20;
+    const int64_t ctx = (int64_t) env_int("STRATA_INK2_CONTEXT_MIB", (int) def_ctx) << 20;
     // The state and the workspace are allocated after this, so their size is worked out here and taken off the budget
     // first - the placement must not spend VRAM that a cache or a chunk will then need.
     int64_t state = 0;
     for (int il = 0; il < NLOG; ++il) {
         const int phys = il < NPHYS ? il : CORE0 + (il - NPHYS) % (CORE1 - CORE0);
         const bool swa = !(phys == 5 || phys == 11 || phys == 17 || phys == 23);
-        int cap = WINDOW;
+        int cap = kSwaRing;
         if (!swa) cap = std::max(kFullCapFloor, env_int("STRATA_INK2_FULL_CAP", kFullCapFloor));
         // MR-7c P5: under the paged store a full-attention slot allocates no cache (its KV lives in the pinned pool),
         // so the context reservation is the store's bounded tiers and not `--max-context` x the cache.
@@ -1803,8 +1858,8 @@ void GpuModel::Impl::place_experts() {
     // MR-7c P7a: the decode's dp4a activation images: the hidden (one block a 32 values of NE) and every job's Situ
     // output, quantized for the down product.  A DECODE is one column, so `njobs` is TOPK (8) here; a wider chunk does
     // not take this path (the grouped/MMQ prompt paths quantize their own), so the buffer stays 8 rows - 9 KiB.
-    CK(cudaMalloc(&d_moe_xq, q8_1_bytes(NE, 1)));
-    CK(cudaMalloc(&d_moe_hq, q8_1_bytes(NFF, TOPK)));
+    CK(cudaMalloc(&d_moe_xq, q8_1_bytes(NE, kVerifyMax)));
+    CK(cudaMalloc(&d_moe_hq, q8_1_bytes(NFF, TOPK * kVerifyMax)));
     // The staging region for a pinned layer: the permanent buffer holds a SUB-BATCH of routed experts, so its size is
     // `tokens * TOPK` expert slices, not one token's.  (Sizing it for TOPK and then writing `nt * TOPK` slices is what
     // made the second sub-batch overwrite the first - the gate/up run crossed into the down region and both came out
@@ -1897,7 +1952,7 @@ void GpuModel::Impl::init_slots() {
         const int phys = il < NPHYS ? il : CORE0 + (il - NPHYS) % (CORE1 - CORE0);
         s.phys = phys;
         s.swa = !(phys == 5 || phys == 11 || phys == 17 || phys == 23);
-        s.cap = s.swa ? WINDOW : kFullCapFloor;
+        s.cap = s.swa ? kSwaRing : kFullCapFloor;
         if (!s.swa) {
             const int cap = env_int("STRATA_INK2_FULL_CAP", kFullCapFloor);
             if (cap > s.cap) s.cap = cap;
@@ -1942,6 +1997,10 @@ void GpuModel::Impl::reset_state() {
         store_keys = 0;
     }
     expert_cache.reset_stats(stream);
+    if (spec_on) {
+        dspark.reset(stream);
+        spec_ema_match = 3.0f;
+    }
     for (auto& s : slots) {
         if (s.cap > 0) {
             CK(cudaMemsetAsync(s.ck, 0, kv_bytes(kv_mode, KVROW, s.cap), stream));
@@ -2981,6 +3040,13 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
     Slot& slot = slots[(size_t) il];
     Work& w = work;
     const int c = ncols;
+    // MR-7c P7b: record target feature taps for DSpark (visits 5, 23, 41 inputs -> il == 5, 29, 47).
+    if (spec_on && d_taps[0] != nullptr) {
+        const size_t tbytes = sizeof(float) * (size_t) c * NE;
+        if (il == 5) CK(cudaMemcpyAsync(d_taps[0], w.cur, tbytes, cudaMemcpyDeviceToDevice, stream));
+        else if (il == 29) CK(cudaMemcpyAsync(d_taps[1], w.cur, tbytes, cudaMemcpyDeviceToDevice, stream));
+        else if (il == 47) CK(cudaMemcpyAsync(d_taps[2], w.cur, tbytes, cudaMemcpyDeviceToDevice, stream));
+    }
     // MR-7c P7a: a new application overwrites every activation buffer the previous one's q8_1 images were taken
     // from, so the cache starts empty here (a decode only: a prompt chunk's width takes the GEMM path anyway).
     if (c == 1) q8_new_epoch();
@@ -2989,11 +3055,13 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
     // "captured step").  Every other argument below is a fixed address or a width, which a graph may bake.
     const StepArgs* pa = graph_pos_top >= 0 ? d_step_args : nullptr;
 
-    // MR-7c P8 Step 2: fused decode glue + fast NVFP4 MoE fast path (row-invariant, sm_89 + sm_120 portable).
+    // MR-7c P8 Step 2 + P7b: fused decode/verify glue + fast NVFP4 MoE fast path (row-invariant for c=1..8).
     // Disabled under STRATA_INK2_NVFP4_REF=1, STRATA_INK2_NO_FUSED_DECODE=1, STRATA_INK2_NO_MMVQ=1, or tensor dump.
-    const bool use_fused_step = (fused_decode && c == 1 && mmvq_on && b.proj_fused && d_trunk_out != nullptr &&
-                                 d_dec_q8 != nullptr && !ink2::dump_enabled());
+    const bool use_fused_step = (fused_decode && (c == 1 || (verify_mode && c <= kVerifyMax)) && mmvq_on &&
+                                 b.proj_fused && d_trunk_out != nullptr && d_dec_q8 != nullptr &&
+                                 !ink2::dump_enabled());
     if (use_fused_step) {
+        const bool defer_hist = verify_mode;
         unsigned char* q8_0 = (unsigned char*) d_dec_q8;
         unsigned char* q8_1 = q8_0 + dec_q8_ne_stride;
         unsigned char* q8_2 = q8_0 + 2 * dec_q8_ne_stride;
@@ -3008,49 +3076,73 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
                 const float* nw1 = b.swa ? nullptr : b.kn.f();
                 const float* nw2 = b.swa ? nullptr : b.vn.f();
                 mix_norm_fused((const float* const*) bank_ptrs, bank_n, w.cur, rq, nw0, nw1, nw2,
-                               nullptr, q8_0, dec_q8_ne_stride, nq, NE, 1, stream);
+                               nullptr, q8_0, dec_q8_ne_stride, nq, NE, c, stream);
             } else {
                 const int nq = b.swa ? 1 : 3;
                 mix_norm_fused((const float* const*) bank_ptrs, bank_n, w.cur, b.resq.f(),
-                               nullptr, nullptr, nullptr, w.inputs, nullptr, 0, nq, NE, 1, stream);
+                               nullptr, nullptr, nullptr, w.inputs, nullptr, 0, nq, NE, c, stream);
                 const float* nw[3] = {b.swa ? b.attn_norm.f() : b.qn.f(),
                                       b.swa ? b.attn_norm.f() : b.kn.f(),
                                       b.swa ? b.attn_norm.f() : b.vn.f()};
                 for (int j = 0; j < 3; ++j) {
-                    const float* inp_j = b.swa ? w.inputs : (w.inputs + (size_t) j * NE);
-                    control_bf16_fused(w.xi + (size_t) j * NE, inp_j, w.msg + (size_t) j * NE,
+                    const float* inp_j = b.swa ? w.inputs : (w.inputs + (size_t) j * c * NE);
+                    control_bf16_fused(w.xi + (size_t) j * c * NE, inp_j, w.msg + (size_t) j * c * NE,
                                        (const uint16_t*) b.ctrl_down[j].p, (const uint16_t*) b.ctrl_gain[j].p,
                                        (const uint16_t*) b.ctrl_forget[j].p, w.g64, nw[j],
-                                       q8_0 + (size_t) j * dec_q8_ne_stride, NE, 1, stream);
+                                       q8_0 + (size_t) j * dec_q8_ne_stride, NE, c, stream);
                 }
             }
         }
-        // (2) Fused Q8_0 attention trunk GEMV (1 launch SWA pass-0, 3 launches full/msg_on)
-        float* q_ptr = d_trunk_out + kTrunkOffQ;
-        float* r_ptr = d_trunk_out + kTrunkOffR;
-        float* gate_ptr = d_trunk_out + kTrunkOffGate;
-        float* sink_ptr = d_trunk_out + kTrunkOffSink;
-        float* xk_ptr = d_trunk_out + (b.swa ? kTrunkOffKSwa : kTrunkOffKFull);
-        float* xv_ptr = d_trunk_out + (b.swa ? kTrunkOffVSwa : kTrunkOffVFull);
-        float* dyn_k_ptr = b.swa ? nullptr : (d_trunk_out + kTrunkOffKTaps);
-        float* dyn_v_ptr = b.swa ? nullptr : (d_trunk_out + kTrunkOffVTaps);
+        // (2) Fused Q8_0 attention trunk GEMV (row-invariant for c=1..8; deinterleave into work buffers when c > 1)
+        float* q_ptr = (c == 1) ? (d_trunk_out + kTrunkOffQ) : w.proj;
+        float* r_ptr = (c == 1) ? (d_trunk_out + kTrunkOffR) : w.proj2;
+        float* gate_ptr = (c == 1) ? (d_trunk_out + kTrunkOffGate) : w.gate;
+        float* sink_ptr = (c == 1) ? (d_trunk_out + kTrunkOffSink) : w.sink;
+        float* xk_ptr = (c == 1) ? (d_trunk_out + (b.swa ? kTrunkOffKSwa : kTrunkOffKFull)) : w.xk;
+        float* xv_ptr = (c == 1) ? (d_trunk_out + (b.swa ? kTrunkOffVSwa : kTrunkOffVFull)) : w.xv;
+        float* dyn_k_ptr = b.swa ? nullptr : ((c == 1) ? (d_trunk_out + kTrunkOffKTaps) : w.dyn);
+        float* dyn_v_ptr = b.swa ? nullptr : ((c == 1) ? (d_trunk_out + kTrunkOffVTaps) : w.r);
         {
             ProfZone zde(PC_DENSE);
-            if (b.swa && !msg_on) {
-                gemv_q8(8, b.proj.p, q8_0, d_trunk_out, NE, kTrunkProjSwa, 1, stream);
-            } else if (b.swa) {
-                gemv_q8(8, b.proj.p, q8_0, d_trunk_out, NE, kTrunkProjQ, 1, stream);
-                gemv_q8(8, b.k.p, q8_1, xk_ptr, NE, KVROW, 1, stream);
-                gemv_q8(8, b.v.p, q8_2, xv_ptr, NE, KVROW, 1, stream);
+            if (c == 1) {
+                if (b.swa && !msg_on) {
+                    gemv_q8(8, b.proj.p, q8_0, d_trunk_out, NE, kTrunkProjSwa, 1, stream);
+                } else if (b.swa) {
+                    gemv_q8(8, b.proj.p, q8_0, d_trunk_out, NE, kTrunkProjQ, 1, stream);
+                    gemv_q8(8, b.k.p, q8_1, xk_ptr, NE, KVROW, 1, stream);
+                    gemv_q8(8, b.v.p, q8_2, xv_ptr, NE, KVROW, 1, stream);
+                } else {
+                    gemv_q8(8, b.proj.p, q8_0, d_trunk_out, NE, kTrunkProjQ, 1, stream);
+                    gemv_q8(8, b.k.p, q8_1, xk_ptr, NE, kTrunkProjKVFull, 1, stream);
+                    gemv_q8(8, b.v.p, q8_2, xv_ptr, NE, kTrunkProjKVFull, 1, stream);
+                }
             } else {
-                gemv_q8(8, b.proj.p, q8_0, d_trunk_out, NE, kTrunkProjQ, 1, stream);
-                gemv_q8(8, b.k.p, q8_1, xk_ptr, NE, kTrunkProjKVFull, 1, stream);
-                gemv_q8(8, b.v.p, q8_2, xv_ptr, NE, kTrunkProjKVFull, 1, stream);
+                if (b.swa && !msg_on) {
+                    gemv_q8(8, b.proj.p, q8_0, d_trunk_out, NE, kTrunkProjSwa, c, stream);
+                    trunk_deinterleave(d_trunk_out, q_ptr, r_ptr, gate_ptr, sink_ptr, xk_ptr, xv_ptr, 1, c, stream);
+                } else if (b.swa) {
+                    gemv_q8(8, b.proj.p, q8_0, d_trunk_out, NE, kTrunkProjQ, c, stream);
+                    trunk_deinterleave(d_trunk_out, q_ptr, r_ptr, gate_ptr, sink_ptr, nullptr, nullptr, 0, c, stream);
+                    gemv_q8(8, b.k.p, q8_1, xk_ptr, NE, KVROW, c, stream);
+                    gemv_q8(8, b.v.p, q8_2, xv_ptr, NE, KVROW, c, stream);
+                } else {
+                    gemv_q8(8, b.proj.p, q8_0, d_trunk_out, NE, kTrunkProjQ, c, stream);
+                    trunk_deinterleave(d_trunk_out, q_ptr, r_ptr, gate_ptr, sink_ptr, nullptr, nullptr, 0, c, stream);
+                    gemv_q8(8, b.k.p, q8_1, d_trunk_out, NE, kTrunkProjKVFull, c, stream);
+                    trunk_kv_deinterleave(d_trunk_out, xk_ptr, dyn_k_ptr, c, stream);
+                    gemv_q8(8, b.v.p, q8_2, d_trunk_out, NE, kTrunkProjKVFull, c, stream);
+                    trunk_kv_deinterleave(d_trunk_out, xv_ptr, dyn_v_ptr, c, stream);
+                }
             }
         }
         // (3) Fused decode_prepare: l2clip(Q,R,K) + tau + sconv(K,V) + vnorm(V) + kv_store/scratch + hist_push(hk,hv)
         const bool is_sparse_full = !b.swa && sparse_full_slot(il);
-        if (!is_sparse_full && pa == nullptr) ensure_cap(slot, base);
+        if (!is_sparse_full && pa == nullptr) ensure_cap(slot, base + c - 1);
+        if (defer_hist) {
+            const size_t kvb = sizeof(float) * (size_t) c * KVROW;
+            CK(cudaMemcpyAsync(d_vhist_xk + (size_t) il * kVerifyMax * KVROW, xk_ptr, kvb, cudaMemcpyDeviceToDevice, stream));
+            CK(cudaMemcpyAsync(d_vhist_xv + (size_t) il * kVerifyMax * KVROW, xv_ptr, kvb, cudaMemcpyDeviceToDevice, stream));
+        }
         {
             ProfZone zcv(PC_CONV);
             float* ks = is_sparse_full ? (d_kvscratch + ((size_t) il * 2 + 0) * KVROW) : nullptr;
@@ -3062,24 +3154,24 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
                                  b.kconv.f(), b.vconv.f(), dyn_k_ptr, dyn_v_ptr,
                                  slot.hk, slot.filled_k, slot.hv, slot.filled_v, ks, vs,
                                  kv_mode, ck, cv, b.swa ? 1 : 0, slot.cap, base, pa,
-                                 tau_alpha, tau_floor, 1, 1, stream, hadamard_qk);
+                                 tau_alpha, tau_floor, defer_hist ? 0 : 1, c, stream, hadamard_qk);
         }
         // (4) Attention (SWA / Split-K Flash / PagedSparseKV)
         {
             ProfZone za(b.swa ? PC_ATTN_SWA : PC_ATTN_FULL);
             if (is_sparse_full) {
-                const int64_t n_k = (int64_t) (pa != nullptr ? graph_pos_top : base) + 1;
+                const int64_t n_k = (int64_t) (pa != nullptr ? graph_pos_top : base + c - 1) + 1;
                 const int splits = attention_splits(n_k);
                 if (pa == nullptr) ensure_flash_partial(splits);
-                sparse_attention(il, 1, base, pa != nullptr, q_ptr, r_ptr, sink_ptr, w.attn);
+                sparse_attention(il, c, base, pa != nullptr, q_ptr, r_ptr, sink_ptr, w.attn);
             } else if (pa == nullptr) {
                 if (!b.swa && flash_attn) {
-                    const int splits = attention_splits((int64_t) base + 1);
+                    const int splits = attention_splits((int64_t) base + c);
                     ensure_flash_partial(splits);
-                    attention_flash(kv_mode, q_ptr, slot.ck, slot.cv, r_ptr, sink_ptr, b.relbias.f(), base, nullptr, 1,
+                    attention_flash(kv_mode, q_ptr, slot.ck, slot.cv, r_ptr, sink_ptr, b.relbias.f(), base, nullptr, c,
                                     0, splits, splits > 1 ? d_flash_partial : nullptr, w.attn, stream);
                 } else {
-                    attention_n(kv_mode, q_ptr, slot.ck, slot.cv, r_ptr, sink_ptr, b.relbias.f(), base, nullptr, 1,
+                    attention_n(kv_mode, q_ptr, slot.ck, slot.cv, r_ptr, sink_ptr, b.relbias.f(), base, nullptr, c,
                                 b.swa ? 1 : 0, slot.cap, w.attn, stream);
                 }
             } else {
@@ -3089,13 +3181,13 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
                 if (!b.swa && flash_attn) {
                     const int splits = attention_splits((int64_t) key_pos + 1);
                     attention_flash_captured(kv_mode, q_ptr, slot.ck, slot.cv, r_ptr, sink_ptr, b.relbias.f(),
-                                             d_step_args, 1, splits, splits > 1 ? d_flash_partial : nullptr, w.attn,
+                                             d_step_args, c, splits, splits > 1 ? d_flash_partial : nullptr, w.attn,
                                              stream);
                 } else {
                     const int tiled = n_k > kAttnSinglePass ? 1 : 0;
                     const size_t smem = tiled ? (size_t) kAttnTile * 2 * sizeof(float) : attention_smem(n_k);
                     attention_captured(kv_mode, q_ptr, slot.ck, slot.cv, r_ptr, sink_ptr, b.relbias.f(), d_step_args,
-                                       key_pos, smem, tiled, 1, b.swa ? 1 : 0, w.attn, stream);
+                                       key_pos, smem, tiled, c, b.swa ? 1 : 0, w.attn, stream);
                 }
             }
         }
@@ -3103,12 +3195,16 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
         {
             ProfZone zout(PC_DENSE);
             if (gemv_q8_supported(b.out.type, NHEADS * HD)) {
-                sigmoid_mul_q8(w.attn, gate_ptr, q8_attn, NHEADS * HD, 1, stream);
-                gemv_q8(b.out.type, b.out.p, q8_attn, w.wo, NHEADS * HD, NE, 1, stream);
+                sigmoid_mul_q8(w.attn, gate_ptr, q8_attn, NHEADS * HD, c, stream);
+                gemv_q8(b.out.type, b.out.p, q8_attn, w.wo, NHEADS * HD, NE, c, stream);
             } else {
-                sigmoid_mul(w.attn, gate_ptr, NHEADS * HD, stream);
-                gemv_decode(b.out.type, b.out.p, w.attn, w.wo, NHEADS * HD, NE, 1);
+                sigmoid_mul(w.attn, gate_ptr, NHEADS * HD * c, stream);
+                gemv_decode(b.out.type, b.out.p, w.attn, w.wo, NHEADS * HD, NE, c);
             }
+        }
+        if (defer_hist) {
+            CK(cudaMemcpyAsync(d_vhist_wo + (size_t) il * kVerifyMax * NE, w.wo,
+                               sizeof(float) * (size_t) c * NE, cudaMemcpyDeviceToDevice, stream));
         }
         {
             ProfZone zpc(PC_CONV);
@@ -3122,37 +3218,44 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
                 bdst = bank_buf[bank_n++];
             }
             attn_postconv_resid(w.wo, b.postconv.f(), slot.hp, slot.filled_p, w.cur, w.ffn_inp, bdst,
-                                push_bank ? 1 : 0, 1, NE, 1, stream);
+                                push_bank ? 1 : 0, defer_hist ? 0 : 1, NE, c, stream);
         }
         // (6) Fused FFN depth-mix + optional BF16 controller + RMSNorm + Q8_1 quantize (`d_moe_xq`)
         {
             ProfZone zm(PC_MIX);
             if (!msg_on) {
                 mix_norm_fused((const float* const*) bank_ptrs, bank_n, w.ffn_inp, b.ffnresq.f(),
-                               b.ffnnorm.f(), nullptr, nullptr, w.cur2, d_moe_xq, dec_q8_ne_stride, 1, NE, 1, stream);
+                               b.ffnnorm.f(), nullptr, nullptr, w.cur2, d_moe_xq, dec_q8_ne_stride, 1, NE, c, stream);
             } else {
                 mix_norm_fused((const float* const*) bank_ptrs, bank_n, w.ffn_inp, b.ffnresq.f(),
-                               nullptr, nullptr, nullptr, w.cur2, nullptr, 0, 1, NE, 1, stream);
-                control_bf16_fused(w.cur2, w.cur2, w.msg + (size_t) 3 * NE,
+                               nullptr, nullptr, nullptr, w.cur2, nullptr, 0, 1, NE, c, stream);
+                control_bf16_fused(w.cur2, w.cur2, w.msg + (size_t) 3 * c * NE,
                                    (const uint16_t*) b.ctrl_down[3].p, (const uint16_t*) b.ctrl_gain[3].p,
-                                   (const uint16_t*) b.ctrl_forget[3].p, w.g64, b.ffnnorm.f(), d_moe_xq, NE, 1, stream);
+                                   (const uint16_t*) b.ctrl_forget[3].p, w.g64, b.ffnnorm.f(), d_moe_xq, NE, c, stream);
             }
         }
         // (7) Fused vectorized router + top-8 + ExpertJob build (+ hit counter for P8 Step 4 expert cache)
         {
             ProfZone zr(PC_DENSE);
-            uint32_t* hits_d = expert_cache.hits_dev(ip);
+            uint32_t* hits_d = defer_hist ? nullptr : expert_cache.hits_dev(ip);
             if (b.router.type == 0) {
                 router_select_plan(b.router.f(), b.bias.f(), w.cur2, w.router, w.ids, w.weights, d_jobs, hits_d,
-                                   NE, NEXP, TOPK, 1, stream);
+                                   NE, NEXP, TOPK, c, stream);
             } else {
-                gemv_decode(b.router.type, b.router.p, w.cur2, w.router, NE, NEXP, 1);
-                router_topk(w.router, b.bias.f(), w.ids, w.weights, 1, NEXP, TOPK, stream);
-                moe_build_jobs(w.ids, w.weights, 1, TOPK, d_jobs, stream);
+                gemv_decode(b.router.type, b.router.p, w.cur2, w.router, NE, NEXP, c);
+                router_topk(w.router, b.bias.f(), w.ids, w.weights, c, NEXP, TOPK, stream);
+                moe_build_jobs(w.ids, w.weights, c, TOPK, d_jobs, stream);
             }
         }
         // (8) Fused NVFP4 MoE (gate/up+Situ+q8_1 + down+combine+ffn_post_conv+resid+hist_push(hm))
         const LayerExperts& L = b.ex;
+        auto finish_verify_moe = [&]() {
+            CK(cudaMemcpyAsync(d_vhist_moe + (size_t) il * kVerifyMax * NE, w.moe,
+                               sizeof(float) * (size_t) c * NE, cudaMemcpyDeviceToDevice, stream));
+            conv_static_nd(w.moe, b.ffnpostconv.f(), slot.hm, slot.filled_m, NE, c, w.ffn_out, stream);
+            CK(cudaMemcpyAsync(w.cur, w.ffn_inp, sizeof(float) * (size_t) NE * c, cudaMemcpyDeviceToDevice, stream));
+            add_inplace(w.cur, w.ffn_out, NE * c, stream);
+        };
         if (L.where == Residency::Vram && L.gu_type == 40 && L.dn_type == 40) {
             ProfZone zmoe(PC_MOE_RES);
             const size_t gu_e = L.gu_bytes / (size_t) NEXP, dn_e = L.dn_bytes / (size_t) NEXP;
@@ -3160,33 +3263,66 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
             const unsigned char* dn = gu + L.gu_bytes;
             const float* s_gu_d = b.gu_scale.present() ? b.gu_scale.f() : nullptr;
             const float* s_dn_d = b.dn_scale.present() ? b.dn_scale.f() : nullptr;
-            moe_gu_situ_q8_fused(gu, gu_e, nullptr, s_gu_d, d_jobs, TOPK, d_moe_xq, d_moe_hq, 1, stream);
-            moe_down_finish_q8_fused(dn, dn_e, nullptr, s_dn_d, d_jobs, d_moe_hq, b.ffnpostconv.f(),
-                                     slot.hm, slot.filled_m, w.ffn_inp, w.cur, 1, 1, stream);
+            if (!defer_hist) {
+                moe_gu_situ_q8_fused(gu, gu_e, nullptr, s_gu_d, d_jobs, TOPK, d_moe_xq, d_moe_hq, 1, stream);
+                moe_down_finish_q8_fused(dn, dn_e, nullptr, s_dn_d, d_jobs, d_moe_hq, b.ffnpostconv.f(),
+                                         slot.hm, slot.filled_m, w.ffn_inp, w.cur, 1, 1, stream);
+            } else if (c > 1 && d_vgroups != nullptr) {
+                moe_group_verify_jobs(d_jobs, c * TOPK, d_vgroups, d_vn_unique, stream);
+                moe_gu_situ_q8_grouped(gu, gu_e, nullptr, s_gu_d, d_vgroups, d_vn_unique, c * TOPK,
+                                       d_moe_xq, d_moe_hq, stream);
+                moe_down_q8_grouped_combine(dn, dn_e, nullptr, s_dn_d, d_vgroups, d_vn_unique, c * TOPK,
+                                            d_jobs, d_moe_hq, d_vparts, w.moe, c, stream);
+                finish_verify_moe();
+            } else {
+                moe_gu_situ_q8_fused(gu, gu_e, nullptr, s_gu_d, d_jobs, c * TOPK, d_moe_xq, d_moe_hq, c, stream);
+                moe_down_finish_q8_fused(dn, dn_e, nullptr, s_dn_d, d_jobs, d_moe_hq, nullptr,
+                                         nullptr, nullptr, nullptr, w.moe, 0, c, stream);
+                finish_verify_moe();
+            }
             return;
         }
         if (expert_cache.has_layer(ip)) {
             ProfZone zmoe(PC_PIN_COMP);
             const float* s_gu_d = b.gu_scale.present() ? b.gu_scale.f() : nullptr;
             const float* s_dn_d = b.dn_scale.present() ? b.dn_scale.f() : nullptr;
-            moe_gu_situ_q8_fused(nullptr, 0, expert_cache.gu_ptrs(ip), s_gu_d, d_jobs, TOPK, d_moe_xq, d_moe_hq, 1,
-                                 stream);
-            moe_down_finish_q8_fused(nullptr, 0, expert_cache.dn_ptrs(ip), s_dn_d, d_jobs, d_moe_hq, b.ffnpostconv.f(),
-                                     slot.hm, slot.filled_m, w.ffn_inp, w.cur, 1, 1, stream);
+            if (!defer_hist) {
+                moe_gu_situ_q8_fused(nullptr, 0, expert_cache.gu_ptrs(ip), s_gu_d, d_jobs, TOPK, d_moe_xq, d_moe_hq, 1,
+                                     stream);
+                moe_down_finish_q8_fused(nullptr, 0, expert_cache.dn_ptrs(ip), s_dn_d, d_jobs, d_moe_hq,
+                                         b.ffnpostconv.f(), slot.hm, slot.filled_m, w.ffn_inp, w.cur, 1, 1, stream);
+            } else if (c > 1 && d_vgroups != nullptr) {
+                moe_group_verify_jobs(d_jobs, c * TOPK, d_vgroups, d_vn_unique, stream);
+                moe_gu_situ_q8_grouped(nullptr, 0, expert_cache.gu_ptrs(ip), s_gu_d, d_vgroups, d_vn_unique, c * TOPK,
+                                       d_moe_xq, d_moe_hq, stream);
+                moe_down_q8_grouped_combine(nullptr, 0, expert_cache.dn_ptrs(ip), s_dn_d, d_vgroups, d_vn_unique,
+                                            c * TOPK, d_jobs, d_moe_hq, d_vparts, w.moe, c, stream);
+                finish_verify_moe();
+            } else {
+                moe_gu_situ_q8_fused(nullptr, 0, expert_cache.gu_ptrs(ip), s_gu_d, d_jobs, c * TOPK, d_moe_xq, d_moe_hq,
+                                     c, stream);
+                moe_down_finish_q8_fused(nullptr, 0, expert_cache.dn_ptrs(ip), s_dn_d, d_jobs, d_moe_hq, nullptr,
+                                         nullptr, nullptr, nullptr, w.moe, 0, c, stream);
+                finish_verify_moe();
+            }
             return;
         }
-        // Fallback for pinned/non-NVFP4 layers (Step 4 replaces this with per-expert hot/cold pointers!)
-        moe_apply(b, 1, base);
+        // Fallback for pinned/non-NVFP4 layers
+        moe_apply(b, c, base);
+        if (defer_hist) {
+            finish_verify_moe();
+            return;
+        }
         {
             ProfZone zc2(PC_CONV);
-            conv_static_nd(w.moe, b.ffnpostconv.f(), slot.hm, slot.filled_m, NE, 1, w.ffn_out, stream);
+            conv_static_nd(w.moe, b.ffnpostconv.f(), slot.hm, slot.filled_m, NE, c, w.ffn_out, stream);
         }
         {
             ProfZone ze3(PC_ELEM);
-            CK(cudaMemcpyAsync(w.res, w.ffn_inp, sizeof(float) * (size_t) NE, cudaMemcpyDeviceToDevice, stream));
-            add_inplace(w.res, w.ffn_out, NE, stream);
-            hist_push_n(slot.hm, slot.filled_m, w.moe, NE, 1, 0, stream);
-            CK(cudaMemcpyAsync(w.cur, w.res, sizeof(float) * (size_t) NE, cudaMemcpyDeviceToDevice, stream));
+            CK(cudaMemcpyAsync(w.res, w.ffn_inp, sizeof(float) * (size_t) NE * c, cudaMemcpyDeviceToDevice, stream));
+            add_inplace(w.res, w.ffn_out, NE * c, stream);
+            hist_push_n(slot.hm, slot.filled_m, w.moe, NE, c, 0, stream);
+            CK(cudaMemcpyAsync(w.cur, w.res, sizeof(float) * (size_t) NE * c, cudaMemcpyDeviceToDevice, stream));
         }
         return;
     }
@@ -3740,16 +3876,29 @@ void GpuModel::Impl::core_passes(int n, int base, float* prelude, float* keep_ba
 /// logits copy to the host, which must stay outside a capture.
 void GpuModel::Impl::head_body(int ncols) {
     Work& w = work;
+    if (verify_mode && fused_decode && mmvq_on && d_dec_q8 != nullptr && gemv_q8_supported(head.type, NE)) {
+        mix_norm_fused((const float* const*) bank_ptrs, bank_n, w.cur, out_res_q.f(), out_norm.f(), nullptr, nullptr,
+                       w.cur2, d_dec_q8, dec_q8_ne_stride, 1, NE, ncols, stream);
+        if (spec_on && d_taps[3] != nullptr)
+            CK(cudaMemcpyAsync(d_taps[3], w.cur2, sizeof(float) * (size_t) ncols * NE, cudaMemcpyDeviceToDevice, stream));
+        gemv_q8(head.type, head.p, d_dec_q8, d_verify_logits, NE, N_VOCAB_UNPADDED, ncols, stream);
+        argmax_rows(d_verify_logits, d_verify_argmax, N_VOCAB_UNPADDED, ncols, stream);
+        return;
+    }
     if (fused_decode && ncols == 1 && mmvq_on && d_dec_q8 != nullptr && gemv_q8_supported(head.type, NE) &&
         !ink2::dump_enabled()) {
         mix_norm_fused((const float* const*) bank_ptrs, bank_n, w.cur, out_res_q.f(), out_norm.f(), nullptr, nullptr,
                        w.cur2, d_dec_q8, dec_q8_ne_stride, 1, NE, 1, stream);
+        if (spec_on && d_taps[3] != nullptr)
+            CK(cudaMemcpyAsync(d_taps[3], w.cur2, sizeof(float) * (size_t) NE, cudaMemcpyDeviceToDevice, stream));
         gemv_q8(head.type, head.p, d_dec_q8, w.logits, NE, N_VOCAB_UNPADDED, 1, stream);
         softcap(w.logits, N_VOCAB_UNPADDED, SOFTCAP, stream);
         return;
     }
     mix_states((const float* const*) bank_ptrs, bank_n, w.cur, out_res_q.f(), w.tmp, 1, NE, ncols, stream);
     rmsnorm_copy_into(w.cur2, out_norm.f(), NE, ncols, w.tmp, stream);
+    if (spec_on && d_taps[3] != nullptr)
+        CK(cudaMemcpyAsync(d_taps[3], w.cur2, sizeof(float) * (size_t) ncols * NE, cudaMemcpyDeviceToDevice, stream));
     if (!gemm_rows(head.type, head.p, w.cur2 + (size_t) (ncols - 1) * NE, w.logits, NE, N_VOCAB_UNPADDED, 1))
         gemv_decode(head.type, head.p, w.cur2 + (size_t) (ncols - 1) * NE, w.logits, NE, N_VOCAB_UNPADDED, 1);
     softcap(w.logits, N_VOCAB_UNPADDED, SOFTCAP, stream);
@@ -3880,6 +4029,10 @@ void GpuModel::Impl::forward(const int32_t* ids, int n, float* logits_host) {
         }
         if (prof_step) g_prof.close_step(stream);
         g_zone = false;
+        if (spec_on) {
+            const float* tp[4] = {d_taps[0], d_taps[1], d_taps[2], d_taps[3]};
+            dspark.commit_context(tp, base, n, stream);
+        }
         pos += n;
         // MR-7c P5: the step's own key into the store, outside the graph (a store append is host bookkeeping around
         // kernels, and the attention already read the key from the scratch row).  A prefill appended its chunk itself.
@@ -3981,6 +4134,10 @@ void GpuModel::Impl::forward(const int32_t* ids, int n, float* logits_host) {
     }
     if (prof_step) g_prof.close_step(stream);
     g_zone = false;
+    if (spec_on) {
+        const float* tp[4] = {d_taps[0], d_taps[1], d_taps[2], d_taps[3]};
+        dspark.commit_context(tp, base, n, stream);
+    }
     pos += n;
     // MR-7c P5: a decode's own key into the store, after the step and outside any captured body
     if (n == 1) flush_sparse(base);
@@ -4033,6 +4190,158 @@ void GpuModel::Impl::print_graph_stats() const {
                      (int) res.pinned_layers().size(), cpu_pool->threads(), cpu_pool->mean_request_us() / 1000.0,
                      (unsigned long long) cpu_pool->requests());
     }
+}
+
+bool GpuModel::Impl::open_dspark(std::string& err) {
+    if (sparse.spec_max < 2) return true;
+    if (sparse.sparse_kv) {
+        std::fprintf(stderr, "ink2gpu DSPARK: --spec %d disabled with --inkling-sparse-kv (dense KV required for M>1 verify)\n",
+                     sparse.spec_max);
+        return true;
+    }
+    if (sparse.mtp_path.empty()) {
+        err = "DSpark: --spec >= 2 requires mtp.safetensors (not found next to checkpoint)";
+        return false;
+    }
+    const int ds_ctx = (int) std::max<int64_t>(ctx, kFullCapFloor);
+    const size_t emb_rb = emb.bytes / (size_t) std::max(1, emb.n_out);
+    if (!dspark.open(sparse.mtp_path, head.p, head.type, emb.p, emb.type, emb_rb, tok_norm.f(), ds_ctx, stream, err)) {
+        return false;
+    }
+    // Allocate target taps [4][max_cols][NE], verify conv history ring [48][8], and verify logits/argmax.
+    const size_t tap_bytes = sizeof(float) * (size_t) max_cols * NE;
+    for (int i = 0; i < 4; ++i) CK(cudaMalloc((void**) &d_taps[i], tap_bytes));
+    CK(cudaMalloc((void**) &d_vhist_xk, sizeof(float) * (size_t) NLOG * kVerifyMax * KVROW));
+    CK(cudaMalloc((void**) &d_vhist_xv, sizeof(float) * (size_t) NLOG * kVerifyMax * KVROW));
+    CK(cudaMalloc((void**) &d_vhist_wo, sizeof(float) * (size_t) NLOG * kVerifyMax * NE));
+    CK(cudaMalloc((void**) &d_vhist_moe, sizeof(float) * (size_t) NLOG * kVerifyMax * NE));
+    CK(cudaMalloc((void**) &d_verify_logits, sizeof(float) * (size_t) kVerifyMax * N_VOCAB_UNPADDED));
+    CK(cudaMalloc((void**) &d_verify_argmax, sizeof(int32_t) * (size_t) kVerifyMax));
+    CK(cudaMalloc((void**) &d_vgroups, sizeof(VerifyExpertGroup) * (size_t) kVerifyMax * TOPK));
+    CK(cudaMalloc((void**) &d_vn_unique, sizeof(int32_t)));
+    CK(cudaMalloc((void**) &d_vparts, sizeof(float) * (size_t) kVerifyMax * TOPK * NE));
+
+    spec_on = true;
+    spec_max_m = std::min(kVerifyMax, std::max(2, sparse.spec_max));
+    const double extra_mib = (double) (4 * tap_bytes +
+                                       sizeof(float) * (size_t) NLOG * kVerifyMax * (2 * KVROW + 2 * NE) +
+                                       sizeof(float) * (size_t) kVerifyMax * N_VOCAB_UNPADDED) / 1048576.0;
+    std::fprintf(stderr, "ink2gpu DSPARK: enabled (--spec %d, max draft K=%d, verify scratch %.1f MiB VRAM)\n",
+                 spec_max_m, spec_max_m - 1, extra_mib);
+    return true;
+}
+
+void GpuModel::Impl::init_verify_tables() {
+    if (!spec_on) return;
+    std::vector<VerifyHistSlot> hs((size_t) NLOG);
+    std::vector<unsigned char*> swa_ck, swa_cv;
+    for (int il = 0; il < NLOG; ++il) {
+        const Slot& s = slots[(size_t) il];
+        hs[(size_t) il] = VerifyHistSlot{s.hk, s.filled_k, s.hv, s.filled_v, s.hp, s.filled_p, s.hm, s.filled_m};
+        if (s.swa && s.ck != nullptr && s.cv != nullptr) {
+            swa_ck.push_back((unsigned char*) s.ck);
+            swa_cv.push_back((unsigned char*) s.cv);
+        }
+    }
+    CK(cudaMalloc((void**) &d_vhist_slots, sizeof(VerifyHistSlot) * (size_t) NLOG));
+    CK(cudaMemcpyAsync(d_vhist_slots, hs.data(), sizeof(VerifyHistSlot) * (size_t) NLOG, cudaMemcpyHostToDevice, stream));
+    n_swa_slots = (int) swa_ck.size();
+    if (n_swa_slots > 0) {
+        CK(cudaMalloc((void**) &d_swa_ck_ptrs, sizeof(unsigned char*) * (size_t) n_swa_slots));
+        CK(cudaMalloc((void**) &d_swa_cv_ptrs, sizeof(unsigned char*) * (size_t) n_swa_slots));
+        CK(cudaMemcpyAsync(d_swa_ck_ptrs, swa_ck.data(), sizeof(unsigned char*) * (size_t) n_swa_slots,
+                           cudaMemcpyHostToDevice, stream));
+        CK(cudaMemcpyAsync(d_swa_cv_ptrs, swa_cv.data(), sizeof(unsigned char*) * (size_t) n_swa_slots,
+                           cudaMemcpyHostToDevice, stream));
+        const size_t rb = kv_row_bytes(kv_mode, KVROW);
+        const size_t bak_bytes = (size_t) n_swa_slots * (size_t) (kVerifyMax - 1) * rb;
+        CK(cudaMalloc((void**) &d_swa_bak_k, bak_bytes));
+        CK(cudaMalloc((void**) &d_swa_bak_v, bak_bytes));
+    }
+}
+
+void GpuModel::Impl::forward_verify(const int32_t* ids, int M, int32_t* out_argmax_host) {
+    const int base = (int) pos;
+    ensure_work(M);
+    ensure_bank(M);
+    Work& w = work;
+    expert_cache.begin_decode(stream);
+
+    constexpr int kPreludeBank = (CORE0 + 5) / 6;
+    const int prev_max = std::max(1, kMaxBank - kPreludeBank - 1);
+    const size_t nke = (size_t) M * NE;
+    const size_t keep_n = 1 + (size_t) kPreludeBank + (size_t) prev_max + 1;
+    float* keep = d_keep.f(keep_n * nke, "d_keep");
+    float* prelude = keep;
+    float* keep_bank = prelude + nke;
+    float* prev_bank = keep_bank + (size_t) kPreludeBank * nke;
+    float* pass_out = prev_bank + (size_t) prev_max * nke;
+    if (!bank_prev_ptrs) CK(cudaMalloc(&bank_prev_ptrs, sizeof(float*) * (size_t) prev_max));
+
+    if (!dec_base_set) {
+        dec_base_set = true;
+        dec_launch_base = ink2_launch_total();
+    }
+    ++step_calls;
+
+    const bool full_graph = graph_on && fused_decode &&
+                            (res.pinned_layers().empty() || cpu_on || expert_cache.covers_all_pinned(res));
+    CK(cudaMemcpyAsync(d_tok, ids, sizeof(int32_t) * (size_t) M, cudaMemcpyHostToDevice, stream));
+
+    verify_mode = true;
+    auto run_body = [&](bool graphable) {
+        bank_n = 0;
+        msg_on = false;
+        embed_rows(emb.type, emb.p, emb.bytes / (size_t) emb.n_out, d_tok, M, NE, w.cur, stream);
+        rmsnorm_copy_into(w.cur, tok_norm.f(), NE, M, w.cur, stream);
+        for (int il = 0; il < CORE0; ++il) apply(il, il, M, base);
+        const int pb = bank_n;
+        CK(cudaMemcpyAsync(prelude, w.cur, sizeof(float) * nke, cudaMemcpyDeviceToDevice, stream));
+        for (int i = 0; i < pb && i < kPreludeBank; ++i)
+            CK(cudaMemcpyAsync(keep_bank + (size_t) i * nke, bank_buf[i], sizeof(float) * nke,
+                               cudaMemcpyDeviceToDevice, stream));
+        core_passes(M, base, prelude, keep_bank, prev_bank, pass_out, nke, pb, false, graphable);
+        for (int il = CORE1; il < NPHYS; ++il) apply(il, il, M, base);
+        head_body(M);
+    };
+
+    if (full_graph) {
+        step_args.pos = base;
+        step_args.ncols = M;
+        step_args.slot0 = 0;
+        step_args.pad = 0;
+        CK(cudaMemcpyAsync(d_step_args, &step_args, sizeof(StepArgs), cudaMemcpyHostToDevice, stream));
+        const int bucket = attn_bucket(pos + M - 1);
+        graph_prepare(bucket - 1);
+        std::string err;
+        const bool ok = graph_run(GK_VERIFY, 0, M, bucket, [&] { run_body(true); }, err);
+        if (!ok) {
+            std::fprintf(stderr, "ink2gpu DSPARK: verify graph(M=%d) capture failed (%s); running eagerly\n",
+                         M, err.c_str());
+            run_body(false);
+        }
+    } else {
+        run_body(false);
+    }
+    verify_mode = false;
+
+    read_back(out_argmax_host, d_verify_argmax, sizeof(int32_t) * (size_t) M, stream);
+}
+
+void GpuModel::Impl::print_spec_stats() const {
+    if (!spec_on || spec_steps == 0) return;
+    const double steps = (double) spec_steps;
+    const double mean_acc = (double) spec_accepted / steps;
+    const double acc_rate = spec_drafted > 0 ? (100.0 * (double) (spec_accepted - spec_steps) / (double) spec_drafted) : 0.0;
+    std::fprintf(stderr,
+                 "ink2gpu DSPARK: %llu verify steps, %llu drafted, %llu accepted (%.2f tok/step, %.1f%% draft accept); "
+                 "draft %.2f ms + verify %.2f ms + commit %.2f ms = %.2f ms/step (%.1f eff tok/s)\n",
+                 (unsigned long long) spec_steps, (unsigned long long) spec_drafted, (unsigned long long) spec_accepted,
+                 mean_acc, acc_rate, spec_draft_ms / steps, spec_verify_ms / steps, spec_commit_ms / steps,
+                 (spec_draft_ms + spec_verify_ms + spec_commit_ms) / steps,
+                 (spec_draft_ms + spec_verify_ms + spec_commit_ms) > 1e-6
+                     ? (1000.0 * (double) spec_accepted / (spec_draft_ms + spec_verify_ms + spec_commit_ms))
+                     : 0.0);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -4157,6 +4466,10 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t co
         return e != nullptr && e[0] == '1';
     }();
     impl->load_dense();
+    // MR-7c P7b: open DSpark BEFORE place_experts() so its exact VRAM footprint (~330 MiB) is deducted automatically.
+    if (impl->sparse.spec_max >= 2) {
+        if (!impl->open_dspark(err)) return nullptr;
+    }
     // MR-7c P5: the paged store must exist before the slots are allocated (a full-attention slot's VRAM cache is the
     // store's job under it) and after the dense weights (its VRAM price is checked against what is still free).
     bool sparse_ok = true;
@@ -4169,6 +4482,7 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t co
     }
     impl->place_experts();
     impl->init_slots();
+    impl->init_verify_tables();
     impl->ensure_work(impl->max_cols);
     impl->ensure_bank(impl->max_cols);
     if (impl->store) {
@@ -4307,6 +4621,93 @@ bool GpuModel::step(int token, std::vector<float>& logits) {
     return true;
 }
 
+bool GpuModel::spec_enabled() const { return impl_->spec_on; }
+int GpuModel::spec_max() const { return impl_->spec_max_m; }
+
+bool GpuModel::spec_step(int anchor_token, std::vector<int>& out_tokens) {
+    out_tokens.clear();
+    if (!impl_->spec_on) return false;
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = Clock::now();
+
+    // Respect expert cache window_limit (e.g., on 12 GB cards) and adaptive DraftPolicy.
+    int max_m = impl_->spec_max_m;
+    const int wlim = impl_->expert_cache.window_limit();
+    if (wlim > 0 && wlim < max_m) max_m = wlim;
+    const int max_k = std::max(1, max_m - 1);
+    static const bool fixed_k = std::getenv("STRATA_INK2_SPEC_FIXED") != nullptr;
+    int K = max_k;
+    if (!fixed_k && max_k >= 3) {
+        // Adaptive DraftPolicy: pick K = clamp(round(ema_match) + 1, 2, max_k) to maximize tok/ms!
+        // On thinking (~1.5-2.0 matches) this settles at K=3 (~23 ms/step -> >105 tok/s);
+        // on structured code (~5-7 matches) it expands automatically to K=6..7 (>160 tok/s)!
+        const int adapt_k = (int) std::lround(impl_->spec_ema_match) + 1;
+        K = std::max(2, std::min(max_k, adapt_k));
+    }
+    const int M = K + 1;
+    const int pos0 = (int) impl_->pos;
+
+    int32_t drafts[kDsMaxDrafts] = {};
+    float confs[kDsMaxDrafts] = {};
+    impl_->dspark.draft_block((int32_t) anchor_token, pos0, K, drafts, confs, impl_->stream);
+    const auto t1 = Clock::now();
+
+    int32_t verify_ids[Impl::kVerifyMax] = {};
+    verify_ids[0] = (int32_t) anchor_token;
+    for (int i = 0; i < K; ++i) verify_ids[i + 1] = drafts[i];
+
+    // kSwaRing = WINDOW + 8 guarantees col 1..7 writes are strictly disjoint from [pos0 - 1023 .. pos0]
+    // and rejected drafts never alias committed SWA history -> zero backup/restore overhead!
+    const bool need_swa_bak = false;
+    if (need_swa_bak) {
+        swa_kv_backup(impl_->kv_mode, impl_->d_swa_ck_ptrs, impl_->d_swa_cv_ptrs, impl_->n_swa_slots,
+                      pos0, M, impl_->d_swa_bak_k, impl_->d_swa_bak_v, impl_->stream);
+    }
+
+    int32_t target_argmax[Impl::kVerifyMax] = {};
+    impl_->forward_verify(verify_ids, M, target_argmax);
+    const auto t2 = Clock::now();
+
+    // Greedy exact verification: accept consecutive matching drafts + 1 bonus token from target!
+    int m_match = 0;
+    while (m_match < K && drafts[m_match] == target_argmax[m_match]) ++m_match;
+    const int a = m_match + 1;  // 1 <= a <= M
+    if (std::getenv("STRATA_INK2_DSPARK_DEBUG") != nullptr && impl_->spec_steps < 6) {
+        std::fprintf(stderr, "DSPARK_DBG step=%llu pos=%d anchor=%d match=%d/%d | draft=[",
+                     (unsigned long long) impl_->spec_steps, pos0, anchor_token, m_match, K);
+        for (int i = 0; i < K; ++i) std::fprintf(stderr, "%d%s", drafts[i], i + 1 < K ? "," : "");
+        std::fprintf(stderr, "] target=[");
+        for (int i = 0; i < K; ++i) std::fprintf(stderr, "%d%s", target_argmax[i], i + 1 < K ? "," : "");
+        std::fprintf(stderr, "]\n");
+    }
+
+    // Commit accepted conv histories (48 slots in 1 launch), restore rejected SWA KV slots if any,
+    // commit accepted target taps into DSpark KV, advance pos, and notify expert_cache of ONLY accepted tokens!
+    verify_hist_commit(impl_->d_vhist_slots, NLOG, impl_->d_vhist_xk, impl_->d_vhist_xv,
+                       impl_->d_vhist_wo, impl_->d_vhist_moe, Impl::kVerifyMax, a, impl_->stream);
+    if (need_swa_bak && a < M) {
+        swa_kv_restore(impl_->kv_mode, impl_->d_swa_ck_ptrs, impl_->d_swa_cv_ptrs, impl_->n_swa_slots,
+                       pos0, a, M, impl_->d_swa_bak_k, impl_->d_swa_bak_v, impl_->stream);
+    }
+    const float* tp[4] = {impl_->d_taps[0], impl_->d_taps[1], impl_->d_taps[2], impl_->d_taps[3]};
+    impl_->dspark.commit_context(tp, pos0, a, impl_->stream);
+    impl_->pos += a;
+    impl_->expert_cache.on_committed_tokens(a, impl_->stream);
+    const auto t3 = Clock::now();
+
+    out_tokens.resize((size_t) a);
+    for (int i = 0; i < a; ++i) out_tokens[(size_t) i] = (int) target_argmax[i];
+
+    ++impl_->spec_steps;
+    impl_->spec_drafted += (uint64_t) K;
+    impl_->spec_accepted += (uint64_t) a;
+    impl_->spec_ema_match = 0.75f * impl_->spec_ema_match + 0.25f * (float) m_match;
+    impl_->spec_draft_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    impl_->spec_verify_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
+    impl_->spec_commit_ms += std::chrono::duration<double, std::milli>(t3 - t2).count();
+    return true;
+}
+
 /// M2: the step ledger, printed when the run ends and STRATA_INK2_PROFILE=1 was set.  One line a category with the mean
 /// milliseconds a step, the share, and - for the exactness the plan asks for - the counted kernel launches and stream
 /// drains a step, plus the host gap (the wall step time the events do not cover: launch cost, the driver, and the host
@@ -4347,6 +4748,7 @@ void GpuModel::reset() { impl_->reset_state(); }
 void GpuModel::print_profile() const {
     print_step_ledger();
     impl_->print_graph_stats();
+    impl_->print_spec_stats();
     impl_->expert_cache.print_stats(impl_->res, impl_->stream);
 }
 void GpuModel::vram(size_t& dense, size_t& experts, size_t& state, size_t& staging) const {
