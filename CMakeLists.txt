@@ -917,6 +917,37 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(strata-g4ref src/gemma4/g4ref.cu)
   target_include_directories(strata-g4ref PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata-g4ref PRIVATE strata_kernels strata_warnings ${_strata_gpu_runtime_target})
+  # MM2b-3 / G1a: the Gemma 4 26B-A4B backend - the same family's engine path, in its own module (src/models/gemma4/),
+  # registered through src/models/backends.cpp like every other family.  `strata-q36 --model <gemma4.gguf>` reaches it.
+  # g4_test_parity is gate E1 (the global layers' proportional RoPE, and then the forward's own parity lanes): it needs no
+  # forward for E1, only the checkpoint's own rope_freqs table.
+  add_library(strata_gemma4 STATIC src/models/gemma4/g4_glue.cu src/models/gemma4/g4_attn.cu
+                                 src/models/gemma4/g4_attn_mma.cu src/models/gemma4/g4_forward.cu
+                                 src/models/gemma4/g4_backend.cpp)
+  target_include_directories(strata_gemma4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
+  target_link_libraries(strata_gemma4 PUBLIC strata_runtime strata_artifact strata_warnings
+                                  PRIVATE ${_strata_gpu_runtime_target})
+  # The exact lane is bit-identical to src/gemma4/g4ref.cu, so these files are built WITHOUT --use_fast_math: the flag
+  # changes tanhf/expf and would move every logit gate E2 compares (the same rule the Inkling 2 kernels follow).
+  set_source_files_properties(src/models/gemma4/g4_glue.cu src/models/gemma4/g4_attn.cu
+                              src/models/gemma4/g4_attn_mma.cu src/models/gemma4/g4_forward.cu
+                              PROPERTIES COMPILE_OPTIONS "")
+  add_executable(g4_run src/models/gemma4/g4_run.cpp)
+  target_include_directories(g4_run PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src
+                                            ${_strata_gpu_include_directories})
+  target_link_libraries(g4_run PRIVATE strata_gemma4 ${_strata_gpu_runtime_target})
+  strata_utf8_manifest(g4_run)
+  add_executable(g4_test_parity src/models/gemma4/g4_test_parity.cpp)
+  target_include_directories(g4_test_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src
+                                                  ${_strata_gpu_include_directories})
+  target_link_libraries(g4_test_parity PRIVATE strata_gemma4 strata_artifact strata_warnings
+                                              ${_strata_gpu_runtime_target})
+  strata_utf8_manifest(g4_test_parity)
+  # E1 needs a checkpoint path (the gate reads the file's own rope_freqs table and geometry), so it is not a ctest;
+  # a box without the checkpoint must skip it rather than fail.  g4_test_parity --model <gemma4.gguf> is the gate.
+  add_test(NAME g4_test_parity_usage COMMAND g4_test_parity)
+  set_tests_properties(g4_test_parity_usage PROPERTIES WILL_FAIL TRUE TIMEOUT 60)
   # the engine path for the same family (serve protocol, prompt chunks, decode graph): src/models/qwen36/, a
   # library that `strata` switches to for a qwen35moe model (the family switch at the top of its main) and that
   # strata-q36 wraps on its own.  Not on gfx906 (#3172, #3271): it calls cuBLAS entry points the wave64 compat layer does
@@ -1008,8 +1039,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   set_source_files_properties(src/models/qwen36/q36_swq.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
   target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
+  # MM2b-3 (G1a): src/models/backends.cpp names every family, so the manifest's library links each family's module.
   target_link_libraries(strata_qwen35 PRIVATE strata_runtime strata_memory strata_inkling2 strata_prefill strata_kernels
-                                  strata_warnings ${_strata_gpu_runtime_target})
+                                  strata_gemma4 strata_warnings ${_strata_gpu_runtime_target})
   if(STRATA_NATIVE_EXPERTS)
     # the hybrid mode (experts that do not all fit in VRAM): the CPU expert pool on ggml-cpu's arithmetic
     target_link_libraries(strata_qwen35 PRIVATE strata_kernels_cpu)
@@ -3141,3 +3173,5 @@ option(STRATA_BUILD_SPLIT "Build strata-split: sFNX's split-every-layer engine, 
 if(STRATA_BUILD_SPLIT)
   add_subdirectory(src/split)
 endif()
+
+
