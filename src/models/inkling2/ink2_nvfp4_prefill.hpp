@@ -13,6 +13,9 @@ namespace strata::ink2gpu::fp4pf {
 /// Returns true if the compiled Blackwell `sm_120a` mxf4nvf4 FP4 Tensor Core kernel is active on this device.
 bool fp4_tc_available();
 
+/// Pre-load CUDA module and configure dynamic SMEM attributes at model open (avoids cold lazy-load stall on first prefill).
+void warmup();
+
 /// Scratch byte requirement for `moe_2term_grouped` given max `n_jobs = max_ncols * TOPK`.
 /// Note: output `D_f32` reuses `work.parts` (already `n_jobs * NE * 4` B), so this only covers
 /// `Q0/Q1` (`2 * n_jobs * 1296` B) + `gs0/gs1` (`2 * n_jobs * 4` B) + `H_f32` (`n_jobs * NFF * 4` B) + plan metadata.

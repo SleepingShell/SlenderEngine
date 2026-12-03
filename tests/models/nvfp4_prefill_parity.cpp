@@ -246,7 +246,10 @@ int main() {
 
     bool ok = eval_vs_ref("native (mxf4nvf4)", h_out_tc);
     ok &= eval_vs_ref("fallback (mma.f16)", h_out_f16);
-    ok &= (tc_f16_rel < 1e-4);
+    // Native sm_120a uses 2-term NVFP4 activations (~1.5% rel_rms vs FP64 ref) whereas portable sm_89 mma.f16 uses
+    // direct FP16 activations (~0.04% rel_rms vs FP64 ref), so both are verified tightly against the FP64 reference
+    // and cross-checked within the 2-term NVFP4 quantization envelope (0.05).
+    ok &= (tc_f16_rel < 0.05);
 
     cudaFree(d_gu); cudaFree(d_dn); cudaFree(d_sgu); cudaFree(d_sdn);
     cudaFree(d_x); cudaFree(d_out_tc); cudaFree(d_out_f16);

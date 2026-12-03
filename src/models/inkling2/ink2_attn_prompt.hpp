@@ -9,6 +9,9 @@ namespace strata::ink2gpu {
 /// STRATA_INK2_NO_TC_PREFILL is not set.
 bool attn_prompt_tc_available();
 
+/// Pre-load CUDA module and configure dynamic SMEM attribute at model open.
+void attn_prompt_warmup();
+
 /// Tensor-Core FlashAttention-2 prefill for Inkling-2-Mini (HD=128, NHEADS=24, NKVH=8, GQA 3:1,
 /// RELLEN=16, RELEXT=1024, virtual sink, KV_MODE_Q8 Q8_0 cache).
 /// Portable across sm_80+ (sm_89 RTX 4070 Ti and sm_120 RTX 5060 Ti; zero TMA / sm_120a ops).

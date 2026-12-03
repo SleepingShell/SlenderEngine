@@ -74,11 +74,14 @@ public:
     bool resident(int phys) const { return layers_[(size_t) phys].where == Residency::Vram; }
 
     /// The two staging buffers (each `staging_pair_bytes`; nullptr when the budget did not allow them).
+    /// Allocated as one contiguous `vram_staging_` block so prefill can DMA a whole 546.75 MiB pinned NVFP4 layer
+    /// into `stage(0)` in a single `cudaMemcpyAsync`, while decode Prompt Loan still addresses `stage(0)` / `stage(1)`.
     uint8_t* stage(int i) const { return stage_[i]; }
     size_t staging_bytes() const { return vram_staging_; }
     /// The bytes of ONE buffer (the pair is two of these): what a single staged sub-batch has to fit in.
     size_t staging_pair_bytes() const { return vram_staging_ / 2; }
     bool staging() const { return stage_[0] != nullptr; }
+    bool staging_contiguous() const { return stage_base_ != nullptr && stage_[1] != nullptr; }
 
     /// Copy a pinned layer's pair into a staging buffer (prefill).
     void stage_layer(int phys, int which, void* stream) const;
@@ -118,6 +121,7 @@ private:
     void unpin(void* p, size_t bytes);
 
     std::vector<LayerExperts> layers_;
+    uint8_t* stage_base_ = nullptr;
     uint8_t* stage_[2] = {nullptr, nullptr};
     size_t vram_staging_ = 0;
     size_t vram_experts_ = 0, pinned_experts_ = 0, pinned_arena_ = 0;

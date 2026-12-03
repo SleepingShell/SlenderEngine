@@ -616,6 +616,13 @@ bool attn_prompt_tc_available() {
     return cached != 0;
 }
 
+void attn_prompt_warmup() {
+    cudaFuncAttributes attr{};
+    (void) cudaFuncGetAttributes(&attr, kv_stage_to_ring_q8_kernel);
+    (void) cudaFuncSetAttribute(attn_prompt_q8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(SmemQ8));
+    (void) cudaGetLastError();
+}
+
 void attention_prompt_q8_tc(const float* q, const float* r, const float* sink, const float* relbias,
                             const void* k_cache, const void* v_cache, int cache_cap,
                             const void* k_chunk, const void* v_chunk,

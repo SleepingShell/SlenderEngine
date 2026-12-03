@@ -152,13 +152,21 @@ bool ResidencyMap::open(const strata::GgufModel& gm, size_t room, std::string& w
         else staging_pair_bytes = 0;
     }
     if (staging_pair_bytes > 0 && used + 2 * staging_pair_bytes <= room) {
-        for (int i = 0; i < 2; ++i) {
-            if (cudaMalloc(&stage_[i], staging_pair_bytes) != cudaSuccess) {
-                (void) cudaGetLastError();
-                stage_[i] = nullptr;
+        if (cudaMalloc(&stage_base_, 2 * staging_pair_bytes) == cudaSuccess) {
+            stage_[0] = stage_base_;
+            stage_[1] = stage_base_ + staging_pair_bytes;
+            vram_staging_ = 2 * staging_pair_bytes;
+        } else {
+            (void) cudaGetLastError();
+            stage_base_ = nullptr;
+            for (int i = 0; i < 2; ++i) {
+                if (cudaMalloc(&stage_[i], staging_pair_bytes) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    stage_[i] = nullptr;
+                }
             }
+            vram_staging_ = (size_t) ((stage_[0] != nullptr) + (stage_[1] != nullptr)) * staging_pair_bytes;
         }
-        vram_staging_ = (size_t) ((stage_[0] != nullptr) + (stage_[1] != nullptr)) * staging_pair_bytes;
         used += vram_staging_;
     }
 
@@ -302,10 +310,16 @@ void ResidencyMap::close() {
             cudaFree(L.dev);
             L.dev = nullptr;
         }
-    for (int i = 0; i < 2; ++i) {
-        if (stage_[i]) {
-            cudaFree(stage_[i]);
-            stage_[i] = nullptr;
+    if (stage_base_) {
+        cudaFree(stage_base_);
+        stage_base_ = nullptr;
+        stage_[0] = stage_[1] = nullptr;
+    } else {
+        for (int i = 0; i < 2; ++i) {
+            if (stage_[i]) {
+                cudaFree(stage_[i]);
+                stage_[i] = nullptr;
+            }
         }
     }
     if (pool_dev_) {
