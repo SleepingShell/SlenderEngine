@@ -1059,11 +1059,21 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(native_ckpt_check tools/native_ckpt_check.cpp src/models/inkling2/ink2_native_load.cpp)
   target_include_directories(native_ckpt_check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(native_ckpt_check PRIVATE strata_artifact)
+  # MiniCPM5-15B-A2.5B backend: GGUF loader, CPU FP32 oracle, GPU forward, prompt attention & DSpark speculative decode.
+  add_library(strata_minicpm5 STATIC src/models/minicpm5/minicpm5.cu
+                                     src/models/minicpm5/mcpm5_kernels.cu
+                                     src/models/minicpm5/mcpm5_attn_prompt.cu
+                                     src/models/minicpm5/mcpm5_dspark.cu
+                                     src/models/minicpm5/minicpm5_gpu.cu)
+  target_include_directories(strata_minicpm5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
+  target_link_libraries(strata_minicpm5 PUBLIC strata_runtime strata_artifact strata_memory strata_kernels
+                                               strata_prefill strata_inkling2 strata_warnings ${_strata_gpu_runtime_target})
   # Q36-T TP2: the fused SwiGLU + q8_1 kernel reproduces kernels built with --use_fast_math, so it is built the same way
   set_source_files_properties(src/models/qwen36/q36_swq.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
   target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
-  target_link_libraries(strata_qwen35 PRIVATE strata_runtime strata_memory strata_inkling2 strata_prefill strata_kernels
+  target_link_libraries(strata_qwen35 PRIVATE strata_runtime strata_memory strata_inkling2 strata_minicpm5 strata_prefill strata_kernels
                                   strata_warnings ${_strata_gpu_runtime_target})
   if(STRATA_NATIVE_EXPERTS)
     # the hybrid mode (experts that do not all fit in VRAM): the CPU expert pool on ggml-cpu's arithmetic
