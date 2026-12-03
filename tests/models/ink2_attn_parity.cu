@@ -118,8 +118,7 @@ double one_case(const Case& c, std::mt19937& g) {
         scale = std::max(scale, (double) std::fabs(hl[i]));
     }
     std::printf("  %-22s keys %5d mode %d splits %2d | legacy|max| %.4f | worst |d| %.8f\n", c.name, n_k, c.mode, splits,
-                scale, worst);
-    for (void* p : {(void*) dq, (void*) dr, (void*) dsk, (void*) dk, (void*) dv, (void*) drb, (void*) attn_legacy,
+                scale, worst);    for (void* p : {(void*) dq, (void*) dr, (void*) dsk, (void*) dk, (void*) dv, (void*) drb, (void*) attn_legacy,
                     (void*) attn_flash, (void*) ck, (void*) cv, (void*) partial})
         if (p) cudaFree(p);
     return worst;
@@ -136,8 +135,7 @@ double one_case(const Case& c, std::mt19937& g) {
 namespace {
 
 double paged_case(const char* name, strata::memory::KvFmt fk, strata::memory::KvFmt fv, int mode_k, int mode_v,
-                  int keys, std::mt19937& g) {
-    using namespace strata::memory;
+                  int keys, std::mt19937& g) {    using namespace strata::memory;
     const int P = 64;
     const int pages = (keys + P - 1) / P;
     PagedKvCfg cfg{};
@@ -329,13 +327,18 @@ int main() {
     checkf(pd2 < 2.0e-4, "paged q8_0/q8_0, 4,097 keys: within 2.0e-4 (worst %.8f)", pd2);
     const double pd3 = paged_case("paged q8_0/q4_0, 1,024", KvFmt::Q8_0, KvFmt::Q4_0, KV_MODE_Q8, KV_MODE_Q4, 1024, g);
     worst = std::max(worst, pd3);
-    // the store's Q4_0 is a symmetric 4-bit code (-7..7, one scale a 32-value block), not the dense cache's -8..7
-    // biased nibble, so a V page is a DIFFERENT quantized value than the dense cache would hold: this case is gated for
-    // being the same shape of result (a tenth of a block scale), not for equalling the dense one.
-    checkf(pd3 < 0.2, "paged q8_0/q4_0, 1,024 keys: within a tenth of a block scale (worst %.8f)", pd3);
+    // The store's Q4_0 is a symmetric 4-bit code (-7..7, one scale a 32-value block), not the dense cache's -8..7
+    // biased nibble, so a V page is a DIFFERENT quantized value than the dense cache would hold - but only by ONE CODE
+    // of that block, never more.  This case is the one crossing writer -> reader: the store packs Q4_0, the paged
+    // attention kernel reads it, and the dense q4_0 cache is the oracle on the other side.  MEASURED, MR-7c P6
+    // (5060Ti-Linux-sm120): with the packer writing neighbour pairs (2i, 2i+1) instead of llama.cpp's halves
+    // (i, 16+i) this number was 0.098, i.e. 0.7 code steps, and it was gated at 0.2 so it passed; with the layout
+    // agreed it is 0.0052 (0.04 code steps).  The gate is half a code step.
+    checkf(pd3 < 0.05, "paged q8_0/q4_0, 1,024 keys: within half a code step (worst %.8f)", pd3);
     const double pd4 = paged_case("paged f32/f32, 300", KvFmt::F32, KvFmt::F32, KV_MODE_F32, KV_MODE_F32, 300, g);
     worst = std::max(worst, pd4);
     checkf(pd4 < 1.0e-5, "paged f32/f32, 300 keys: within 1e-5 (worst %.8f)", pd4);
+
 
     std::printf("PASS: %d checks, worst flash-vs-legacy |d| %.8f\n", g_checks, worst);
     return 0;

@@ -87,9 +87,17 @@ __global__ void k_dequant_q8_0(const uint8_t* src, float* dst, int64_t n) {
     for (int i = 0; i < 32; ++i) dst[b * 32 + i] = (float) q[i] * d;
 }
 
-// Q4_0, symmetric: d = max|x| / 7, code = clamp(rint(x / d), -7, 7), two codes a byte (low nibble first).  A 4-bit
-// row of the same dispatch table as the others: the store assumes nothing about llama.cpp's -8..7 asymmetry, so the
-// code is the nibble's own two's-complement value (-8..7) and the decoder sign-extends it.
+// Q4_0, symmetric: d = max|x| / 7, code = clamp(rint(x / d), -7, 7), two codes a byte.  A 4-bit row of the same
+// dispatch table as the others: the store assumes nothing about llama.cpp's -8..7 asymmetry, so the code is the
+// nibble's own two's-complement value (-8..7) and the decoder sign-extends it.
+//
+// The pair packing is llama.cpp's block_q4_0 and it is load-bearing: code j of the block lives in byte (j % 16), the
+// low nibble for j < 16 and the high one for j >= 16.  MEASURED, the attention reads V through this layout
+// (`ink2_kernels.cu`'s `pkv_read_at`/`pkv_dot4`), so packing neighbours (2i, 2i+1) here - which is what this kernel
+// first did - made every 4-bit V arm read back the wrong value: 1K KL 8.10 for `q8_q4` and 8.89 for `q4_q4` against
+// the f32 store, on byte-identical, deterministic runs (mean of 4 records, 5060Ti-Linux-sm120), where the same
+// formats at q8's precision measured 2.1e-3 and the dense q4_0 cache 7.4e-3.  `k_dequant_q4_0` below was already
+// reading this layout, which is why the store's own dequantize/gather tests could not see the disagreement.
 __global__ void k_quant_q4_0(const float* src, uint8_t* dst, int64_t n) {
     const int64_t b = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (b * 32 >= n) return;
@@ -102,7 +110,7 @@ __global__ void k_quant_q4_0(const float* src, uint8_t* dst, int64_t n) {
     *reinterpret_cast<__half*>(out) = __float2half_rn(d);
     uint8_t* q = out + 2;
     for (int i = 0; i < 16; ++i) {
-        int a = (int) rintf(x[2 * i] * inv), c = (int) rintf(x[2 * i + 1] * inv);
+        int a = (int) rintf(x[i] * inv), c = (int) rintf(x[16 + i] * inv);
         a = a < -7 ? -7 : (a > 7 ? 7 : a);
         c = c < -7 ? -7 : (c > 7 ? 7 : c);
         q[i] = (uint8_t) ((a & 0x0f) | ((c & 0x0f) << 4));
@@ -117,8 +125,10 @@ __global__ void k_dequant_q4_0(const uint8_t* src, float* dst, int64_t n) {
     for (int i = 0; i < 16; ++i) {
         const int lo = (int) (int8_t) (q[i] << 4) >> 4;          // sign-extend the low nibble
         const int hi = (int) (int8_t) (q[i] & 0xf0) >> 4;        // and the high one
-        dst[b * 32 + 2 * i] = (float) lo * d;
-        dst[b * 32 + 2 * i + 1] = (float) hi * d;
+        // llama.cpp's block_q4_0 order, which k_quant_q4_0 packs and the attention reads: byte i carries code i in
+        // its low nibble and code 16 + i in its high one (NOT the neighbours 2i, 2i+1 - see k_quant_q4_0's note).
+        dst[b * 32 + i] = (float) lo * d;
+        dst[b * 32 + 16 + i] = (float) hi * d;
     }
 }
 
