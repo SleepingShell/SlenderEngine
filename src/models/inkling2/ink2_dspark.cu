@@ -42,6 +42,7 @@ constexpr int kProxyBlocks = NE / 128;      // 18 blocks of 128 elements per voc
 constexpr int kProxyRowU2 = NE / 32;        // 72 uint2s (576 B) of 2-bit codes per vocab row (8-byte aligned!)
 constexpr int kScreenTopK = 128;            // candidates passed from 2-bit screen to exact Q8_0 rescore
 constexpr int kScreenChunks = 128;          // blocks screening vocab; each emits its top-1 -> 128 candidates!
+constexpr int kDsSplits = 16;               // split-K partitions for DSpark full-attention layer (layers[1])
 
 struct Q8_1Blk {
     __half d;
@@ -504,6 +505,251 @@ __global__ void ds_block_attn_kernel(const float* __restrict__ q_blk,
     out[(size_t) row * NHEADS * HD + (size_t) h * HD + tid] = acc / l_run;
 }
 
+// MR-7c P7b Tier 2b: Split-K + GQA-3 + 8-row shared-KV attention for DSpark's full-attention layer (layers[1]).
+// Reads each 50K int8 KV row ONCE coalesced across 32 lanes for ALL 3 GQA heads x 8 block rows (24x less KV BW)
+// and partitions the context across kDsSplits=16 blocks per KV head (128 blocks total -> 3.5 blocks/SM).
+__global__ void ds_block_attn_splitk_kernel(const float* __restrict__ q_blk,
+                                            const int8_t* __restrict__ ck_ctx, const __half* __restrict__ cks_ctx,
+                                            const int8_t* __restrict__ cv_ctx, const __half* __restrict__ cvs_ctx,
+                                            float* __restrict__ partial, const int32_t* __restrict__ pos0_d,
+                                            int cap) {
+    constexpr int kGqa = NHEADS / NKVH;  // 3
+    constexpr float kScale = 0.08838834764831844f;  // 1/sqrt(128)
+    const int split = blockIdx.x;
+    const int kvh = blockIdx.y;
+    const int h0 = kvh * kGqa;
+    const int tid = threadIdx.x;  // 0..127
+    const int warp = tid >> 5, lane = tid & 31;
+    const int d0 = lane * 4;
+
+    const int pos0 = *pos0_d;
+    const int win = cap - 16;
+    const int lo = pos0 > win ? (pos0 - win) : 0;
+    const int total_k = pos0 - lo;
+    const int split_len = (total_k + kDsSplits - 1) / kDsSplits;
+    const int s0 = lo + split * split_len;
+    int s1 = s0 + split_len;
+    if (s1 > pos0) s1 = pos0;
+
+    __shared__ float sh_q[kGqa][kDsBlock][HD];
+    __shared__ float sh_sc[kGqa][kDsBlock][128];
+    __shared__ float sh_vred[4][HD];
+    __shared__ float sh_red[kGqa * kDsBlock][4];
+    __shared__ float sh_m[kGqa * kDsBlock];
+    __shared__ float sh_m_run[kGqa * kDsBlock];
+    __shared__ float sh_sum[kGqa * kDsBlock];
+
+    for (int g = 0; g < kGqa; ++g) {
+        const int h = h0 + g;
+        for (int r = 0; r < kDsBlock; ++r) {
+            sh_q[g][r][tid] = q_blk[((size_t) r * NHEADS + h) * HD + tid];
+        }
+    }
+    if (tid < kGqa * kDsBlock) sh_m_run[tid] = -1e30f;
+    __syncthreads();
+
+    float l_run[kGqa][kDsBlock];
+    float acc[kGqa][kDsBlock][4];
+#pragma unroll
+    for (int g = 0; g < kGqa; ++g) {
+#pragma unroll
+        for (int r = 0; r < kDsBlock; ++r) {
+            l_run[g][r] = 0.0f;
+            acc[g][r][0] = acc[g][r][1] = acc[g][r][2] = acc[g][r][3] = 0.0f;
+        }
+    }
+
+    for (int t0 = s0; t0 < s1; t0 += 128) {
+        const int nt = (s1 - t0 < 128) ? (s1 - t0) : 128;
+        // 1. Coalesced vectorized int8 K load shared across 3 GQA heads x 8 block rows
+        for (int j = warp; j < nt; j += 4) {
+            const int cell = (t0 + j) % cap;
+            const int8_t* kh = ck_ctx + (size_t) cell * NKVH * HD + (size_t) kvh * HD;
+            const float ks = __half2float(cks_ctx[(size_t) cell * NKVH + kvh]) * kScale;
+            const uint32_t k4 = __ldg(reinterpret_cast<const uint32_t*>(kh + d0));
+            const float k0 = (float) (int8_t) (k4 & 0xFFu);
+            const float k1 = (float) (int8_t) ((k4 >> 8) & 0xFFu);
+            const float k2 = (float) (int8_t) ((k4 >> 16) & 0xFFu);
+            const float k3 = (float) (int8_t) ((k4 >> 24) & 0xFFu);
+#pragma unroll
+            for (int g = 0; g < kGqa; ++g) {
+#pragma unroll
+                for (int r = 0; r < kDsBlock; ++r) {
+                    const float dot = ds_warp_sum(sh_q[g][r][d0 + 0] * k0 + sh_q[g][r][d0 + 1] * k1 +
+                                                  sh_q[g][r][d0 + 2] * k2 + sh_q[g][r][d0 + 3] * k3);
+                    if (lane == 0) sh_sc[g][r][j] = dot * ks;
+                }
+            }
+        }
+        __syncthreads();
+
+        // 2. Batched online softmax (only 4 __syncthreads() total!)
+#pragma unroll
+        for (int g = 0; g < kGqa; ++g) {
+#pragma unroll
+            for (int r = 0; r < kDsBlock; ++r) {
+                float lm = (tid < nt) ? sh_sc[g][r][tid] : -1e30f;
+                for (int off = 16; off; off >>= 1) lm = fmaxf(lm, __shfl_xor_sync(0xFFFFFFFFu, lm, off));
+                if (lane == 0) sh_red[g * kDsBlock + r][warp] = lm;
+            }
+        }
+        __syncthreads();
+        if (tid < kGqa * kDsBlock) {
+            float mx = sh_m_run[tid];
+            for (int w = 0; w < 4; ++w) mx = fmaxf(mx, sh_red[tid][w]);
+            sh_m[tid] = mx;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int g = 0; g < kGqa; ++g) {
+#pragma unroll
+            for (int r = 0; r < kDsBlock; ++r) {
+                const float m_new = sh_m[g * kDsBlock + r];
+                float p = (tid < nt) ? expf(sh_sc[g][r][tid] - m_new) : 0.0f;
+                if (tid < nt) sh_sc[g][r][tid] = p;
+                const float wsum = ds_warp_sum(p);
+                if (lane == 0) sh_red[g * kDsBlock + r][warp] = wsum;
+            }
+        }
+        __syncthreads();
+        if (tid < kGqa * kDsBlock) {
+            sh_sum[tid] = sh_red[tid][0] + sh_red[tid][1] + sh_red[tid][2] + sh_red[tid][3];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int g = 0; g < kGqa; ++g) {
+#pragma unroll
+            for (int r = 0; r < kDsBlock; ++r) {
+                const float m_new = sh_m[g * kDsBlock + r];
+                const float m_old = sh_m_run[g * kDsBlock + r];
+                const float corr = (m_old > -1e29f) ? expf(m_old - m_new) : 0.0f;
+                l_run[g][r] = l_run[g][r] * corr + sh_sum[g * kDsBlock + r];
+                acc[g][r][0] *= corr;
+                acc[g][r][1] *= corr;
+                acc[g][r][2] *= corr;
+                acc[g][r][3] *= corr;
+            }
+        }
+        __syncthreads();
+        if (tid < kGqa * kDsBlock) sh_m_run[tid] = sh_m[tid];
+
+        // 3. ZERO-BARRIER coalesced 4-warp register V pass!
+        for (int j = warp; j < nt; j += 4) {
+            const int cell = (t0 + j) % cap;
+            const int8_t* vh = cv_ctx + (size_t) cell * NKVH * HD + (size_t) kvh * HD;
+            const float vs = __half2float(cvs_ctx[(size_t) cell * NKVH + kvh]);
+            const uint32_t v4 = __ldg(reinterpret_cast<const uint32_t*>(vh + d0));
+            const float v0 = vs * (float) (int8_t) (v4 & 0xFFu);
+            const float v1 = vs * (float) (int8_t) ((v4 >> 8) & 0xFFu);
+            const float v2 = vs * (float) (int8_t) ((v4 >> 16) & 0xFFu);
+            const float v3 = vs * (float) (int8_t) ((v4 >> 24) & 0xFFu);
+#pragma unroll
+            for (int g = 0; g < kGqa; ++g) {
+#pragma unroll
+                for (int r = 0; r < kDsBlock; ++r) {
+                    const float p = sh_sc[g][r][j];
+                    acc[g][r][0] += p * v0;
+                    acc[g][r][1] += p * v1;
+                    acc[g][r][2] += p * v2;
+                    acc[g][r][3] += p * v3;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Final 4-warp reduction (ONCE per kernel! Unrolled -> ZERO local stack spill!)
+#pragma unroll
+    for (int g = 0; g < kGqa; ++g) {
+        const int h = h0 + g;
+#pragma unroll
+        for (int r = 0; r < kDsBlock; ++r) {
+            sh_vred[warp][d0 + 0] = acc[g][r][0];
+            sh_vred[warp][d0 + 1] = acc[g][r][1];
+            sh_vred[warp][d0 + 2] = acc[g][r][2];
+            sh_vred[warp][d0 + 3] = acc[g][r][3];
+            __syncthreads();
+            float* p = partial + (((size_t) split * NHEADS + h) * kDsBlock + r) * (HD + 2);
+            if (tid == 0) {
+                p[0] = sh_m_run[g * kDsBlock + r];
+                p[1] = l_run[g][r];
+            }
+            p[2 + tid] = sh_vred[0][tid] + sh_vred[1][tid] + sh_vred[2][tid] + sh_vred[3][tid];
+            __syncthreads();
+        }
+    }
+}
+
+// Combine kDsSplits partials + the 8 non-causal block rows (k_blk, v_blk) for layers[1].
+// Grid: dim3(NHEADS=24, kDsBlock=8), Block: 128.
+__global__ void ds_block_attn_combine_kernel(const float* __restrict__ q_blk,
+                                             const float* __restrict__ k_blk, const float* __restrict__ v_blk,
+                                             const float* __restrict__ partial, float* __restrict__ out) {
+    constexpr float kScale = 0.08838834764831844f;
+    const int h = blockIdx.x;
+    const int row = blockIdx.y;
+    const int tid = threadIdx.x;  // 0..127
+    const int warp = tid >> 5, lane = tid & 31;
+    const int kvh = h / (NHEADS / NKVH);
+
+    __shared__ float sh_q[HD];
+    __shared__ float sh_sc[kDsBlock];
+    __shared__ float sh_m;
+    __shared__ float sh_sum;
+    sh_q[tid] = q_blk[((size_t) row * NHEADS + h) * HD + tid];
+    __syncthreads();
+
+    float m_run = -1e30f;
+    float l_run = 0.0f;
+    float acc = 0.0f;
+    for (int s = 0; s < kDsSplits; ++s) {
+        const float* p = partial + (((size_t) s * NHEADS + h) * kDsBlock + row) * (HD + 2);
+        const float ms = p[0];
+        const float ls = p[1];
+        if (ls <= 0.0f) continue;
+        const float mn = fmaxf(m_run, ms);
+        const float c_old = (l_run > 0.0f) ? expf(m_run - mn) : 0.0f;
+        const float c_new = expf(ms - mn);
+        acc = acc * c_old + p[2 + tid] * c_new;
+        l_run = l_run * c_old + ls * c_new;
+        m_run = mn;
+    }
+
+    // Fold the 8 non-causal block rows [0..7]
+    for (int j = warp; j < kDsBlock; j += 4) {
+        const float* kh = k_blk + (size_t) j * NKVH * HD + (size_t) kvh * HD;
+        const int d0 = lane * 4;
+        const float dot = ds_warp_sum(sh_q[d0 + 0] * kh[d0 + 0] + sh_q[d0 + 1] * kh[d0 + 1] +
+                                      sh_q[d0 + 2] * kh[d0 + 2] + sh_q[d0 + 3] * kh[d0 + 3]);
+        if (lane == 0) sh_sc[j] = dot * kScale;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float mx = m_run;
+        for (int j = 0; j < kDsBlock; ++j) mx = fmaxf(mx, sh_sc[j]);
+        sh_m = mx;
+    }
+    __syncthreads();
+    const float m_new = sh_m;
+    const float corr = (l_run > 0.0f) ? expf(m_run - m_new) : 0.0f;
+    if (tid == 0) {
+        float s = 0.0f;
+        for (int j = 0; j < kDsBlock; ++j) {
+            sh_sc[j] = expf(sh_sc[j] - m_new);
+            s += sh_sc[j];
+        }
+        sh_sum = s;
+    }
+    __syncthreads();
+    l_run = l_run * corr + sh_sum;
+    acc *= corr;
+    for (int j = 0; j < kDsBlock; ++j) {
+        const float* vh = v_blk + (size_t) j * NKVH * HD + (size_t) kvh * HD;
+        acc += sh_sc[j] * vh[tid];
+    }
+    out[(size_t) row * NHEADS * HD + (size_t) h * HD + tid] = acc / l_run;
+}
+
 // Fill block rows 1..7 with `mask_embed` (row 0 already has `rms(embed(anchor)) * tok_norm`).
 __global__ void ds_fill_masks_kernel(float* __restrict__ x, const float* __restrict__ mask) {
     const int row = 1 + blockIdx.y;  // 1..7
@@ -924,6 +1170,7 @@ struct DsparkDrafter::Impl {
     int32_t* d_draft_ids = nullptr; // [kDsBlock] ([0]=anchor, [1..7]=drafts)
     int32_t* d_pos0 = nullptr;      // [1] device pos0 for CUDA-graph-captured draft_block
     float* d_draft_conf = nullptr;  // [kDsMaxDrafts]
+    float* d_attn_partial = nullptr; // [kDsSplits][NHEADS][kDsBlock][HD + 2]
     float* d_exact_logits = nullptr; // optional STRATA_INK2_DSPARK_EXACT_HEAD=1
     cudaGraph_t draft_graphs[kDsMaxDrafts + 1] = {};
     cudaGraphExec_t draft_execs[kDsMaxDrafts + 1] = {};
@@ -1119,6 +1366,7 @@ bool DsparkDrafter::open(const std::string& mtp_path,
     alloc_f(impl_->d_state, kDsRank);
     alloc_f(impl_->d_latent, kDsRank);
     alloc_f(impl_->d_draft_conf, kDsMaxDrafts);
+    alloc_f(impl_->d_attn_partial, (size_t) kDsSplits * NHEADS * kDsBlock * (HD + 2));
 
     const size_t xq_b = (size_t) kDsBlock * (kDsMlp / 32) * sizeof(Q8_1Blk);
     CK(cudaMalloc((void**) &impl_->d_xq, xq_b));
@@ -1164,7 +1412,7 @@ void DsparkDrafter::close() {
         impl_->draft_graphs[i] = nullptr;
     }
     cf(impl_->d_vq); cf(impl_->d_cands); cf(impl_->d_draft_ids); cf(impl_->d_pos0); cf(impl_->d_draft_conf);
-    cf(impl_->d_exact_logits);
+    cf(impl_->d_attn_partial); cf(impl_->d_exact_logits);
     delete impl_;
     impl_ = nullptr;
     ready_ = false;
@@ -1240,9 +1488,16 @@ void DsparkDrafter::draft_block(int32_t anchor_tok, int pos0, int n_drafts,
             ds_head_norm_rope_kernel<<<dim3(NKVH, kDsBlock), 64, 0, s>>>(
                 impl_->d_k, L.k_norm, nullptr, nullptr, nullptr, nullptr, nullptr, NKVH, 0, impl_->d_pos0, L.cap, kDsBlock);
 
-            ds_block_attn_kernel<<<dim3(NHEADS, kDsBlock), 128, 0, s>>>(
-                impl_->d_q, impl_->d_k, impl_->d_v, L.ck, L.cks, L.cv, L.cvs, impl_->d_attn, impl_->d_pos0,
-                L.is_local ? 1 : 0, L.cap);
+            if (!L.is_local) {
+                ds_block_attn_splitk_kernel<<<dim3(kDsSplits, NKVH), 128, 0, s>>>(
+                    impl_->d_q, L.ck, L.cks, L.cv, L.cvs, impl_->d_attn_partial, impl_->d_pos0, L.cap);
+                ds_block_attn_combine_kernel<<<dim3(NHEADS, kDsBlock), 128, 0, s>>>(
+                    impl_->d_q, impl_->d_k, impl_->d_v, impl_->d_attn_partial, impl_->d_attn);
+            } else {
+                ds_block_attn_kernel<<<dim3(NHEADS, kDsBlock), 128, 0, s>>>(
+                    impl_->d_q, impl_->d_k, impl_->d_v, L.ck, L.cks, L.cv, L.cvs, impl_->d_attn, impl_->d_pos0,
+                    1, L.cap);
+            }
 
             ds_quant_q8_kernel<<<dim3(NHEADS * HD / 32, kDsBlock), 32, 0, s>>>(
                 impl_->d_attn, impl_->d_xq, NHEADS * HD, kDsBlock);
