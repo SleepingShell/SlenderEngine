@@ -950,11 +950,27 @@ std::unique_ptr<strata::runtime::ModelBackend> minicpm5_open(const strata::runti
         }
 
         // Speculative drafting (`--spec N`, `STRATA_MCPM5_SPEC=N`, or `--mtp N` / `--mtp <dspark_path>`).
+        // U1: `--drafter auto|none|mtp|dspark|<path>` is the model-agnostic spelling of the same request, read only
+        // when the family-specific flags named nothing (so an existing command line keeps its exact meaning).  `auto`
+        // and `dspark` ask for the family's default window (8, the measured one) and set no path; a bare path is the
+        // DSpark pack, and asks for the same window.
         const std::string sp = arg_of("--spec");
         const char* spe = std::getenv("STRATA_MCPM5_SPEC");
-        const std::string mtp = arg_of("--mtp");
+        std::string mtp = arg_of("--mtp");
         const std::string dsp = arg_of("--dspark");
         const char* dspe = std::getenv("STRATA_MCPM5_DSPARK");
+        const std::string drafter = arg_of("--drafter");
+        std::string drafter_path;   // a --drafter path: the DSpark pack, never the literal word "auto"
+        int drafter_spec = 0;       // a --drafter window: 0 = the family's default
+        const bool drafter_named = sp.empty() && spe == nullptr && mtp.empty() && dsp.empty() && !drafter.empty();
+        if (drafter_named) {
+            if (drafter == "auto" || drafter == "dspark") {
+                drafter_spec = 8;
+            } else if (drafter != "none" && drafter != "off" && drafter != "mtp") {
+                drafter_path = drafter;
+                drafter_spec = 8;
+            }
+        }
 
         int sm = 1;
         if (!sp.empty()) {
@@ -970,6 +986,9 @@ std::unique_ptr<strata::runtime::ModelBackend> minicpm5_open(const strata::runti
         } else {
             gpu_opt.spec_max = 1;
         }
+        if (drafter_named && drafter_spec > 0) {
+            gpu_opt.spec_max = std::min(8, std::max(gpu_opt.spec_max, drafter_spec));
+        }
 
         if (!dsp.empty()) {
             gpu_opt.dspark_path = dsp;
@@ -977,6 +996,8 @@ std::unique_ptr<strata::runtime::ModelBackend> minicpm5_open(const strata::runti
             gpu_opt.dspark_path = mtp;
         } else if (dspe != nullptr && *dspe) {
             gpu_opt.dspark_path = dspe;
+        } else if (!drafter_path.empty()) {
+            gpu_opt.dspark_path = drafter_path;
         }
 
         return std::make_unique<Mcpm5Backend>(std::move(model), force_host, ctx, gpu_opt);

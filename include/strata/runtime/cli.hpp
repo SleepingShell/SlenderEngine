@@ -7,6 +7,13 @@
 //
 // The semantics are the q36 engine's, moved verbatim (MR-4): the same names, the same defaults, the same messages,
 // the same "serve ignores what it does not know" rule.  A second parser would be a second set of defaults.
+//
+// TRACK U U1 adds the MODEL-AGNOSTIC ALIASES beside the family-specific spellings, never instead of them: `--kv` for
+// every family's cache format, `--sparse-kv` / `--sparse-topk` for `--inkling-sparse-kv` / `--inkling-sparse-topk`,
+// `--drafter auto|path` for the `--mtp` / `--dspark` autodiscovery, `--vram-budget` for `--expert-vram`, and
+// `--config <strata.json>` for a flat JSON file of defaults.  An alias sets the SAME field the old name sets, after the
+// old name has been read, so a command line that uses both behaves the way the last one written would; and a flag
+// that only exists on the command line (not in the JSON) always wins over the JSON.
 #pragma once
 
 #include <cstdint>
@@ -44,6 +51,12 @@ struct EngineOpts {
     std::string inkling_sparse_topk, inkling_sparse_kv_fmt;
     int inkling_sparse_hot_mib = 512;
     int64_t inkling_sparse_prefill_threshold = 65536;
+    /// U1: the model-agnostic aliases.  `kv` is `--kv <fmt>`, canonicalised by kv_name_for; `drafter` is
+    /// `--drafter`'s word (`auto`, `none`, `mtp`, `dspark` or `path`), with `drafter_path` holding the pack a
+    /// `--drafter <path>` named; `config` is the `strata.json` that was loaded and `config_args` the flags it stood in
+    /// for (empty when the run named no --config).
+    std::string kv, drafter, drafter_path, config;
+    std::vector<std::string> config_args;
 };
 
 /// 0 = parsed, 2 = usage (printed).  `--tokens @file` reads the ids from the file.
@@ -64,5 +77,30 @@ int64_t context_from_args(int argc, char** argv, int64_t dflt);
 /// MR-5: moved here verbatim from the q36 engine's entry path (it was qwen_model_path), because the Inkling 2 backend
 /// asked qwen35::detail for it - a seam between families that had no reason to exist.
 std::string model_path(int argc, char** argv);
+
+/// The value after the first of `names` that carries one, or "".  A backend uses it to read a flag under both its
+/// family-specific spelling and U1's model-agnostic alias in one call (`flag_value(argc, argv, "--kv",
+/// "--inkling-kv")` reads whichever the command line used, family flag first).
+std::string flag_value(int argc, char** argv, const char* name, const char* alt = nullptr);
+
+/// U1: the canonical name of a `--kv` value across every family.  Empty when the value is empty; otherwise one of
+/// "f32" / "fp16" / "q8_0" / "q4_0" / "q4_k" / "k8v4" / "fp8", with the common spellings folded onto them (`q8` and
+/// `int8` -> `q8_0`, `f16`/`fp16` and `half` -> `fp16`, `none`/`bf16` -> "f32" is NOT done: an unknown value is returned
+/// unchanged so the family's own parser refuses it with its own message rather than accepting a silent fallback).
+std::string kv_name_for(const std::string& kv);
+
+/// U1: the `strata.json` config.  A FLAT JSON OBJECT of "flag name without the leading dashes" -> value, where a value
+/// is a string, a number or a bool (`true` = the flag is present, `false` = it is not).  A key that starts with "//" or
+/// "_" is a comment and is skipped, which is how a shipped example documents itself.  `load_config` walks the object in
+/// file order and appends the flags a run must see as `--name value` / `--name` pairs to `out_args`.  Returns false with
+/// `err` for a file that is not a flat object, for a key the engine does not take (refused BY NAME: a typo in a defaults
+/// file must not silently do nothing), or for a value of the wrong type.
+bool load_config(const std::string& path, std::vector<std::string>& out_args, std::string& err);
+
+/// U1: the argv a parser that reads flags positionally should see instead of the real one: `argv[0]`, then the config's
+/// flags, then the command line's own (the `--config` flag itself does not travel on).  The command line is therefore
+/// the later wins, exactly as if the file's flags had been typed first.  Returns an empty vector with `err` set when the
+/// file cannot be read.
+std::vector<std::string> merge_config_argv(int argc, char** argv, const std::string& config_path, std::string& err);
 
 }  // namespace strata::runtime

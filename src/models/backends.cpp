@@ -25,7 +25,7 @@ void register_backends() {
     // MM2b-3 (G1a): Gemma 4 26B-A4B.  Its own module owns the loader and the exact forward; this line is the whole
     // registration, and the family answers to `general.architecture = gemma4`.
     strata::runtime::register_backend({{"gemma4", "Gemma 4 26B-A4B"}, &gemma4_open});
-    // The next families: one line here plus their module.
+    // The next families: one line here plus their module (and the pair in kFamilyManifest, which a CPU-only test reads).
 }
 
 }  // namespace strata::models

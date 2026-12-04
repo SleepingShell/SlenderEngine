@@ -30,15 +30,26 @@ using strata::models::gemma4::KvType;
 
 /// The option names this backend reads.  `--ctx` and `--kv` are the run's own; `--attn` names which attention lane the
 /// engine uses (exact is the reference's kernel), and the placement flags are the reference's too.
+///
+/// THE DEFAULTS ARE G1b-2's Q-STD-CLEAN LANE, not g4ref's exact lane: `q8_0` KV, the per-expert hot/cold tier, and
+/// `fast_experts_only` (dp4a for the routed experts, the exact GEMV for the dense set and the head).  That lane is
+/// measured bit-identical to the exact f32 lane (g1b2_report.md §3.2: KL 0.000, top-1 1.000, 24/24 greedy) and is the
+/// one that fits 26B on a 12 GB card; `--exact` returns the oracle lane (f32 KV, whole-layer placement, every product
+/// in the exact tree) for a gate or an A/B.
 struct Cli {
     std::string model;
     int ctx = 4096;
-    std::string kv = "f32";
+    std::string kv = "q8_0";
     std::string attn = "exact";
     int gpu_exp_layers = -1;
     double host_cap = 7.5;
     int reserve_mib = 1024;
     bool kv_derive = true;
+    bool tier = true;          // G1b-2: per-expert hot/cold placement instead of whole layers
+    int tier_h = -1;           // -1: size h from both budgets
+    std::string profile;       // a G4P1 / basalt expert profile; empty = the built-in layer order
+    bool fast = false;         // dp4a dense + head too: FAILS Q-STD, opt-in only
+    bool fast_experts_only = true;   // dp4a experts, exact dense GEMV and head: the Q-STD-clean lane, the default
 };
 
 std::string arg(int argc, char** argv, const char* name) {
@@ -50,9 +61,9 @@ std::string arg(int argc, char** argv, const char* name) {
 Cli parse(int argc, char** argv) {
     Cli c;
     c.model = strata::runtime::model_path(argc, argv);
-    const std::string ctx = arg(argc, argv, "--ctx");
+    const std::string ctx = strata::runtime::flag_value(argc, argv, "--ctx", "--max-context");
     if (!ctx.empty()) c.ctx = std::atoi(ctx.c_str());
-    const std::string kv = arg(argc, argv, "--kv");
+    const std::string kv = strata::runtime::flag_value(argc, argv, "--kv");
     if (!kv.empty()) c.kv = kv;
     const std::string attn = arg(argc, argv, "--attn");
     if (!attn.empty()) c.attn = attn;
@@ -63,6 +74,35 @@ Cli parse(int argc, char** argv) {
     const std::string rm = arg(argc, argv, "--reserve-mib");
     if (!rm.empty()) c.reserve_mib = std::atoi(rm.c_str());
     c.kv_derive = arg(argc, argv, "--kv-keys").empty();
+    // ---- G1b-2: the tier, the profile and the two fast lanes.  Same names g4_run and g4_test_parity take, so a run
+    // that was measured on the tool is reproduced through `strata` without a translation table.  These are switches
+    // (no value), read with has_flag: `arg()` would need a following argument and would miss one at the end of a line.
+    // The lane switches are scanned in order, so the last one written wins - the way a command line reads.
+    c.tier = true;
+    const std::string th = arg(argc, argv, "--tier-h");
+    if (!th.empty()) c.tier_h = std::atoi(th.c_str());
+    c.profile = arg(argc, argv, "--profile");
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--no-tier") {
+            c.tier = false;
+        } else if (a == "--tier") {
+            c.tier = true;
+        } else if (a == "--exact" || a == "--exact-dense") {
+            // the oracle lane: f32 KV, no tier, every product in the exact tree
+            c.kv = "f32";
+            c.tier = false;
+            c.fast = false;
+            c.fast_experts_only = false;
+        } else if (a == "--fast") {
+            c.fast = true;
+            c.fast_experts_only = false;
+        } else if (a == "--fast-experts") {
+            c.fast = false;
+            c.fast_experts_only = true;
+        }
+    }
+    c.kv = strata::runtime::kv_name_for(c.kv);
     return c;
 }
 
@@ -159,6 +199,11 @@ std::unique_ptr<strata::runtime::ModelBackend> gemma4_open(const strata::runtime
     o.gpu_exp_layers = c.gpu_exp_layers;
     o.host_cap_gib = c.host_cap;
     o.reserve_bytes = (size_t) c.reserve_mib << 20;
+    o.tier = c.tier;
+    o.tier_h = c.tier_h;
+    o.profile = c.profile;
+    o.fast = c.fast;
+    o.fast_experts_only = c.fast_experts_only;
     G4Engine* e = strata::models::gemma4::g4_open(c.model, o, err);
     if (!e) return nullptr;
     return std::make_unique<G4Backend>(e, c.ctx);

@@ -2142,15 +2142,17 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
                 if (std::strcmp(req.argv[i], name) == 0) return req.argv[i + 1];
             return {};
         };
-        const std::string evram = arg_of("--expert-vram");
-        if (!evram.empty()) {
+        const std::string evram = arg_of("--expert-vram").empty() ? arg_of("--vram-budget") : arg_of("--expert-vram");
+        if (!evram.empty() && evram != "auto") {
 #if defined(_WIN32)
             _putenv_s("STRATA_INK2_EXPERT_VRAM_GIB", evram.c_str());
 #else
             setenv("STRATA_INK2_EXPERT_VRAM_GIB", evram.c_str(), 1);
 #endif
         }
-        const std::string kv = arg_of("--inkling-kv");
+        const std::string kv = arg_of("--inkling-kv").empty()
+                                   ? strata::runtime::kv_name_for(arg_of("--kv"))
+                                   : arg_of("--inkling-kv");
         if (!kv.empty()) {
             if (kv != "q8_0" && kv != "q4_0" && kv != "f32") {
                 err = "--inkling-kv takes q8_0, q4_0 or f32 (got " + kv + ")";
@@ -2187,10 +2189,13 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
         // lands where the device model already looks (the environment), so the flags and the env cannot disagree.
         strata::ink2gpu::GpuModel::SparseCfg sparse_cfg;
         const char* skv_env = std::getenv("STRATA_INK2_SPARSE_KV");
+        // U1: `--sparse-kv` / `--sparse-topk` are the model-agnostic spellings of the two flags below.
         sparse_cfg.sparse_kv = strata::runtime::has_flag(req.argc, req.argv, "--inkling-sparse-kv") ||
+                               strata::runtime::has_flag(req.argc, req.argv, "--sparse-kv") ||
                                (skv_env != nullptr && *skv_env && std::strcmp(skv_env, "0") != 0);
         {
-            const std::string v = arg_of("--inkling-sparse-topk");
+            const std::string v = arg_of("--inkling-sparse-topk").empty() ? arg_of("--sparse-topk")
+                                                                         : arg_of("--inkling-sparse-topk");
             if (!v.empty()) {
                 if (v != "all" && v != "0" && std::strtol(v.c_str(), nullptr, 10) <= 0) {
                     err = "--inkling-sparse-topk takes a page count, all or 0 (got " + v + ")";
@@ -2248,14 +2253,21 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
                              fmt.c_str(), sparse_cfg.hot_mib, (long long) sparse_cfg.prefill_threshold);
         }
         // MR-7c P7b: DSpark speculative drafting (`--spec N` or `STRATA_INK2_SPEC=N`, N=2..8; `--mtp <path>` optional).
+        // U1: `--drafter auto|dspark|<path>` asks for the same thing in the model-agnostic spelling, and is read only
+        // when `--spec` named no depth (so an existing command line is unchanged).
         {
+            const std::string drafter = arg_of("--drafter");
             const std::string sp = arg_of("--spec");
             const char* spe = std::getenv("STRATA_INK2_SPEC");
-            const int sm = !sp.empty() ? std::atoi(sp.c_str()) : (spe != nullptr ? std::atoi(spe) : 0);
+            int sm = !sp.empty() ? std::atoi(sp.c_str()) : (spe != nullptr ? std::atoi(spe) : 0);
+            if (sm < 2 && (drafter == "auto" || drafter == "dspark")) sm = 2;   // DSpark's minimum window
             if (sm >= 2) {
                 sparse_cfg.spec_max = std::min(8, sm);
                 std::string mtp = arg_of("--mtp");
-                if (mtp.empty()) {
+                if (mtp.empty() && !drafter.empty() && drafter != "auto" && drafter != "dspark" && drafter != "none" &&
+                    drafter != "off" && drafter != "mtp")
+                    mtp = drafter;   // the drafter pack a --drafter <path> named
+                if (mtp.empty() && drafter != "none" && drafter != "off") {
                     std::error_code ec;
                     std::filesystem::path mp(path);
                     std::filesystem::path cand = std::filesystem::is_directory(mp, ec)

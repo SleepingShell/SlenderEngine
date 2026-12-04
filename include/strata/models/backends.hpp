@@ -7,6 +7,15 @@
 
 namespace strata::models {
 
+/// The GGUF architectures this build's manifest registers, in registration order, as "arch\0Title\0...\0" - the exact
+/// pairs src/models/backends.cpp passes to register_backend, kept here so a CPU-only test can pin the manifest without
+/// linking four GPU libraries.  U1: the four families the unified `strata` binary runs.
+inline constexpr const char* kFamilyManifest =
+    "qwen35moe\0Qwen3.6-35B-A3B\0"
+    "inkling2\0Inkling 2 Mini\0"
+    "minicpm5_moe\0MiniCPM5-15B-A2.5B\0"
+    "gemma4\0Gemma 4 26B-A4B\0";
+
 /// Registers every backend this build links.  Idempotent; safe to call from any entry point.
 void register_backends();
 

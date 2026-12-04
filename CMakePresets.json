@@ -1,0 +1,100 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "description": "Shared settings: Ninja, Release, the CUDA targets on, the test suite on.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/../build-refactor",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "STRATA_ENABLE_CUDA": "ON",
+        "STRATA_BUILD_TESTS": "ON",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "win-sm89",
+      "displayName": "Windows, sm_89 (RTX 40 / Ada)",
+      "description": "Windows Ninja Release for Ada cards: CMAKE_CUDA_ARCHITECTURES=89. Run it from an x64 Native Tools shell (vcvars64.bat) with CUDA on PATH.",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/../build-refactor",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "89"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "linux-sm120",
+      "displayName": "Linux, sm_120a (RTX 50 / Blackwell)",
+      "description": "Linux Ninja Release for Blackwell cards: CMAKE_CUDA_ARCHITECTURES=120a, which is what the NVFP4 tensor-core path compiles for. Needs CUDA 13.0 or newer.",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/../build-linux-sm120",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "120a"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "multi-arch",
+      "displayName": "One engine for Ada and Blackwell (89 + 120a)",
+      "description": "Ninja Release with CMAKE_CUDA_ARCHITECTURES=89;120a: one binary that runs on an RTX 40 and an RTX 50 card. Roughly twice the device code and the build time of either single-architecture preset.",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/../build-multi-arch",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "89;120a"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "win-sm89",
+      "configurePreset": "win-sm89"
+    },
+    {
+      "name": "linux-sm120",
+      "configurePreset": "linux-sm120"
+    },
+    {
+      "name": "multi-arch",
+      "configurePreset": "multi-arch"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "win-sm89",
+      "configurePreset": "win-sm89",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-sm120",
+      "configurePreset": "linux-sm120",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "multi-arch",
+      "configurePreset": "multi-arch",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

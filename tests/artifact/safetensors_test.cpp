@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <string>
@@ -38,10 +39,19 @@ void checkf(bool ok, const char* fmt, ...) {
     va_end(ap);
 }
 
+/// Where this test's synthetic files go: the platform's temp directory, not a POSIX path - on Windows `/tmp` is a path
+/// on the current drive that may not exist, so the whole suite failed at its first write there (Track U U1).
+std::string temp_path(const std::string& name) {
+    std::error_code ec;
+    std::filesystem::path dir = std::filesystem::temp_directory_path(ec);
+    if (ec) dir = std::filesystem::current_path(ec);
+    return (dir / ("st_test_" + name + ".safetensors")).string();
+}
+
 /// Write a safetensors file: the header text as given, then `payload` bytes.  The header's data_offsets must describe
 /// `payload` themselves (the caller writes them), so this is a byte-exact writer, not a builder.
 std::string write_file(const std::string& name, const std::string& header, const std::vector<uint8_t>& payload) {
-    const std::string path = "/tmp/st_test_" + name + ".safetensors";
+    const std::string path = temp_path(name);
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     const uint64_t n = header.size();
     for (int i = 0; i < 8; ++i) f.put((char) ((n >> (8 * i)) & 0xFF));
@@ -143,7 +153,7 @@ void test_st_rank3() {
 }
 
 void test_st_refusals() {
-    auto no_file = [] { strata::SafetensorsFile f("/tmp/does_not_exist_12345.safetensors"); };
+    auto no_file = [] { strata::SafetensorsFile f(temp_path("does_not_exist_12345")); };
     checkf(throws_with("safetensors:", no_file), "st: a missing file is refused");
 
     const std::vector<uint8_t> p8(8, 0);
@@ -166,7 +176,7 @@ void test_st_refusals() {
     bad("note", R"({"a": 3})", std::vector<uint8_t>(1), "not an object");
     // a header length past the file
     {
-        const std::string path = "/tmp/st_test_len.safetensors";
+        const std::string path = temp_path("len");
         const uint64_t n = (uint64_t) 1 << 40;
         {
             std::ofstream f(path, std::ios::binary | std::ios::trunc);

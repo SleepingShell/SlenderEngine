@@ -9579,6 +9579,10 @@ struct QwenOpts {
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1;
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
+    /// U1: the model-agnostic `--kv <fmt>`, canonicalised by strata::runtime::kv_name_for.  Empty when the command line
+    /// named none.  qwen_preflight() turns it into STRATA_Q36_KV, which is the one place this engine reads the cache
+    /// format from (memory/kv.cu), so the alias and the variable cannot disagree.
+    std::string kv;
 };
 
 /// 0 = parsed, 2 = usage (printed).  serve ignores flags this engine does not have (the config passes a few of its own).
@@ -9629,6 +9633,48 @@ int qwen_parse_args(int argc, char** argv, QwenOpts& o) {
         else if (a == "--cpu-threads") o.cpu_threads = std::atoi(next().c_str());
         else if (a == "--expert-slots") o.expert_slots = std::atoi(next().c_str());
         else if (a == "--hybrid-rows") o.hybrid_rows = std::atoi(next().c_str());
+        // ---- U1: the model-agnostic aliases.  `--kv <fmt>` is this family's KV storage (the names this engine's own
+        // parser takes: q8_0 / q4_0 / f32 / int8 / k8v4 / fp16), applied in qwen_preflight() through STRATA_Q36_KV;
+        // `--drafter auto|none|mtp|dspark|<path>` is `--mtp`; `--vram-budget auto|<GiB>` is `--expert-vram`.  An alias
+        // is read after the old name, so a command line that carries both behaves as written.  A flag this family has
+        // no concept of (--sparse-kv, --sparse-topk: the paged-sparse store is Inkling 2's) is refused here rather than
+        // silently accepted, because the sees-`--` serve rule below only applies in serve mode.
+        else if (a == "--kv") o.kv = strata::runtime::kv_name_for(next());
+        else if (a == "--drafter") {
+            const std::string v = next();
+            if (v == "auto") o.mtp_d = std::max(o.mtp_d, 1);
+            else if (v == "none" || v == "off") o.mtp_d = 0;
+            else if (std::isdigit((unsigned char) v[0])) o.mtp_d = std::atoi(v.c_str());
+            else if (v != "mtp" && v != "dspark" && v != "dflash2") {
+                std::fprintf(stderr, "strata-q36: ignoring --drafter %s (this family's drafter is the GGUF's own MTP "
+                                     "block: --drafter auto or --drafter N)\n", v.c_str());
+            }
+        }
+        else if (a == "--vram-budget") {
+            const std::string v = next();
+            o.expert_vram = (v == "auto") ? -1.0 : std::atof(v.c_str());
+        }
+        else if (a == "--config") {
+            // `strata` expands --config before it switches here (so this path normally never sees it); a direct
+            // `strata-q36 --config f` reads the file's flags as if typed first, then this loop's own flags win
+            const std::string path = next();
+            std::string err;
+            std::vector<std::string> args;
+            if (!strata::runtime::load_config(path, args, err)) {
+                std::fprintf(stderr, "strata-q36: %s\n", err.c_str());
+                return 2;
+            }
+            std::vector<std::string> merged(args);
+            merged.emplace_back("strata-q36");
+            for (int j = 1; j < argc; ++j) {
+                if (std::strcmp(argv[j], "--config") == 0) { ++j; continue; }
+                merged.emplace_back(argv[j]);
+            }
+            std::vector<char*> margv;
+            margv.reserve(merged.size());
+            for (auto& s : merged) margv.push_back(s.data());
+            return qwen_parse_args((int) margv.size(), margv.data(), o);   // the merged line, once
+        }
         else if (o.serve_mode && a.rfind("--", 0) == 0) {
             // serve passes the config's args plus a few of its own: one this engine does not have is said and skipped
             // (with its value), not fatal
@@ -9685,6 +9731,29 @@ int qwen_preflight(QwenOpts& o) {
                          rdna2 ? (std::string(", STRATA_DENSE_MMQ=") + std::getenv("STRATA_DENSE_MMQ")).c_str() : "");
     }
     if (o.mtp_d < 0 || o.mtp_d > 7) { std::fprintf(stderr, "strata-q36: --mtp takes 0 .. 7 drafts\n"); return 2; }
+    // U1: the model-agnostic --kv lands where this engine (and src/memory/kv.cu) already reads the cache format, so a
+    // `--kv q8_0` at the front of `strata` behaves exactly as `STRATA_Q36_KV=q8_0` does.  The set is the one
+    // memory/kv.cu accepts - f16 / f32 / q8_0 / int8 - not the wider cross-family name table, because a format this
+    // family has no cache for must be refused here and not by an exit() deeper in.  An explicit variable still wins
+    // over the flag, the way every other fork default here does.
+    if (!o.kv.empty()) {
+        std::string k = o.kv;
+        if (k == "fp16") k = "f16";                       // kv_name_for's spelling -> this engine's
+        if (k != "q8_0" && k != "f32" && k != "f16" && k != "int8") {
+            std::fprintf(stderr, "strata-q36: --kv takes q8_0, f32, f16 (fp16) or int8 (got %s)\n", o.kv.c_str());
+            return 2;
+        }
+        if (std::getenv("STRATA_Q36_KV") == nullptr) {
+#if defined(_WIN32)
+            _putenv_s("STRATA_Q36_KV", k.c_str());
+#else
+            setenv("STRATA_Q36_KV", k.c_str(), 1);
+#endif
+        } else {
+            std::fprintf(stderr, "strata-q36: --kv %s ignored: STRATA_Q36_KV=%s is set\n", o.kv.c_str(),
+                         std::getenv("STRATA_Q36_KV"));
+        }
+    }
     if (o.chunk < 0 || o.chunk > 4096 || o.ctx < 256) { std::fprintf(stderr, "strata-q36: bad --chunk / --max-context\n"); return 2; }
     return 0;
 }

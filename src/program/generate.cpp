@@ -135,6 +135,11 @@
 #endif
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/family_layout.hpp"
+// U1: the family switch below asks the runtime's registry which architectures this build runs, and --config is
+// expanded for every entry path.  Both are header-only here (src/runtime/cli.cpp is already in the engine's link).
+#include "strata/models/backends.hpp"
+#include "strata/runtime/cli.hpp"
+#include "strata/runtime/registry.hpp"
 #if defined(STRATA_HAVE_QWEN35)
 #include "strata/qwen35/engine.hpp"
 #endif
@@ -3466,7 +3471,7 @@ int main(int argc, char** argv) {
         // `strata --families`: the GGUF architectures this build runs (setup asks before it installs one)
         if (std::strcmp(argv[i], "--families") == 0) {
 #if defined(STRATA_HAVE_QWEN35)
-            std::printf("qwen4exp qwen35moe\n");
+            std::printf("qwen4exp qwen35moe inkling2 minicpm5_moe gemma4\n");
 #else
             std::printf("qwen4exp\n");
 #endif
@@ -3524,22 +3529,68 @@ int main(int argc, char** argv) {
     // **THE FAMILY SWITCH.**  A Qwen3.6-35B-A3B file (GGUF architecture qwen35moe) runs on its own engine path
     // (src/qwen35), decided here from the file's header before any of this engine's state exists; every other file
     // goes on below exactly as before.  Only the architecture string is read (the header of --native's shard).
-    for (int i = 1; i + 1 < argc; ++i) {
-        if (std::strcmp(argv[i], "--native") != 0 && std::strcmp(argv[i], "--model") != 0) continue;
-        bool qwen35 = false;
-        try {
-            const strata::GgufFile meta(strata::gguf_split_paths(argv[i + 1]).front());
-            qwen35 = strata::model_family(meta) == strata::ModelFamily::Qwen35Moe;
-        } catch (const std::exception&) {
-            // not readable here: the normal path below reports it
+    //
+    // U1: every family the runtime registry names takes the same entry path, so `strata` dispatches all four
+    // (qwen35moe, inkling2, minicpm5_moe, gemma4) without a branch per family; the backends are registered here, before
+    // the lookup, because this is the first line of `strata` that needs the table.  `--config <strata.json>` is expanded
+    // here too, so a backend sees the file's flags beside the command line's own (config first, so the command line wins).
+    {
+        strata::models::register_backends();
+        std::vector<std::string> dispatch;
+        std::vector<char*> dispatch_argv;
+        const std::string cfg = strata::runtime::flag_value(argc, argv, "--config");
+        if (!cfg.empty()) {
+            std::string err;
+            dispatch = strata::runtime::merge_config_argv(argc, argv, cfg, err);
+            if (dispatch.empty()) {
+                std::fprintf(stderr, "strata: %s\n", err.c_str());
+                return 2;
+            }
+            dispatch_argv.reserve(dispatch.size());
+            for (auto& s : dispatch) dispatch_argv.push_back(s.data());
         }
-        if (qwen35) return strata::qwen35::run(argc, argv);
-        break;
+        const int d_argc = dispatch_argv.empty() ? argc : (int) dispatch_argv.size();
+        char** d_argv = dispatch_argv.empty() ? argv : dispatch_argv.data();
+        for (int i = 1; i + 1 < d_argc; ++i) {
+            if (std::strcmp(d_argv[i], "--native") != 0 && std::strcmp(d_argv[i], "--model") != 0) continue;
+            bool other = false;
+            try {
+                const strata::GgufFile meta(strata::gguf_split_paths(d_argv[i + 1]).front());
+                const strata::MetaValue* arch = meta.get("general.architecture");
+                other = strata::model_family(meta) == strata::ModelFamily::Qwen35Moe ||
+                        (arch != nullptr && strata::runtime::find_backend(arch->s) != nullptr);
+            } catch (const std::exception&) {
+                // not readable here: the normal path below reports it
+            }
+            if (other) return strata::qwen35::run(d_argc, d_argv);
+            break;
+        }
     }
 #endif
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     prime_hw_queues();
 #endif
+    // U1: the legacy pack path takes `--config` too.  The flags `strata.json` carries are spliced in FRONT of this
+    // engine's own command line, so the command line still wins; the flag itself does not travel on (its file has been
+    // read), and the merged line replaces argv/argc for everything below.  This is the one place the legacy option
+    // loop is touched, and it only ever sees arguments it would have seen typed.
+    std::vector<std::string> merged_storage;
+    std::vector<char*> merged_argv;
+    {
+        const std::string cfg = strata::runtime::flag_value(argc, argv, "--config");
+        if (!cfg.empty()) {
+            std::string err;
+            merged_storage = strata::runtime::merge_config_argv(argc, argv, cfg, err);
+            if (merged_storage.empty()) {
+                std::fprintf(stderr, "strata: %s\n", err.c_str());
+                return 2;
+            }
+            merged_argv.reserve(merged_storage.size());
+            for (auto& s : merged_storage) merged_argv.push_back(s.data());
+            argc = (int) merged_argv.size();
+            argv = merged_argv.data();
+        }
+    }
     Options o;
     bool have_tokens = false;
     bool have_logits_stride = false;

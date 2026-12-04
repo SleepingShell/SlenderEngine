@@ -1,14 +1,24 @@
-// tests/runtime/registry_test.cpp - MR-3: the architecture -> backend table, CPU only, no model, no GPU.
+// tests/runtime/registry_test.cpp - MR-3, Track U U1: the architecture -> backend table, CPU only, no model, no GPU.
 //
 // The runtime finds a model family by its GGUF architecture.  These checks pin the table's contract: registration is
 // idempotent and first-wins, an unknown or empty architecture never matches, an incomplete entry is rejected, and a
 // factory that cannot open reports it through `err` rather than throwing.
+//
+// U1 adds the second half: the manifest names the four families this build links (qwen35moe, inkling2, minicpm5_moe,
+// gemma4), each with its own title, and all four register as distinct architectures - so `strata --model <file>` reaches
+// every one of them through the same lookup and no family is reachable only by a branch of its own.  The list is read
+// from kFamilyManifest rather than from register_backends() because that function lives in strata_qwen35, which pulls in
+// every GPU library; this test is CPU-only and links src/runtime/registry.cpp alone.  The two are kept in step by hand
+// (src/models/backends.cpp's comment names this list).
+#include "strata/models/backends.hpp"
 #include "strata/runtime/registry.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -55,6 +65,33 @@ int main() {
 
     clear_backends();
     check(backends().empty(), "clear empties the table");
+
+    // ---- U1: the manifest names every family this build links, once each, with a title and a factory slot
+    {
+        std::vector<std::pair<std::string, std::string>> manifest;
+        for (const char* p = strata::models::kFamilyManifest; *p;) {
+            const std::string arch(p);
+            p += arch.size() + 1;
+            const std::string title(p);
+            p += title.size() + 1;
+            manifest.emplace_back(arch, title);
+        }
+        check(manifest.size() == 4, "the manifest names exactly the four families");
+        const char* want[] = {"qwen35moe", "inkling2", "minicpm5_moe", "gemma4"};
+        for (size_t i = 0; i < manifest.size(); ++i) {
+            check(manifest[i].first == want[i], "the manifest's architectures, in order");
+            check(!manifest[i].second.empty(), "the family has a display name");
+        }
+        check(manifest[3].second == "Gemma 4 26B-A4B", "gemma4 is Gemma 4 26B-A4B");
+        check(manifest[2].second == "MiniCPM5-15B-A2.5B", "minicpm5_moe keeps its title");
+        // the same pairs through the table: what register_backends() would add is what the manifest says
+        clear_backends();
+        for (const auto& kv : manifest) register_backend({{kv.first.c_str(), kv.second.c_str()}, &not_openable});
+        check(backends().size() == 4, "the manifest's pairs register as four distinct architectures");
+        for (const char* f : want) check(find_backend(f) != nullptr, "every family in the manifest is findable");
+        clear_backends();
+    }
+    check(find_backend("q4_k_m") == nullptr, "a quantisation name is not an architecture");
 
     std::printf("runtime registry: %d checks passed\n", checks);
     return 0;
