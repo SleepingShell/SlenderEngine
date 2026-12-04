@@ -15,9 +15,9 @@ One program (`slenderengine`) runs all five models — point it at a model file 
 | Model | Recommended PC | Max Tested Context | Top Measured Speed |
 |---|---|---|---|
 | <img src="docs/media/models/qwen.svg" width="16" height="16" align="absmiddle" alt=""> **[Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B)** | 12 GB+ GPU · 32 GB RAM | **262K tokens** | **134 tok/s** (RTX 4070 Ti 12 GB) |
-| <img src="docs/media/models/inkling.svg" width="16" height="16" align="absmiddle" alt=""> **Inkling-2-Mini** | 8–16 GB GPU | **262K tokens** | **156.9 tok/s** (RTX 5060 Ti 16 GB) |
-| <img src="docs/media/models/minicpm.svg" width="16" height="16" align="absmiddle" alt=""> **MiniCPM5-15B-A2.5B** | 12–16 GB GPU | **32K** (512K extended) | **145.7 tok/s** (RTX 5060 Ti 16 GB) |
-| <img src="docs/media/models/gemma.svg" width="16" height="16" align="absmiddle" alt=""> **Gemma 4 26B-A4B** | 12 GB+ GPU | **64K tokens** | **25.2 tok/s** (RTX 4070 Ti 12 GB) |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/models/inkling-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/media/models/inkling-light.png"><img src="docs/media/models/inkling-light.png" width="16" height="16" align="absmiddle" alt=""></picture> **Inkling-2-Mini** | 8–16 GB GPU | **262K tokens** | **156.9 tok/s** (RTX 5060 Ti 16 GB) |
+| <img src="docs/media/models/minicpm.png" width="16" height="16" align="absmiddle" alt=""> **MiniCPM5-15B-A2.5B** | 12–16 GB GPU | **32K** (512K extended) | **145.7 tok/s** (RTX 5060 Ti 16 GB) |
+| <img src="docs/media/models/gemma4.png" width="16" height="16" align="absmiddle" alt=""> **Gemma 4 26B-A4B** | 12 GB+ GPU | **64K tokens** | **25.2 tok/s** (RTX 4070 Ti 12 GB) |
 | <img src="docs/media/models/qwen.svg" width="16" height="16" align="absmiddle" alt=""> **Qwen3.8-Flash-Next** | 12 GB+ GPU · 32 GB RAM · SSD | **262K tokens** | **44.1 tok/s** (RTX 4070 Ti 12 GB) |
 
 ---
@@ -79,7 +79,7 @@ cmake --build build
 All numbers below were **measured on real consumer PCs** (no estimates). *Higher `tok/s` (tokens per second) means faster reading and writing — ~15–20 tok/s is already faster than most people read.* Click any model to expand its full table.
 
 <details>
-<summary><img src="docs/media/models/inkling.svg" width="16" height="16" align="absmiddle" alt=""> <strong>Inkling-2-Mini</strong> — RTX 5060 Ti 16 GB & 8 / 10 / 12 GB GPUs (up to 156.9 tok/s · 5,513 tok/s prompt read)</summary>
+<summary><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/models/inkling-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/media/models/inkling-light.png"><img src="docs/media/models/inkling-light.png" width="16" height="16" align="absmiddle" alt=""></picture> <strong>Inkling-2-Mini</strong> — RTX 5060 Ti 16 GB & 8 / 10 / 12 GB GPUs (up to 156.9 tok/s · 5,513 tok/s prompt read)</summary>
 
 <br>
 
@@ -108,7 +108,7 @@ Tested on an **RTX 5060 Ti 16 GB (Linux)** using native NVFP4 weights:
 </details>
 
 <details>
-<summary><img src="docs/media/models/minicpm.svg" width="16" height="16" align="absmiddle" alt=""> <strong>MiniCPM5-15B-A2.5B</strong> — RTX 5060 Ti 16 GB (up to 145.7 tok/s · 7,351 tok/s prompt read)</summary>
+<summary><img src="docs/media/models/minicpm.png" width="16" height="16" align="absmiddle" alt=""> <strong>MiniCPM5-15B-A2.5B</strong> — RTX 5060 Ti 16 GB (up to 145.7 tok/s · 7,351 tok/s prompt read)</summary>
 
 <br>
 
@@ -142,7 +142,7 @@ Tested on **Windows 11 (RTX 4070 Ti 12 GB, i7-14700KF, 32 GB DDR5)** with thinki
 </details>
 
 <details>
-<summary><img src="docs/media/models/gemma.svg" width="16" height="16" align="absmiddle" alt=""> <strong>Gemma 4 26B-A4B (64K Context)</strong> — RTX 4070 Ti 12 GB (25.2 tok/s · rounding-level loss)</summary>
+<summary><img src="docs/media/models/gemma4.png" width="16" height="16" align="absmiddle" alt=""> <strong>Gemma 4 26B-A4B (64K Context)</strong> — RTX 4070 Ti 12 GB (25.2 tok/s · rounding-level loss)</summary>
 
 <br>
 
