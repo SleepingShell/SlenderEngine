@@ -223,7 +223,7 @@ def main() -> int:
     choice = args.model
     if not choice:
         print("\nChoose what to set up:\n")
-        print("  1) Qwen4-35B-A3B       (up to 1M context · vision · 12–16 GB GPU)")
+        print("  1) Qwen4-35B-A3B       (up to 1M context · vision · 8–16 GB GPU)")
         print("  2) Qwen3.6-35B-A3B     (262K context · 12 GB+ GPU, 32 GB RAM)")
         print("  3) Inkling-2-Mini      (NVFP4 · works on 8–16 GB GPUs, up to 262K)")
         print("  4) MiniCPM5-15B-A2.5B  (Pure Q8_0 · 12–16 GB GPU)")
@@ -257,24 +257,34 @@ def main() -> int:
 
     if choice == "qwen4":
         mpath = prompt_model_path(
-            "models/Qwen4-35B-A3B-Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+            "models/Qwen4-35B-A3B-UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
             "Qwen4-35B-A3B GGUF",
             args.model_path,
         )
-        ctx = 262144 if (vram_gib >= 15.0 or vram_gib == 0) else 32768
+        if vram_gib > 0 and vram_gib < 11.0:
+            ctx, kv_res = 131072, 20480
+        elif vram_gib >= 15.0 or vram_gib == 0:
+            ctx, kv_res = 262144, 0
+        else:
+            ctx, kv_res = 131072, 32768
         cfg = {
             "native": mpath,
+            "expert-cache": "auto",
+            "resident-experts": True,
             "ple-io": "direct",
             "max-context": ctx,
             "kv": "int8",
             "prefill": "auto",
             "mtp": mpath,
+            "mtp-q4": "head",
             "spec": 4,
             "spec-min-p": 0.5,
             "vision": True,
             "serve": True,
             "gpu": "0",
         }
+        if kv_res > 0:
+            cfg["kv-resident"] = kv_res
         _, launcher = write_config_and_launcher("qwen4", "Qwen4-35B-A3B", cfg, bin_rel, args.dry_run)
     elif choice == "qwen36":
         mpath = prompt_model_path("models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf", "Qwen3.6-35B-A3B GGUF", args.model_path)

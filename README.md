@@ -14,7 +14,7 @@ One program (`slenderengine`) runs all six models — point it at a model file a
 
 | Model | Recommended PC | Max Tested Context | Top Measured Speed |
 |---|---|---|---|
-| <img src="docs/media/models/qwen.svg" width="16" height="16" align="absmiddle" alt=""> **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** | 12–16 GB GPU · SSD (vision + multi-user) | **1M tokens** (256K in VRAM) | **61.6 tok/s** single · **187.4 tok/s** multi-user (RTX 5060 Ti 16 GB) |
+| <img src="docs/media/models/qwen.svg" width="16" height="16" align="absmiddle" alt=""> **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** | 8–16 GB GPU · 32 GB RAM · SSD (vision + multi-user) | **1M tokens** (256K in VRAM · 128K on 8 GB) | **130–144 tok/s** (Q4) · **61.6 tok/s** (Q8) · **187.4 tok/s** multi-user (RTX 5060 Ti 16 GB) |
 | <img src="docs/media/models/qwen.svg" width="16" height="16" align="absmiddle" alt=""> **[Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B)** | 12 GB+ GPU · 32 GB RAM | **262K tokens** | **134 tok/s** (RTX 4070 Ti 12 GB) |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/models/inkling-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/media/models/inkling-light.png"><img src="docs/media/models/inkling-light.png" width="16" height="16" align="absmiddle" alt=""></picture> **Inkling-2-Mini** | 8–16 GB GPU | **262K tokens** | **156.9 tok/s** (RTX 5060 Ti 16 GB) |
 | <img src="docs/media/models/minicpm.png" width="16" height="16" align="absmiddle" alt=""> **MiniCPM5-15B-A2.5B** | 12–16 GB GPU | **32K** (512K extended) | **145.7 tok/s** (RTX 5060 Ti 16 GB) |
@@ -80,23 +80,26 @@ cmake --build build
 All numbers below were **measured on real consumer PCs** (no estimates). *Higher `tok/s` (tokens per second) means faster reading and writing — ~15–20 tok/s is already faster than most people read.* Click any model to expand its full table.
 
 <details>
-<summary><img src="docs/media/models/qwen.svg" width="16" height="16" align="absmiddle" alt=""> <strong>Qwen4-35B-A3B (1M Context · Vision · Multi-User)</strong> — RTX 5060 Ti 16 GB (61.6 tok/s single · 187.4 tok/s multi-user · 2,163 tok/s prompt read)</summary>
+<summary><img src="docs/media/models/qwen.svg" width="16" height="16" align="absmiddle" alt=""> <strong>Qwen4-35B-A3B (1M Context · Vision · Multi-User)</strong> — RTX 5060 Ti 16 GB (up to 144 tok/s Q4 · 61.6 tok/s Q8 · 3,465 tok/s prompt read)</summary>
 
 <br>
 
-Tested on an **RTX 5060 Ti 16 GB (Linux)** using full `Q8_0` weights, fast SSD lookup-table streaming (`5.3 s` load vs `185 s`), and built-in image reading:
+Tested on an **RTX 5060 Ti 16 GB (Linux)** with fast SSD lookup-table streaming (`5.3 s` load vs `185 s`) and built-in image reading:
 
-| Mode | Measured Speed | vs llama.cpp (29.2 tok/s) | Answer Quality |
+| Mode | Measured Speed | vs llama.cpp (Q8: 29.2 tok/s) | Answer Quality |
 |---|---:|---:|---|
-| Single user (normal, `4K` context) | **43.4 tok/s** | 1.49× | Bit-exact |
-| Single user + draft speedup (`Q8` drafter) | **57.7–58.6 tok/s** | 2.01× | Bit-exact |
-| Single user + compact draft speedup (`Q4` drafter) | **61.6 tok/s** | 2.11× | Bit-exact final output |
-| `12 GB` GPU memory limit (RTX 4070 Ti equivalent) | **53.0 tok/s** | 1.82× | Bit-exact final output |
-| Prompt read (`4K` tokens) | **2,163.1 tok/s** | — | Bit-exact |
-| Multi-user server (`4` / `8` / `12` simultaneous chats) | **95.0 / 178.3 / 187.4 tok/s** (219+ shared prefix) | — | Bit-exact |
+| Single user (`UD-Q4_K_M` + draft speedup) | **130–144 tok/s** | — | Bit-exact final output |
+| Prompt read (`UD-Q4_K_M`, `4K` tokens) | **3,465 tok/s** | — | Bit-exact |
+| Single user (`Q8_0` normal, `4K` context) | **43.4 tok/s** | 1.49× | Bit-exact |
+| Single user (`Q8_0` + `Q8` draft speedup) | **57.7–58.6 tok/s** | 2.01× | Bit-exact |
+| Single user (`Q8_0` + compact `Q4` draft speedup) | **61.6 tok/s** | 2.11× | Bit-exact final output |
+| `12 GB` GPU memory limit (`Q8_0`, RTX 4070 Ti equiv.) | **53.0 tok/s** | 1.82× | Bit-exact final output |
+| Prompt read (`Q8_0`, `4K` tokens) | **2,163.1 tok/s** | — | Bit-exact |
+| Multi-user server (`Q8_0`, `4` / `8` / `12` chats) | **95.0 / 178.3 / 187.4 tok/s** (219+ shared prefix) | — | Bit-exact |
 | Image reading (`mmproj-F16` on GPU) | **23 ms** (256 px) / **216 ms** (1024 px) | — | Verified end-to-end |
 
-- **Long context with `int8` memory:** Up to **256K tokens** fits completely inside 16 GB VRAM. Full **1M native context** runs smoothly by keeping conversation memory in 10.3 GiB of system RAM while leaving ~3,000 expert slots in VRAM (~1,770 on 12 GB GPUs).
+- **Long context with `int8` memory:** Up to **256K tokens** fits completely inside 16 GB VRAM. Full **1M native context** runs smoothly using 10.3 GiB of system RAM while leaving ~3,000 expert slots in VRAM (~1,770 on 12 GB GPUs).
+- **8 GB / 12 GB GPU presets (32 GB RAM):** Ready-to-run configs at [`examples/config.qwen4-8gb-128k.json`](examples/config.qwen4-8gb-128k.json) and [`examples/config.qwen4-12gb-16gb.json`](examples/config.qwen4-12gb-16gb.json) (on Windows with tight RAM, run `tools/windows/prep_ram.ps1` first to clear standby memory).
 
 </details>
 
@@ -257,8 +260,8 @@ Any flag passed on the command line overrides `config.json`, and typos in settin
 ### Per-Model Examples
 
 ```bash
-# Qwen4-35B-A3B (Q8_0 + SSD lookup streaming + draft speedup + vision + multi-user)
-slenderengine --config examples/config.qwen4.json --native models/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf
+# Qwen4-35B-A3B (12–16 GB GPU preset; use config.qwen4-8gb-128k.json on 8 GB GPUs)
+slenderengine --config examples/config.qwen4-12gb-16gb.json --native models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
 
 # Qwen3.6-35B-A3B (262K context on 12 GB GPU + 32 GB RAM)
 slenderengine --model models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf --max-context 262144 --kv q8_0 --mtp 2 --serve
