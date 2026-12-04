@@ -48,6 +48,7 @@ int main(int argc, char** argv) {
     std::string model, tokens, force, dump_full, dump_layers, dump_picks, profile;
     int tier_h = -1;
     bool tier = true, fast = false, fast_exp = true, dev_router = false;
+    bool gemv_fast = true, gemv_turbo = false;   // G1b-3a: the exact-tree fast Q8_0 GEMV, and its opt-in butterfly tree
     int n_gen = 32, ctx = 4096, gpu_layers = -1, reserve_mib = 1024, bench_pp = 0, bench_tg = 0, repeat = 1;
     double host_cap = 7.5;
     std::string kv = "f32", attn = "exact";
@@ -96,6 +97,10 @@ int main(int argc, char** argv) {
         else if (a == "--tier-h") tier_h = std::atoi(next().c_str());
         else if (a == "--profile") profile = next();
         else if (a == "--dev-router") dev_router = true;   // opt-in: a 1-ulp exp gap against the host libm
+        // ---- G1b-3a: the fast Q8_0 GEMV of the dense set and the tied head
+        else if (a == "--no-gemv-fast") { gemv_fast = false; gemv_turbo = false; }   // the baseline lane
+        else if (a == "--gemv-fast") gemv_fast = true;                              // the default lane, named
+        else if (a == "--gemv-turbo") { gemv_turbo = true; gemv_fast = true; }       // faster tree, NOT bit-exact
         else if (a == "--dump-picks") dump_picks = next();
         else {
             std::fprintf(stderr,
@@ -103,7 +108,8 @@ int main(int argc, char** argv) {
                          "              [--dump-full-logits F] [--kv f32|f16|fp8|q8_0] [--attn exact|split|mma] [--repeat K]\n"
                          "              [--gpu-exp-layers N] [--host-cap GIB] [--reserve-mib M]\n"
                          "              [--fast] [--exact] [--fast-experts] [--no-tier] [--tier-h H] [--profile F]\n"
-                         "              [--dev-router] [--dump-picks F]\n");
+                         "              [--dev-router] [--dump-picks F]\n"
+                         "              [--no-gemv-fast] [--gemv-fast] [--gemv-turbo]\n");
             return 2;
         }
     }
@@ -124,6 +130,8 @@ int main(int argc, char** argv) {
     o.profile = profile;
     o.fast = fast;
     o.fast_experts_only = fast_exp;
+    o.gemv_fast = gemv_fast;
+    o.gemv_turbo = gemv_turbo;
     o.dev_router = dev_router;
 
     std::string err;

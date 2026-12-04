@@ -36,6 +36,18 @@ struct G4Opts {
     //                      It is 1.6x faster than the experts-only lane and it FAILS Q-STD, so it stays opt-in.
     bool fast = false;                // the whole lane (dense + head dp4a too): FAILS Q-STD, opt-in only
     bool fast_experts_only = true;    // dp4a experts, exact dense GEMV and head: the Q-STD-clean lane, the default
+    // ---- G1b-3a: the FP32-activation Q8_0 GEMV for the dense set and the 262,144-row tied head.
+    //
+    // `gemv_fast` routes every Q8_0 dense projection and the head through `g4_gemv_fast`, which reproduces `k_gemv`'s
+    // summation tree exactly (bit-identical: max|d| 0.0) while sharing a block across several rows.  It is a pure
+    // speed change with no quality cost, so it is ON by default for every lane that is not the `--exact` oracle.  The
+    // oracle lane keeps `k_gemv` because g4_test_parity's E2 asserts the module's own kernel byte for byte.
+    bool gemv_fast = true;            // the exact-tree fast GEMV on the Q8_0 dense set + head
+    // `gemv_turbo` swaps in the warp-butterfly tree: 448 GB/s on the head, but a DIFFERENT summation order, measured
+    // KL 0.07686 / top-1 0.917 / 22-of-24 against a bit-exact f32 oracle (mr0b-audit/g1b3-runs/ab-gemv-order.txt:22)
+    // because 30 layers and the 30-tanh softcap amplify a 1e-7 per-row difference.  It FAILS Q-STD as the prompt
+    // defines it, so it is opt-in only and never a silent default.
+    bool gemv_turbo = false;          // the 448 GB/s butterfly tree: faster, NOT bit-exact, opt-in only
     bool dev_router = false;          // the router's top-k on the device (opt-in: a 1-ulp exp gap vs the host's libm)
     bool fast_attn = false;           // lane 1's split attention (row-invariant; a different summation tree)
     int threads = 256;                // the paged attention's block width

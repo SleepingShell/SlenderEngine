@@ -224,6 +224,14 @@ __global__ void k_act_q8(const float* x, size_t stride, int n, float* out) {
 
 }  // namespace
 
+void act_q8_exact(const float* x, float* out, int n) {
+    // The same k_act_q8 `gemv` uses, one column, into the caller's buffer: the rounding g4ref's arithmetic applies
+    // before a quantized weight reads the activation.  `n / 32` blocks, `kThreads / 32` blocks a launch block.
+    // G1b-3a: the fast Q8_0 GEMV must read the SAME rounded image k_gemv reads, or it is not the same arithmetic.
+    k_act_q8<<<dim3((n / 32 + kThreads / 32 - 1) / (kThreads / 32), 1), kThreads>>>(x, 0, n, out);
+    G4CK(cudaGetLastError());
+}
+
 void rms(const float* x, const float* w, float* y, int n, int groups, float eps) {
     k_rms<<<groups, kThreads>>>(x, w, y, n, eps);
     G4CK(cudaGetLastError());

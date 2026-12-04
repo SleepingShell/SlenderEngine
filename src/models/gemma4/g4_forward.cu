@@ -41,6 +41,7 @@
 #include "g4_api.hpp"
 #include "g4_common.hpp"
 #include "g4_fast.hpp"
+#include "g4_gemv_fast.hpp"
 #include "g4_kernels.hpp"
 #include "g4_profile.hpp"
 #include "g4_tier.hpp"
@@ -59,12 +60,28 @@ void ck(cudaError_t e, const char* what, int line) {
 }
 #define G4CK(x) ck((x), #x, __LINE__)
 
-/// One dense projection in the lane the run chose: the module's exact GEMV, or the dp4a one on the q8_1 image of `x`.
+/// One dense projection in the lane the run chose: the module's exact GEMV, the G1b-3a fast exact-tree Q8_0 GEMV, or
+/// the dp4a one on the q8_1 image of `x`.
 /// `xq` is `x`'s image, quantized once by the caller so a layer's seven projections share one conversion.  `act` /
 /// `act_cap` are the exact lane's own q8 rounding scratch and must be the state's (the GEMV refuses a short one).
-void proj(bool fast, const gpu::W& w, const float* x, const void* xq, float* y, float* act, size_t act_cap) {
-    if (fast) gpu::mmvq(w.type, w.d, xq, y, w.n_in, w.n_out, nullptr);
-    else gpu::gemv(w, x, y, nullptr, 1, 0, true, act, act_cap);
+///
+/// G1b-3a: `gemv_fast` hands the fast kernel the SAME q8_1 image `gemv()` builds internally (`act_q8_exact` is the
+/// one-column form of the same `k_act_q8`), so the only thing that differs from `k_gemv` is the launch geometry - and
+/// that keeps the tree, and therefore the output bits, identical.  `--exact` never takes it: E2 asserts the module's
+/// own kernel byte for byte and the oracle lane has to stay the thing that gate is about.
+void proj(bool fast, bool gemv_fast, bool gemv_turbo, const gpu::W& w, const float* x, const void* xq, float* y,
+          float* act, size_t act_cap) {
+    if (fast) {
+        gpu::mmvq(w.type, w.d, xq, y, w.n_in, w.n_out, nullptr);
+        return;
+    }
+    if (gemv_fast && w.type == gpu::T_Q8_0) {
+        gpu::act_q8_exact(x, act, w.n_in);
+        if (gemv_turbo) gpu::gemv_q8_0_fp32act_turbo(w.d, act, y, w.n_in, w.n_out, nullptr);
+        else gpu::gemv_q8_0_fp32act(w.d, act, y, w.n_in, w.n_out, nullptr);
+        return;
+    }
+    gpu::gemv(w, x, y, nullptr, 1, 0, true, act, act_cap);
 }
 
 size_t row_bytes_of(int type, int64_t n) {
@@ -527,6 +544,8 @@ struct G4State {
     bool keqv_cells = false;   // the global layers: one cell per position (V stored, K derived per read)
     bool fast = false;         // the dp4a lane (dense GEMV, the head, the experts)
     bool fast_exp = false;     // the dp4a expert pass only, the dense GEMV exact (a lane between the two)
+    bool gemv_fast = false;    // G1b-3a: the exact-tree Q8_0 fast GEMV on the dense set + head (bit-identical to k_gemv)
+    bool gemv_turbo = false;   // G1b-3a: its butterfly tree instead - faster, NOT bit-exact, opt-in only
     bool dev_router = false;   // the router's top-k on the device
     float* kderived = nullptr; // [n_kv][ctx][max head] when keqv_cells
     int kderived_stride = 0;
@@ -595,6 +614,11 @@ bool G4State::init(const G4Model& model, const G4Opts& o, std::string& err) {
     keqv_cells = o.kv_derive;
     fast = o.fast || o.fast_experts_only;   // the dp4a expert pass
     fast_exp = o.fast;                      // ... and the dp4a dense GEMV + head on top of it
+    // G1b-3a: the fast Q8_0 GEMV belongs to every lane that is not the `--exact` oracle.  `--exact` clears both
+    // `fast` and `fast_experts_only` (g4_run.cpp / g4_backend.cpp), so gating on the same pair keeps the oracle on
+    // `k_gemv` - which is what g4_test_parity's E2 asserts, byte for byte - without a second switch to forget.
+    gemv_fast = o.gemv_fast && (o.fast || o.fast_experts_only);
+    gemv_turbo = o.gemv_turbo;
     dev_router = o.dev_router;
     const int N = model.N, K = model.top_k, FE = model.n_ff_exp;
     // A tier ALWAYS runs its experts through the grouped dp4a path (a tier's arena has per-layer slot sizes, which the
@@ -792,10 +816,10 @@ void G4State::forward(int tok) {
         // ---- attention
         gpu::rms(x, mm.attn_norm[(size_t) l], h, N, 1, mm.eps);
         if (fast_exp) gpu::act_q8(h, xq, N, nullptr);
-        proj(fast_exp, mm.wq[(size_t) l], h, xq, q, act, act_cap);
-        proj(fast_exp, mm.wk[(size_t) l], h, xq, k, act, act_cap);
+        proj(fast_exp, gemv_fast, gemv_turbo, mm.wq[(size_t) l], h, xq, q, act, act_cap);
+        proj(fast_exp, gemv_fast, gemv_turbo, mm.wk[(size_t) l], h, xq, k, act, act_cap);
         if (mm.wv[(size_t) l].d)
-            proj(fast_exp, mm.wv[(size_t) l], h, xq, v, act, act_cap);
+            proj(fast_exp, gemv_fast, gemv_turbo, mm.wv[(size_t) l], h, xq, v, act, act_cap);
         else
             G4CK(cudaMemcpy(v, k, sz_kv * 4, cudaMemcpyDeviceToDevice));   // k_eq_v: V = K (before its norm)
         gpu::rms(q, mm.q_norm[(size_t) l], q, D, H, mm.eps);
@@ -827,17 +851,17 @@ void G4State::forward(int tok) {
         else
             gpu::attn_split(c, q, att, pos, n, H, D, kd, kd_stride, kd_off);
         if (fast_exp) gpu::act_q8(att, xq, H * D, nullptr);
-        proj(fast_exp, mm.wo[(size_t) l], att, xq, y, act, act_cap);
+        proj(fast_exp, gemv_fast, gemv_turbo, mm.wo[(size_t) l], att, xq, y, act, act_cap);
         gpu::rms(y, mm.post_attn_norm[(size_t) l], y, N, 1, mm.eps);
         gpu::add2(x, y, x1, N);
         // ---- dense FFN
         gpu::rms(x1, mm.ffn_norm[(size_t) l], h, N, 1, mm.eps);
         if (fast_exp) gpu::act_q8(h, xq, N, nullptr);
-        proj(fast_exp, mm.ffn_gate[(size_t) l], h, xq, dg, act, act_cap);
-        proj(fast_exp, mm.ffn_up[(size_t) l], h, xq, du, act, act_cap);
+        proj(fast_exp, gemv_fast, gemv_turbo, mm.ffn_gate[(size_t) l], h, xq, dg, act, act_cap);
+        proj(fast_exp, gemv_fast, gemv_turbo, mm.ffn_up[(size_t) l], h, xq, du, act, act_cap);
         gpu::gelu_mul(dg, du, dh, mm.n_ff);
         if (fast_exp) gpu::act_q8(dh, xq, mm.n_ff, nullptr);
-        proj(fast_exp, mm.ffn_down[(size_t) l], dh, xq, dy, act, act_cap);
+        proj(fast_exp, gemv_fast, gemv_turbo, mm.ffn_down[(size_t) l], dh, xq, dy, act, act_cap);
         gpu::rms(dy, mm.post_ffw_norm_1[(size_t) l], dy, N, 1, mm.eps);
         // ---- router: the softmax over 128, top-8 (order part of the result), renormalised, times the down scale
         gpu::rms(x1, nullptr, rt, N, 1, mm.eps);
@@ -895,6 +919,12 @@ void G4State::forward(int tok) {
     if (fast_exp) {
         gpu::act_q8(h, xq, N, nullptr);
         gpu::mmvq(mm.head.type, mm.head.d, xq, logits, mm.head.n_in, mm.head.n_out, nullptr);
+    } else if (gemv_fast && mm.head.type == gpu::T_Q8_0) {
+        // G1b-3a: the tied head on the fast exact-tree kernel - 5.905 -> ~1.8-5.6 ms measured depending on the tree,
+        // with the same q8_1 activation image the exact lane hands its GEMV, so the tree is the only difference.
+        gpu::act_q8_exact(h, act, mm.head.n_in);
+        if (gemv_turbo) gpu::gemv_q8_0_fp32act_turbo(mm.head.d, act, logits, mm.head.n_in, mm.head.n_out, nullptr);
+        else gpu::gemv_q8_0_fp32act(mm.head.d, act, logits, mm.head.n_in, mm.head.n_out, nullptr);
     } else {
         gpu::gemv(mm.head, h, logits, nullptr, 1, 0, true, act, act_cap);
     }

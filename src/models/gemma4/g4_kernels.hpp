@@ -34,6 +34,11 @@ void rms(const float* x, const float* w, float* y, int n, int groups = 1, float 
 void embed_row(const W& w, int tok, float scale, float* out);
 void gemv(const W& w, const float* x, float* y, const int* ids = nullptr, int n_sel = 1, size_t x_stride = 0,
           bool act_q8 = true, float* act_buf = nullptr, size_t act_cap = 0);
+/// The activation rounding `gemv` applies internally, one column, into the caller's buffer: `n/32` blocks of
+/// `d = amax/127`, `q = round(x/d)`, written back as `q * d`.  G1b-3a's fast Q8_0 GEMV must read this same image for
+/// its arithmetic to be `k_gemv`'s arithmetic; passing raw FP32 `x` instead is a different (close, but not bit-equal)
+/// lane, which is exactly the tree difference the Q-STD gate rejects.
+void act_q8_exact(const float* x, float* out, int n);
 void gelu_mul(const float* g, const float* u, float* h, int n);
 void geglu(const float* gu, size_t gstride, size_t uoff, float* h, int n, int sets);
 void scale_mul(float* x, float s, const float* w, int n);

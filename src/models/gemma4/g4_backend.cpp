@@ -50,6 +50,8 @@ struct Cli {
     std::string profile;       // a G4P1 / basalt expert profile; empty = the built-in layer order
     bool fast = false;         // dp4a dense + head too: FAILS Q-STD, opt-in only
     bool fast_experts_only = true;   // dp4a experts, exact dense GEMV and head: the Q-STD-clean lane, the default
+    bool gemv_fast = true;     // G1b-3a: the exact-tree fast Q8_0 GEMV on the dense set + the tied head
+    bool gemv_turbo = false;   // G1b-3a: its butterfly tree instead - faster, NOT bit-exact, opt-in only
 };
 
 std::string arg(int argc, char** argv, const char* name) {
@@ -100,6 +102,14 @@ Cli parse(int argc, char** argv) {
         } else if (a == "--fast-experts") {
             c.fast = false;
             c.fast_experts_only = true;
+        } else if (a == "--no-gemv-fast") {
+            c.gemv_fast = false;
+            c.gemv_turbo = false;
+        } else if (a == "--gemv-fast") {
+            c.gemv_fast = true;
+        } else if (a == "--gemv-turbo") {
+            c.gemv_turbo = true;
+            c.gemv_fast = true;
         }
     }
     c.kv = strata::runtime::kv_name_for(c.kv);
@@ -204,6 +214,8 @@ std::unique_ptr<strata::runtime::ModelBackend> gemma4_open(const strata::runtime
     o.profile = c.profile;
     o.fast = c.fast;
     o.fast_experts_only = c.fast_experts_only;
+    o.gemv_fast = c.gemv_fast;
+    o.gemv_turbo = c.gemv_turbo;
     G4Engine* e = strata::models::gemma4::g4_open(c.model, o, err);
     if (!e) return nullptr;
     return std::make_unique<G4Backend>(e, c.ctx);
