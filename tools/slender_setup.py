@@ -200,7 +200,7 @@ def prompt_model_path(default_path: str, label: str, provided: str | None) -> st
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="SlenderEngine interactive setup")
-    ap.add_argument("--model", choices=["qwen36", "inkling2", "minicpm5", "gemma4", "flashnext", "build-only"])
+    ap.add_argument("--model", choices=["qwen4", "qwen36", "inkling2", "minicpm5", "gemma4", "flashnext", "build-only"])
     ap.add_argument("--model-path", help="Path to your GGUF file or safetensors directory")
     ap.add_argument("--no-build", action="store_true", help="Skip building slenderengine")
     ap.add_argument("--dry-run", action="store_true", help="Show what setup would do without writing or building")
@@ -223,20 +223,22 @@ def main() -> int:
     choice = args.model
     if not choice:
         print("\nChoose what to set up:\n")
-        print("  1) Qwen3.6-35B-A3B     (262K context · 12 GB+ GPU, 32 GB RAM)")
-        print("  2) Inkling-2-Mini      (NVFP4 · works on 8–16 GB GPUs, up to 262K)")
-        print("  3) MiniCPM5-15B-A2.5B  (Pure Q8_0 · 12–16 GB GPU)")
-        print("  4) Gemma 4 26B-A4B     (64K context · 12 GB+ GPU)")
-        print("  5) Qwen3.8-Flash-Next  (SSD-streamed · 12 GB+ GPU, 32 GB RAM)")
-        print("  6) Build SlenderEngine binary only\n")
-        pick = input("Enter 1-6 [1]: ").strip() or "1"
+        print("  1) Qwen4-35B-A3B       (up to 1M context · vision · 12–16 GB GPU)")
+        print("  2) Qwen3.6-35B-A3B     (262K context · 12 GB+ GPU, 32 GB RAM)")
+        print("  3) Inkling-2-Mini      (NVFP4 · works on 8–16 GB GPUs, up to 262K)")
+        print("  4) MiniCPM5-15B-A2.5B  (Pure Q8_0 · 12–16 GB GPU)")
+        print("  5) Gemma 4 26B-A4B     (64K context · 12 GB+ GPU)")
+        print("  6) Qwen3.8-Flash-Next  (SSD-streamed · 12 GB+ GPU, 32 GB RAM)")
+        print("  7) Build SlenderEngine binary only\n")
+        pick = input("Enter 1-7 [1]: ").strip() or "1"
         mapping = {
-            "1": "qwen36",
-            "2": "inkling2",
-            "3": "minicpm5",
-            "4": "gemma4",
-            "5": "flashnext",
-            "6": "build-only",
+            "1": "qwen4",
+            "2": "qwen36",
+            "3": "inkling2",
+            "4": "minicpm5",
+            "5": "gemma4",
+            "6": "flashnext",
+            "7": "build-only",
         }
         choice = mapping.get(pick)
         if not choice:
@@ -253,7 +255,28 @@ def main() -> int:
         if not build_engine(preset, args.dry_run):
             return 1
 
-    if choice == "qwen36":
+    if choice == "qwen4":
+        mpath = prompt_model_path(
+            "models/Qwen4-35B-A3B-Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+            "Qwen4-35B-A3B GGUF",
+            args.model_path,
+        )
+        ctx = 262144 if (vram_gib >= 15.0 or vram_gib == 0) else 32768
+        cfg = {
+            "native": mpath,
+            "ple-io": "direct",
+            "max-context": ctx,
+            "kv": "int8",
+            "prefill": "auto",
+            "mtp": mpath,
+            "spec": 4,
+            "spec-min-p": 0.5,
+            "vision": True,
+            "serve": True,
+            "gpu": "0",
+        }
+        _, launcher = write_config_and_launcher("qwen4", "Qwen4-35B-A3B", cfg, bin_rel, args.dry_run)
+    elif choice == "qwen36":
         mpath = prompt_model_path("models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf", "Qwen3.6-35B-A3B GGUF", args.model_path)
         cfg = {
             "model": mpath,
