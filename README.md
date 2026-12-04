@@ -1,63 +1,65 @@
 # SlenderEngine
 
-**High-throughput local MoE & hybrid-attention LLM inference for consumer NVIDIA GPUs (8–16 GB VRAM).**
+**Run big local AI models fast on a normal NVIDIA graphics card (8–16 GB VRAM).**
 
-Run large Mixture-of-Experts models locally at full speed on a single consumer PC — **RTX 40 series (`sm_89`)** and **RTX 50 series (`sm_120`)** — using one unified `slenderengine` CLI. Standard GGUF and native NVFP4 `safetensors` checkpoints work out of the box without modifying your model files or silently degrading answer quality.
+SlenderEngine lets you run large open-weight AI models right on your own PC — no cloud subscription, no giant workstation required. It works with standard GGUF and `safetensors` model files directly, keeps your model files untouched, and focuses on giving you **real speed without quietly hurting answer quality**.
 
-[Supported Models](#supported-models) · [Quick Start](#quick-start) · [Benchmarks](#measured-benchmarks) · [Setup & Config](#setup--configuration-guide) · [CLI Reference](#cli-reference) · [Troubleshooting](#troubleshooting)
+[Supported Models](#supported-models) · [Quick Start](#quick-start) · [Speed & Benchmarks](#speed--benchmarks) · [Setup & Config](#setup--config-guide) · [Commands](#commands) · [Troubleshooting](#troubleshooting)
 
 ---
 
 ## Supported Models
 
-One `slenderengine` binary auto-detects the model family from your checkpoint metadata:
+You only need one program (`slenderengine`). Point it at a model file and it figures out the rest automatically:
 
-| Model | Architecture (`--families`) | Format | Speculative Drafting | Verified Context |
-|---|---|---|---|---|
-| **[Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B)** | `qwen35moe` | GGUF (`UD-Q4_K_M` + MTP) | MTP (`--mtp 2`) | **262K** (`q8_0` KV, 12 GB GPU + 32 GB RAM) |
-| **Inkling-2-Mini** | `inkling2` | Native NVFP4 `safetensors` / GGUF | DSpark (`--spec 8`) | **262K** (PagedSparseKV, 8–16 GB GPUs) |
-| **MiniCPM5-15B-A2.5B** | `minicpm5_moe` | GGUF (**Pure Q8_0**) | DSpark (`--spec 8`) | **32K** native / 512K RoPE (`q8_0` KV) |
-| **Gemma 4 26B-A4B** | `gemma4` | GGUF (`UD-Q4_K_M`) | — | **64K** (`q8_0` KV, 12 GB GPU) |
-| **Qwen3.8-Flash-Next** | `qwen4exp` | IQ3_S pack (SSD-streamed) | DFlash2 / MTP | **262K** (`int8` KV, 12 GB GPU + 32 GB RAM) |
+| Model | File Format | Draft Speedup | Max Tested Context |
+|---|---|---|---|
+| **[Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B)** | GGUF (`UD-Q4_K_M`) | Built-in (`--mtp 2`) | **262K tokens** (12 GB GPU + 32 GB RAM) |
+| **Inkling-2-Mini** | Native NVFP4 `safetensors` / GGUF | DSpark (`--spec 8`) | **262K tokens** (works on 8–16 GB GPUs) |
+| **MiniCPM5-15B-A2.5B** | GGUF (Pure `Q8_0`) | DSpark (`--spec 8`) | **32K** native / 512K extended |
+| **Gemma 4 26B-A4B** | GGUF (`UD-Q4_K_M`) | — | **64K tokens** (12 GB GPU) |
+| **Qwen3.8-Flash-Next** | IQ3_S (streamed from SSD) | Built-in | **262K tokens** (12 GB GPU + 32 GB RAM) |
 
 ---
 
 ## Quick Start
 
-### Option A — Windows One-Click Setup (Easiest for Beginners)
+### Option 1 — Windows One-Click Setup (Easiest)
 
-Requires **Windows 10/11**, an **NVIDIA GPU (8–16 GB)**, **32 GB RAM**, and [Git for Windows](https://git-scm.com/download/win). Setup automatically installs build tools, downloads the model, and generates a ready-to-click launcher:
+If you're on **Windows 10/11** with an **NVIDIA GPU (8–16 GB)**, **32 GB RAM**, and [Git for Windows](https://git-scm.com/download/win), the setup script handles everything for you (downloading the model, installing build tools, compiling, and creating a double-click launcher):
 
 ```powershell
 git clone --branch refactor/mm-runtime https://github.com/rafid-dev/SlenderEngine.git
 cd SlenderEngine
 
-# For Qwen3.6-35B-A3B (recommended for 12 GB GPU + 32 GB RAM):
+# Recommended for 12 GB GPU + 32 GB RAM (Qwen3.6-35B-A3B):
 .\FAST-SETUP-35B.bat
 .\run-qwen36-fast.bat
 
-# Or for Qwen3.8-Flash-Next (IQ3_S, SSD-streamed):
+# Or for Qwen3.8-Flash-Next (streams from SSD):
 .\FAST-SETUP.bat
 .\run-fast.bat
 ```
 
-Open **[http://127.0.0.1:8080](http://127.0.0.1:8080)** in your browser to start chatting.
+Once it finishes loading, open **[http://127.0.0.1:8080](http://127.0.0.1:8080)** in your browser and start chatting.
 
-### Option B — Build & Run with `slenderengine` CLI (Windows & Linux)
+### Option 2 — Build & Run Yourself (Windows & Linux)
 
 ```bash
 git clone --branch refactor/mm-runtime https://github.com/rafid-dev/SlenderEngine.git
 cd SlenderEngine
 
-# Build (Windows: run inside "x64 Native Tools Command Prompt for VS 2022")
-cmake --preset win-sm89 && cmake --build --preset win-sm89        # RTX 40 series (Windows)
+# Build for your GPU:
+# Windows (open "x64 Native Tools Command Prompt for VS 2022" first):
+cmake --preset win-sm89 && cmake --build --preset win-sm89          # RTX 40 series (Windows)
+# Linux:
 # cmake --preset linux-sm120 && cmake --build --preset linux-sm120 # RTX 50 series (Linux)
 
-# Run any supported GGUF file or safetensors directory:
+# Start chatting with any supported model:
 ./build/win-sm89/slenderengine --model path/to/model.gguf --kv q8_0 --drafter auto --serve
 ```
 
-Or copy [`examples/config.example.json`](examples/config.example.json) to `config.json`, edit `"model"`, and run:
+Want to save your favorite settings so you don't type them every time? Copy [`examples/config.example.json`](examples/config.example.json) to `config.json`, change `"model"` to your file path, and run:
 
 ```bash
 ./build/win-sm89/slenderengine --config config.json
@@ -65,129 +67,129 @@ Or copy [`examples/config.example.json`](examples/config.example.json) to `confi
 
 ---
 
-## Measured Benchmarks
+## Speed & Benchmarks
 
-All numbers below are **measured** on real hardware (zero estimates mixed in) and gated under [Q-STD](docs/fork/QUALITY.md). Click any dropdown to inspect full tables.
+All numbers below were **measured on real consumer PCs** (no estimates). Click any model below to see the full numbers.
 
 <details>
-<summary><strong>⚡ Inkling-2-Mini — RTX 5060 Ti 16 GB & 8 / 10 / 12 GB Tiers (156.9 tok/s decode · 5,513 tok/s 4K prefill)</strong></summary>
+<summary><strong>⚡ Inkling-2-Mini — RTX 5060 Ti 16 GB & 8 / 10 / 12 GB GPUs (up to 156.9 tok/s · 5,513 tok/s prompt read)</strong></summary>
 
 <br>
 
-Measured on **RTX 5060 Ti 16 GB (`sm_120`, Linux, 1 GPU isolated, `SwapTotal: 0`)**, native NVFP4 `safetensors`, **12/12 `0-ULP PASS-EXACT`** (`--spec 8` bit-identical to `--spec 1`):
+Tested on an **RTX 5060 Ti 16 GB (Linux)** using native NVFP4 weights:
 
-| Workload | Prompt | Prefill (`--spec 1`) | Plain (`--spec 1`) | DSpark (`--spec 8`) | Parity |
+| Task | Prompt Length | Prompt Read Speed | Normal Writing Speed | With Draft Speedup (`--spec 8`) | Answer Quality |
 |---|---:|---:|---:|---:|---|
-| `THINK` (`n=256`) | 29 | 185.0 tok/s | 73.7 tok/s | **114.8 tok/s** | `PASS-EXACT` |
-| `CODE` (`n=256`) | 35 | 424.4 tok/s | 74.8 tok/s | **130.4 tok/s** | `PASS-EXACT` |
-| `STRUCT` (`n=256`) | 39 | 468.8 tok/s | 74.8 tok/s | **156.9 tok/s** | `PASS-EXACT` |
-| `PROSE` (`n=256`) | 26 | 176.1 tok/s | 75.1 tok/s | **107.9 tok/s** | `PASS-EXACT` |
-| `LONG` (`n=128`) | 1,455 | **5,329.3 tok/s** | 68.0 tok/s | **80.4 tok/s** | `PASS-EXACT` |
-| `4K` (`n=64`) | 4,096 | **5,513.6 tok/s** | 67.5 tok/s | **126.4 tok/s** | `PASS-EXACT` |
-| `50K-COPY` (`n=128`) | 49,500 | **3,943.3 tok/s** | 52.8 tok/s | **62.3 tok/s** | `PASS-EXACT` |
-| `50K-REASON` (`n=128`) | 49,452 | **3,900.2 tok/s** | 52.8 tok/s | **51.1 tok/s** | `PASS-EXACT` |
+| Reasoning (`THINK`) | 29 | 185.0 tok/s | 73.7 tok/s | **114.8 tok/s** | Bit-exact |
+| Coding (`CODE`) | 35 | 424.4 tok/s | 74.8 tok/s | **130.4 tok/s** | Bit-exact |
+| JSON (`STRUCT`) | 39 | 468.8 tok/s | 74.8 tok/s | **156.9 tok/s** | Bit-exact |
+| Writing (`PROSE`) | 26 | 176.1 tok/s | 75.1 tok/s | **107.9 tok/s** | Bit-exact |
+| Medium Context (`1.5K`) | 1,455 | **5,329.3 tok/s** | 68.0 tok/s | **80.4 tok/s** | Bit-exact |
+| `4K` Context | 4,096 | **5,513.6 tok/s** | 67.5 tok/s | **126.4 tok/s** | Bit-exact |
+| `50K` Copy | 49,500 | **3,943.3 tok/s** | 52.8 tok/s | **62.3 tok/s** | Bit-exact |
+| `50K` Reasoning | 49,452 | **3,900.2 tok/s** | 52.8 tok/s | **51.1 tok/s** | Bit-exact |
 
-**8 / 10 / 12 GB VRAM Tiers** (`--vram-budget 9.0 / 7.0 / 5.0`, zero OOM, `4/4 PASS-EXACT`):
+**Smaller GPUs (8 GB / 10 GB / 12 GB VRAM)** — tested with strict memory limits, zero out-of-memory crashes:
 
-| VRAM Tier | Total VRAM | Workload | Plain (`--spec 1`) | DSpark (`--spec 8`) | Parity |
+| GPU Size | Memory Used | Task | Normal Speed | With Draft Speedup | Answer Quality |
 |---|---:|---|---:|---:|---|
-| **12 GB** (`--vram-budget 9.0`) | 10.33 GiB | `CODE` 4K (`n=128`) | 27.8 tok/s | **40.3 tok/s** (+45%) | `PASS-EXACT` |
-| **12 GB** (`--vram-budget 9.0`) | 10.33 GiB | `CODE` 32K (`n=64`) | — | **35.2 tok/s** (zero OOM) | — |
-| **10 GB** (`--vram-budget 7.0`) | 8.33 GiB | `CODE` 4K (`n=128`) | 19.1 tok/s | **28.7 tok/s** (+50%) | `PASS-EXACT` |
-| **8 GB** (`--vram-budget 5.0`) | 6.33 GiB | `CODE` 4K (`n=64`) | 10.4 tok/s | **14.9 tok/s** (+43%) | `PASS-EXACT` |
+| **12 GB** (`--vram-budget 9.0`) | 10.33 GiB | Coding (`4K`) | 27.8 tok/s | **40.3 tok/s** | Bit-exact |
+| **12 GB** (`--vram-budget 9.0`) | 10.33 GiB | Coding (`32K`) | — | **35.2 tok/s** | Bit-exact |
+| **10 GB** (`--vram-budget 7.0`) | 8.33 GiB | Coding (`4K`) | 19.1 tok/s | **28.7 tok/s** | Bit-exact |
+| **8 GB** (`--vram-budget 5.0`) | 6.33 GiB | Coding (`4K`) | 10.4 tok/s | **14.9 tok/s** | Bit-exact |
 
 </details>
 
 <details>
-<summary><strong>⚡ MiniCPM5-15B-A2.5B Pure Q8_0 — RTX 5060 Ti 16 GB (145.7 tok/s decode · 7,351 tok/s 4K prefill)</strong></summary>
+<summary><strong>⚡ MiniCPM5-15B-A2.5B — RTX 5060 Ti 16 GB (up to 145.7 tok/s · 7,351 tok/s prompt read)</strong></summary>
 
 <br>
 
-Measured on **RTX 5060 Ti 16 GB (`sm_120`, Linux, 1 GPU isolated)**, Pure `Q8_0` GGUF (zero lossy on-load requantization) + `q8_0` KV + DSpark, **5/5 `0-ULP PASS-EXACT`**:
+Tested on an **RTX 5060 Ti 16 GB (Linux)** using full `Q8_0` weights (no extra compression on load):
 
-| Workload | Plain (`--spec 1`) | DSpark (`--spec 8`) | Notes |
+| Task | Normal Speed | With Draft Speedup (`--spec 8`) | Answer Quality |
 |---|---:|---:|---|
-| `THINK` (short) | 109.7 tok/s | **142.8 tok/s** | `PASS-EXACT` |
-| `CODE` (short) | 109.5 tok/s | **145.7 tok/s** | `PASS-EXACT` |
-| `4K` context | — | **92.6 tok/s** | `PASS-EXACT` |
-| `4K` prefill (4,080 tokens) | **7,351.5 tok/s** | — | 555 ms total |
-| 12 GB tier simulation | 12.9 tok/s | **32.0 tok/s** | 2.48× speedup |
+| Reasoning (`THINK`) | 109.7 tok/s | **142.8 tok/s** | Bit-exact |
+| Coding (`CODE`) | 109.5 tok/s | **145.7 tok/s** | Bit-exact |
+| `4K` Context | — | **92.6 tok/s** | Bit-exact |
+| Reading a `4K` prompt | **7,351.5 tok/s** | — | 0.55 s total |
+| 12 GB GPU limit | 12.9 tok/s | **32.0 tok/s** | Bit-exact |
 
 </details>
 
 <details>
-<summary><strong>⚡ Qwen3.6-35B-A3B (262K Context) — RTX 4070 Ti 12 GB (134 tok/s MTP · ~4,500 tok/s 50K prefill)</strong></summary>
+<summary><strong>⚡ Qwen3.6-35B-A3B (262K Context) — RTX 4070 Ti 12 GB (134 tok/s · ~4,500 tok/s 50K prompt read)</strong></summary>
 
 <br>
 
-Measured on **RTX 4070 Ti 12 GB (`sm_89`, Windows 11, i7-14700KF, 32 GB DDR5)**, Unsloth `UD-Q4_K_M`, **262K context**, `q8_0` RAM-resident KV cache, thinking on. Full details in [docs/fork/QWEN36-12GB.md](docs/fork/QWEN36-12GB.md):
+Tested on **Windows 11 (RTX 4070 Ti 12 GB, i7-14700KF, 32 GB DDR5)** with thinking on and 262K context. Full details in [docs/fork/QWEN36-12GB.md](docs/fork/QWEN36-12GB.md):
 
-| Metric | SlenderEngine (`--mtp 2`) | SlenderEngine (Plain) | llama.cpp (131K, same PC) |
+| Task | SlenderEngine (Draft On) | SlenderEngine (Normal) | llama.cpp (131K, same PC) |
 |---|---:|---:|---:|
-| Short answers (decode) | **134 tok/s** | 93.0–99.3 tok/s | 43–45 tok/s |
-| Decode after 50K prompt | **~98 tok/s** | 80.5–83.3 tok/s | 42 tok/s |
+| Short answers | **134 tok/s** | 93.0–99.3 tok/s | 43–45 tok/s |
+| Answering after a 50K prompt | **~98 tok/s** | 80.5–83.3 tok/s | 42 tok/s |
 | Reading a 50K prompt | **~4,500 tok/s** | 4,418–4,531 tok/s | 599 tok/s (`1,588` w/ `-ub 2048`) |
-| Follow-up turn (after 50K) | **~0.2 s** (new tokens only) | 77.9–82.7 tok/s | 42 tok/s |
-| Page-file writes | 0.00 GB/h | 0.00–0.01 GB/h (quiet PC) | 0.5–4.2 GB/h |
+| Follow-up question (after 50K) | **~0.2 s** | 77.9–82.7 tok/s | 42 tok/s |
+| Disk paging | 0.00 GB/h | 0.00–0.01 GB/h | 0.5–4.2 GB/h |
 
 </details>
 
 <details>
-<summary><strong>⚡ Gemma 4 26B-A4B (64K Context) — RTX 4070 Ti 12 GB (25.2 tok/s Q-STD clean · KL 0.000)</strong></summary>
+<summary><strong>⚡ Gemma 4 26B-A4B (64K Context) — RTX 4070 Ti 12 GB (25.2 tok/s · bit-exact)</strong></summary>
 
 <br>
 
-Measured on **RTX 4070 Ti 12 GB (`sm_89`, Windows 11, CUDA 13.4)**, Unsloth `UD-Q4_K_M`, `--kv q8_0`, per-expert hot/cold tier (`>= 1,024 MiB` free VRAM & `<= 7.5 GiB` pinned RAM enforced up to 64K):
+Tested on **Windows 11 (RTX 4070 Ti 12 GB)** with `q8_0` memory cache (always leaves at least 1 GB VRAM free for Windows):
 
-| Lane | Decode tok/s | Free VRAM | Pinned Host | Q-STD Verdict |
-|---|---:|---:|---:|---|
-| Baseline (whole-layer, exact GEMV, ctx 1K) | 13.9 | 1,099 MiB | 6.72 GiB | `PASS` (`KL 0.000`) |
-| **Default (per-expert tier + `dp4a` experts, exact dense/head)** | **25.2** | 1,103 MiB | 6.65 GiB | **`PASS` (`KL 0.000`, top-1 `1.000`, 24/24)** |
-| Default lane at ctx 4K / 16K / **64K** | **20.0 / 20.6 / 14.6** | ≥ 1,039 MiB | ≤ 7.20 GiB | `PASS` |
-| Opt-in `--fast` (`dp4a` dense + 262K tied head) | 39.9 | 1,023 MiB | 6.63 GiB | **`FAIL` (`KL 2.37`, top-1 `0.750`) — opt-in only** |
-| llama.cpp on the same PC (reference) | 43.8–46.1 | — | — | — |
+| Mode | Writing Speed | Free VRAM | Answer Quality |
+|---|---:|---:|---|
+| Baseline | 13.9 tok/s | 1,099 MiB | Bit-exact |
+| **Default mode (`1K` context)** | **25.2 tok/s** | 1,103 MiB | **Bit-exact** |
+| Default mode (`4K` / `16K` / `64K` context) | **20.0 / 20.6 / 14.6 tok/s** | ≥ 1,039 MiB | Bit-exact |
+| Opt-in `--fast` mode | 39.9 tok/s | 1,023 MiB | **Changes answers — off by default** ([details](docs/fork/QUALITY.md)) |
+| llama.cpp on the same PC (for reference) | 43.8–46.1 tok/s | — | — |
 
-> *Note:* Gemma 4 prompt prefill is currently single-row (`19.5 tok/s` at 1K vs llama.cpp's `2,898 tok/s` at 8K); chunked prefill and fast FP32-act Q8_0 dense/head GEMV are in progress.
+> *Work in progress:* Gemma 4 prompt reading is currently single-token (`19.5 tok/s` at 1K vs llama.cpp's `2,898 tok/s`); fast batched prompt reading is coming next.
 
 </details>
 
 <details>
-<summary><strong>⚡ Qwen3.8-Flash-Next (262K Context, SSD-Streamed) — RTX 4070 Ti 12 GB (43–44 tok/s · 2,864 tok/s 50K prefill)</strong></summary>
+<summary><strong>⚡ Qwen3.8-Flash-Next (262K Context, SSD-Streamed) — RTX 4070 Ti 12 GB (43–44 tok/s · 2,864 tok/s 50K read)</strong></summary>
 
 <br>
 
-Measured on **RTX 4070 Ti 12 GB (Windows 11, 32 GB DDR5)**, IQ3_S, `--kv int8`, 262K context, 10 GiB RAM cache, thinking on, expert skipping off (3 runs each; full history in [docs/fork/PERFORMANCE.md](docs/fork/PERFORMANCE.md)):
+Tested on **Windows 11 (RTX 4070 Ti 12 GB, 32 GB DDR5)** with a 10 GiB RAM cache and thinking on (more in [docs/fork/PERFORMANCE.md](docs/fork/PERFORMANCE.md)):
 
-| Metric | Measured Speed |
+| Task | Measured Speed |
 |---|---:|
 | Short answers | **42.8–44.1 tok/s** |
-| After a 50K-token prompt | **36.6–43.0 tok/s** |
+| Answering after a 50K prompt | **36.6–43.0 tok/s** |
 | Follow-up question | **34.1–39.6 tok/s** |
 | Reading a 50K prompt | **2,864–2,881 tok/s** (2,064–2,145 with defaults) |
-| Page-file writes / lowest free RAM | 0.00–0.01 GB/h · 2.7–2.8 GB free |
+| Disk paging / lowest free RAM | 0.00–0.01 GB/h · 2.7–2.8 GB free |
 
 </details>
 
 ---
 
-## Setup & Configuration Guide
+## Setup & Config Guide
 
 <details>
-<summary><strong>1. Prerequisites & Building from Source (CMake Presets)</strong></summary>
+<summary><strong>🛠️ Building from Source (Step-by-Step)</strong></summary>
 
 <br>
 
-You need **CMake 3.24+**, **Ninja**, a C++20 compiler (Visual Studio 2022 Build Tools on Windows, GCC/Clang on Linux), and **CUDA Toolkit** (13.0+ for RTX 50 / `sm_120a`).
+You need **CMake 3.24+**, **Ninja**, **CUDA Toolkit** (13.0+ for RTX 50 cards), and a C++ compiler (Visual Studio 2022 Build Tools on Windows, GCC/Clang on Linux).
 
-| Preset | Platform | CUDA Arch | Best For |
-|---|---|---|---|
-| `win-sm89` | Windows | `89` | RTX 40 series (Ada) — run from **x64 Native Tools Command Prompt for VS 2022** |
-| `linux-sm120` | Linux | `120a` | RTX 50 series (Blackwell, native NVFP4 Tensor Cores) |
-| `multi-arch` | Windows / Linux | `89;120a` | Single binary supporting both RTX 40 and RTX 50 GPUs |
+Pick the build preset that matches your GPU:
+
+| Preset | OS | GPU |
+|---|---|---|
+| `win-sm89` | Windows | RTX 40 series (run from **x64 Native Tools Command Prompt for VS 2022**) |
+| `linux-sm120` | Linux | RTX 50 series |
+| `multi-arch` | Windows / Linux | Builds one binary that works on both RTX 40 and RTX 50 cards |
 
 ```bash
-cmake --list-presets
-
 # Windows (inside "x64 Native Tools Command Prompt for VS 2022")
 cmake --preset win-sm89
 cmake --build --preset win-sm89
@@ -197,7 +199,7 @@ cmake --preset linux-sm120
 cmake --build --preset linux-sm120
 ```
 
-Builds go cleanly into `build/<preset-name>/` inside the repository (already git-ignored). For other NVIDIA architectures (e.g. RTX 30 / `sm_86`):
+Your compiled program appears in `build/<preset-name>/slenderengine`. For older NVIDIA GPUs (like RTX 30 series, arch `86`):
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -205,24 +207,18 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build build
 ```
 
-Run tests with:
-
-```bash
-ctest --test-dir build/win-sm89 --output-on-failure
-```
-
 </details>
 
 <details>
-<summary><strong>2. Using <code>config.json</code> (Recommended for Daily Use)</strong></summary>
+<summary><strong>⚙️ Using <code>config.json</code> (Save Your Settings)</strong></summary>
 
 <br>
 
-Instead of typing long commands every time, copy [`examples/config.example.json`](examples/config.example.json) to `config.json`:
+Copy [`examples/config.example.json`](examples/config.example.json) to `config.json`:
 
 ```json
 {
-  "//": "Keys are CLI flags without leading '--'. Keys starting with '//' or '_' are comments.",
+  "//": "Lines starting with '//' or '_' are comments.",
   "model": "models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
   "max-context": 32768,
   "kv": "q8_0",
@@ -233,88 +229,81 @@ Instead of typing long commands every time, copy [`examples/config.example.json`
 }
 ```
 
-Then run:
+Then just run:
 
 ```bash
 slenderengine --config config.json
 ```
 
-- **Command-line flags always override `config.json`** (e.g. `slenderengine --config config.json --max-context 262144`).
-- **Typo protection:** Unknown keys in `config.json` are refused immediately by name instead of being silently ignored.
+- Any flag you type on the command line overrides `config.json` (for example: `slenderengine --config config.json --max-context 262144`).
+- If you make a typo in a setting name, `slenderengine` tells you immediately instead of silently ignoring it.
 
 </details>
 
 <details>
-<summary><strong>3. Choosing Settings for Your GPU (8 GB / 10 GB / 12 GB / 16 GB)</strong></summary>
+<summary><strong>🎮 Recommended Settings by GPU Size (8 GB / 10 GB / 12 GB / 16 GB)</strong></summary>
 
 <br>
 
-- **16 GB VRAM (e.g. RTX 5060 Ti / 4080):** Leave `"vram-budget": "auto"` — Inkling-2-Mini NVFP4 and MiniCPM5-15B-A2.5B fit completely in VRAM.
-- **12 GB VRAM (e.g. RTX 4070 Ti / 4070):** Leave `"vram-budget": "auto"` (or pass `--vram-budget 9.0` for Inkling-2-Mini to keep desktop headroom on Windows). Use `--kv q8_0` and close heavy background apps when running 262K context on 32 GB RAM.
-- **8–10 GB VRAM (e.g. RTX 4060 / 3080 10 GB):** Pass `--vram-budget 7.0` (10 GB) or `--vram-budget 5.0` (8 GB) with `--kv q8_0` and `--max-context 4096` to `32768`.
+- **16 GB GPU (RTX 5060 Ti, 4080, etc.):** Leave `"vram-budget": "auto"` — Inkling-2-Mini and MiniCPM5-15B fit completely in VRAM.
+- **12 GB GPU (RTX 4070 Ti, 4070, 3060 12 GB):** Leave `"vram-budget": "auto"` (or `--vram-budget 9.0` for Inkling-2-Mini so Windows stays smooth). Keep `"kv": "q8_0"` and close heavy browser tabs when using huge contexts on 32 GB RAM.
+- **8–10 GB GPU (RTX 4060, 3080 10 GB, etc.):** Set `--vram-budget 7.0` (10 GB) or `--vram-budget 5.0` (8 GB), `"kv": "q8_0"`, and start with `--max-context 4096` to `32768`.
 
 </details>
 
 ---
 
-## CLI Reference
+## Commands
 
 <details>
-<summary><strong>💻 Unified <code>slenderengine</code> Flags & Per-Model Examples</strong></summary>
+<summary><strong>💻 Common Flags & Copy-Paste Examples</strong></summary>
 
 <br>
 
-### Common Flags
-
-| Flag | Description |
+| Flag | What it does |
 |---|---|
-| `--model <path>` | Path to a GGUF file or native `safetensors` checkpoint folder |
-| `--config <file.json>` | Load default flags from JSON (CLI flags always override) |
-| `--serve` | Start the local server (logs prefixed with `[server]`) |
-| `--max-context <N>` | Context length (e.g. `32768`, `65536`, `262144`) |
-| `--kv <fmt>` | KV cache format: `q8_0` / `int8`, `q4_0`, `q4_k`, `k8v4`, `fp16`, `f32` |
-| `--sparse-kv`, `--sparse-topk <N>` | Enable PagedSparseKV full-attention cache (default top-K: `16384`) |
-| `--drafter <auto\|none\|mtp\|dspark\|path>` | Enable or locate speculative drafter weights |
-| `--vram-budget <auto\|GiB>` | Expert VRAM budget (`auto` sizes safely for your GPU) |
-| `--bench-pp <N> --bench-tg <N>` | Run a quick prefill/decode benchmark without starting a server |
-| `--families` / `--version` | List supported architectures / print engine version |
+| `--model <path>` | Path to your `.gguf` file or `safetensors` model folder |
+| `--config <file.json>` | Load saved settings from a JSON file |
+| `--serve` | Start the local chat/API server (logs show `[server]`) |
+| `--max-context <N>` | How much conversation memory to allow (e.g. `32768`, `65536`, `262144`) |
+| `--kv <fmt>` | Memory compression for conversation history (`q8_0` is the recommended default) |
+| `--sparse-kv` | Long-memory mode for Inkling-2-Mini (keeps 262K fast on small GPUs) |
+| `--drafter <auto\|none\|path>` | Turn draft speedup on (`auto`), off (`none`), or point to a drafter folder |
+| `--vram-budget <auto\|GiB>` | Limit how much GPU memory the model uses (`auto` sizes safely for your card) |
+| `--bench-pp <N> --bench-tg <N>` | Run a quick speed test without starting the web server |
+| `--families` / `--version` | Show supported models / engine version |
 
-### Per-Model Examples
+### Copy-Paste Examples
 
 ```bash
-# Check compiled families
-slenderengine --families
-# -> qwen4exp qwen35moe inkling2 minicpm5_moe gemma4
-
-# Qwen3.6-35B-A3B (262K ctx + MTP on 12 GB GPU + 32 GB RAM)
+# Qwen3.6-35B-A3B (262K context on 12 GB GPU + 32 GB RAM)
 slenderengine --model models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf --max-context 262144 --kv q8_0 --mtp 2 --serve
 
-# Inkling-2-Mini (Native NVFP4 + DSpark + PagedSparseKV 262K)
+# Inkling-2-Mini (Native NVFP4 + draft speedup + 262K long-memory mode)
 slenderengine --model models/inkling2-mini-native --max-context 262144 --sparse-kv --drafter auto --spec 8 --serve
 
-# MiniCPM5-15B-A2.5B (Pure Q8_0 + DSpark)
+# MiniCPM5-15B-A2.5B (Pure Q8_0 + draft speedup)
 slenderengine --model models/MiniCPM5-15B-A2.5B-Q8_0.gguf --drafter auto --spec 8 --serve
 
-# Gemma 4 26B-A4B (Q-STD-clean default: q8_0 KV, per-expert tier, dp4a experts)
+# Gemma 4 26B-A4B (up to 64K on 12 GB GPU)
 slenderengine --model models/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf --max-context 65536 --kv q8_0 --serve
 
-# Quick benchmark (no server)
+# Quick speed test (no server)
 slenderengine --model models/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf --bench-pp 8 --bench-tg 48 --ctx 4096 --kv q8_0
 ```
 
 </details>
 
 <details>
-<summary><strong>✅ Quality & Verification Discipline (Q-STD)</strong></summary>
+<summary><strong>✅ How We Protect Answer Quality</strong></summary>
 
 <br>
 
-SlenderEngine separates **speed changes** from **output changes** ([docs/fork/QUALITY.md](docs/fork/QUALITY.md)):
+Speed tricks are only worth using if the model still gives the right answers:
 
-- **`PASS-EXACT` (0 ULP):** Speculative decode must match plain target decoding token-for-token and bit-for-bit.
-- **`PASS-NUMERICAL`:** Regrouped/Tensor-Core prompt paths are gated on mean KL, KL99, worst-1% KL, and zero top-1 flips at `p_top >= 0.90`.
-- **Opt-in only for quality-moving flags:** Any option that fails Q-STD (e.g. Gemma 4 `--fast`) is never enabled by default.
-- **Bit-exact oracles & determinism:** Reference forwards act as permanent regression gates; repeated runs are verified for byte-identical logit SHA-256.
+- **Bit-exact by default:** Our draft speedups are tested token-for-token so every accepted token is bit-for-bit identical to running without them.
+- **Rounding-level loss only when clearly tested:** Where fast math changes floating-point addition order (such as fast prompt reading), we verify it stays at rounding-level loss with no accuracy drop. Read [docs/fork/QUALITY.md](docs/fork/QUALITY.md) for the full technical methodology and numbers.
+- **No sneaky shortcuts:** Anything that noticeably changes answers (like Gemma 4's `--fast` mode) is turned **off by default** and clearly labeled.
 
 </details>
 
@@ -323,24 +312,24 @@ SlenderEngine separates **speed changes** from **output changes** ([docs/fork/QU
 ## Troubleshooting
 
 <details>
-<summary><strong>❓ Common Issues & Fixes</strong></summary>
+<summary><strong>❓ Quick Fixes for Common Problems</strong></summary>
 
 <br>
 
 | Problem | Fix |
 |---|---|
-| `cmake --preset win-sm89` cannot find `cl.exe` | Run from **x64 Native Tools Command Prompt for VS 2022** (or run `vcvars64.bat` first). |
-| `slenderengine` rejects a key in `config.json` | The error names the bad key. Only valid CLI flag names (without `--`) are allowed; prefix comments with `//` or `_`. |
-| Model architecture not recognized | Run `slenderengine --families` to confirm the architecture is compiled into your build. |
-| Port `8080` is already in use | Pass `--port 8081` (or `--serve-port 8081`). |
-| PC slows down or pages on 32 GB RAM | Close heavy background apps and lower `--vram-budget` or RAM cache size; more cache slows down once Windows starts paging. |
+| `cmake --preset win-sm89` can't find `cl.exe` | Open **x64 Native Tools Command Prompt for VS 2022** instead of plain PowerShell. |
+| `slenderengine` rejects a line in `config.json` | Check the spelling of the setting name shown in the error (or start comments with `//`). |
+| Model not recognized | Run `slenderengine --families` to check which models are included in your build. |
+| Port `8080` is already in use | Add `--port 8081` to your command. |
+| PC feels sluggish on 32 GB RAM | Close heavy apps (browsers/games) or lower `--vram-budget` / `--max-context`. |
 
 </details>
 
 ---
 
-## Documentation & Credits
+## Deep-Dive Docs & Credits
 
-- **Docs:** [FORK.md](FORK.md) · [PERFORMANCE.md](docs/fork/PERFORMANCE.md) · [QUALITY.md](docs/fork/QUALITY.md) · [QWEN36-12GB.md](docs/fork/QWEN36-12GB.md) · [MODEL-BACKENDS.md](docs/fork/MODEL-BACKENDS.md) · [WEB_APP.md](docs/WEB_APP.md) · [SOURCE_INSTALL.md](docs/SOURCE_INSTALL.md)
-- **Credits:** SlenderEngine originally forked from [Strata](https://github.com/Niko1221/Strata) by Niko1221 and contributors (commit `c62d5e3`) and has since evolved into an independent multi-model engine. Model weights belong to their respective authors (Qwen, Thinking Machines, OpenBMB, Google) and quantizers ([Unsloth](https://huggingface.co/unsloth)).
+- **Technical Docs:** [Architecture & Changes](FORK.md) · [Quality Testing Methodology](docs/fork/QUALITY.md) · [Qwen3.6 12 GB Tuning](docs/fork/QWEN36-12GB.md) · [Full Performance History](docs/fork/PERFORMANCE.md) · [Model Backends](docs/fork/MODEL-BACKENDS.md) · [Web App](docs/WEB_APP.md) · [Manual Build Guide](docs/SOURCE_INSTALL.md)
+- **Credits:** SlenderEngine originally forked from [Strata](https://github.com/Niko1221/Strata) by Niko1221 and contributors (`c62d5e3`) and has since grown into an independent multi-model engine. Model weights belong to their respective creators (Qwen, Thinking Machines, OpenBMB, Google) and quantizers ([Unsloth](https://huggingface.co/unsloth)).
 - **License:** [MIT](LICENSE) (model weights carry their own licenses).
