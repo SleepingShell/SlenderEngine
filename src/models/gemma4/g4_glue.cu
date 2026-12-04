@@ -224,26 +224,61 @@ __global__ void k_act_q8(const float* x, size_t stride, int n, float* out) {
 
 }  // namespace
 
+// ---- G1b-3b: the one stream ---------------------------------------------------------------------------------------
+// A default-constructed `nullptr` keeps every launch on the legacy default stream, which is exactly what this module did
+// before G1b-3b, so a caller that never captures sees no change.  The forward swaps in a non-blocking stream when it may
+// capture, because `cudaStreamBeginCapture` refuses the legacy default stream.
+namespace {
+cudaStream_t g_stream = nullptr;
+}  // namespace
+
+void* g4_stream() { return (void*) g_stream; }
+cudaStream_t g4_stream_c() { return g_stream; }
+void g4_set_stream(void* stream) { g_stream = (cudaStream_t) stream; }
+
 void act_q8_exact(const float* x, float* out, int n) {
     // The same k_act_q8 `gemv` uses, one column, into the caller's buffer: the rounding g4ref's arithmetic applies
     // before a quantized weight reads the activation.  `n / 32` blocks, `kThreads / 32` blocks a launch block.
     // G1b-3a: the fast Q8_0 GEMV must read the SAME rounded image k_gemv reads, or it is not the same arithmetic.
-    k_act_q8<<<dim3((n / 32 + kThreads / 32 - 1) / (kThreads / 32), 1), kThreads>>>(x, 0, n, out);
+    k_act_q8<<<dim3((n / 32 + kThreads / 32 - 1) / (kThreads / 32), 1), kThreads, 0, g4_stream_c()>>>(x, 0, n, out);
     G4CK(cudaGetLastError());
 }
 
 void rms(const float* x, const float* w, float* y, int n, int groups, float eps) {
-    k_rms<<<groups, kThreads>>>(x, w, y, n, eps);
+    k_rms<<<groups, kThreads, 0, g4_stream_c()>>>(x, w, y, n, eps);
     G4CK(cudaGetLastError());
 }
 
 void embed_row(const W& w, int tok, float scale, float* out) {
     switch (w.type) {
-    case 8: k_row<8><<<4, 128>>>(w.d, w.row_bytes, tok, w.n_in, scale, out); break;
-    case 14: k_row<14><<<4, 128>>>(w.d, w.row_bytes, tok, w.n_in, scale, out); break;
-    case 12: k_row<12><<<4, 128>>>(w.d, w.row_bytes, tok, w.n_in, scale, out); break;
-    case 30: k_row<30><<<4, 128>>>(w.d, w.row_bytes, tok, w.n_in, scale, out); break;
-    case 1: k_row<1><<<4, 128>>>(w.d, w.row_bytes, tok, w.n_in, scale, out); break;
+    case 8: k_row<8><<<4, 128, 0, g4_stream_c()>>>(w.d, w.row_bytes, tok, w.n_in, scale, out); break;
+    case 14: k_row<14><<<4, 128, 0, g4_stream_c()>>>(w.d, w.row_bytes, tok, w.n_in, scale, out); break;
+    case 12: k_row<12><<<4, 128, 0, g4_stream_c()>>>(w.d, w.row_bytes, tok, w.n_in, scale, out); break;
+    case 30: k_row<30><<<4, 128, 0, g4_stream_c()>>>(w.d, w.row_bytes, tok, w.n_in, scale, out); break;
+    case 1: k_row<1><<<4, 128, 0, g4_stream_c()>>>(w.d, w.row_bytes, tok, w.n_in, scale, out); break;
+    default: std::fprintf(stderr, "g4: token_embd type %d has no row reader\n", w.type); std::exit(1);
+    }
+    G4CK(cudaGetLastError());
+}
+
+/// G1b-3b: `k_row` with the token from device memory, so the embedding of a captured step is not baked in.
+template <int T>
+__global__ void k_row_a(const uint8_t* W, size_t row_bytes, int n, float scale, float* out, const int32_t* tok) {
+    const uint8_t* r = W + (size_t) (*tok) * row_bytes;
+    float v[32];
+    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < n / 32; c += gridDim.x * blockDim.x) {
+        deq32<T>(r, c, v);
+        for (int l = 0; l < 32; ++l) out[32 * c + l] = v[l] * scale;
+    }
+}
+
+void embed_row_a(const W& w, const int32_t* tok, float scale, float* out) {
+    switch (w.type) {
+    case 8: k_row_a<8><<<4, 128, 0, g4_stream_c()>>>(w.d, w.row_bytes, w.n_in, scale, out, tok); break;
+    case 14: k_row_a<14><<<4, 128, 0, g4_stream_c()>>>(w.d, w.row_bytes, w.n_in, scale, out, tok); break;
+    case 12: k_row_a<12><<<4, 128, 0, g4_stream_c()>>>(w.d, w.row_bytes, w.n_in, scale, out, tok); break;
+    case 30: k_row_a<30><<<4, 128, 0, g4_stream_c()>>>(w.d, w.row_bytes, w.n_in, scale, out, tok); break;
+    case 1: k_row_a<1><<<4, 128, 0, g4_stream_c()>>>(w.d, w.row_bytes, w.n_in, scale, out, tok); break;
     default: std::fprintf(stderr, "g4: token_embd type %d has no row reader\n", w.type); std::exit(1);
     }
     G4CK(cudaGetLastError());
@@ -259,19 +294,19 @@ void gemv(const W& w, const float* x, float* y, const int* ids, int n_sel, size_
             std::fprintf(stderr, "g4: activation scratch too small (%zu x %d > %zu)\n", (size_t) n, sel, act_cap);
             std::exit(1);
         }
-        k_act_q8<<<dim3((n / 32 + kThreads / 32 - 1) / (kThreads / 32), sel), kThreads>>>(x, x_stride, n, act_buf);
+        k_act_q8<<<dim3((n / 32 + kThreads / 32 - 1) / (kThreads / 32), sel), kThreads, 0, g4_stream_c()>>>(x, x_stride, n, act_buf);
         x = act_buf;
         x_stride = x_stride ? (size_t) n : 0;
     }
     const dim3 grid((unsigned) w.n_out, (unsigned) n_sel);
     switch (w.type) {
-    case 0: k_gemv<0><<<grid, kThreads>>>(w.d, w.row_bytes, eb, ids, w.n_in, x, x_stride, y, w.n_out); break;
-    case 1: k_gemv<1><<<grid, kThreads>>>(w.d, w.row_bytes, eb, ids, w.n_in, x, x_stride, y, w.n_out); break;
-    case 30: k_gemv<30><<<grid, kThreads>>>(w.d, w.row_bytes, eb, ids, w.n_in, x, x_stride, y, w.n_out); break;
-    case 7: k_gemv<7><<<grid, kThreads>>>(w.d, w.row_bytes, eb, ids, w.n_in, x, x_stride, y, w.n_out); break;
-    case 8: k_gemv<8><<<grid, kThreads>>>(w.d, w.row_bytes, eb, ids, w.n_in, x, x_stride, y, w.n_out); break;
-    case 12: k_gemv<12><<<grid, kThreads>>>(w.d, w.row_bytes, eb, ids, w.n_in, x, x_stride, y, w.n_out); break;
-    case 14: k_gemv<14><<<grid, kThreads>>>(w.d, w.row_bytes, eb, ids, w.n_in, x, x_stride, y, w.n_out); break;
+    case 0: k_gemv<0><<<grid, kThreads, 0, g4_stream_c()>>>(w.d, w.row_bytes, eb, ids, w.n_in, x, x_stride, y, w.n_out); break;
+    case 1: k_gemv<1><<<grid, kThreads, 0, g4_stream_c()>>>(w.d, w.row_bytes, eb, ids, w.n_in, x, x_stride, y, w.n_out); break;
+    case 30: k_gemv<30><<<grid, kThreads, 0, g4_stream_c()>>>(w.d, w.row_bytes, eb, ids, w.n_in, x, x_stride, y, w.n_out); break;
+    case 7: k_gemv<7><<<grid, kThreads, 0, g4_stream_c()>>>(w.d, w.row_bytes, eb, ids, w.n_in, x, x_stride, y, w.n_out); break;
+    case 8: k_gemv<8><<<grid, kThreads, 0, g4_stream_c()>>>(w.d, w.row_bytes, eb, ids, w.n_in, x, x_stride, y, w.n_out); break;
+    case 12: k_gemv<12><<<grid, kThreads, 0, g4_stream_c()>>>(w.d, w.row_bytes, eb, ids, w.n_in, x, x_stride, y, w.n_out); break;
+    case 14: k_gemv<14><<<grid, kThreads, 0, g4_stream_c()>>>(w.d, w.row_bytes, eb, ids, w.n_in, x, x_stride, y, w.n_out); break;
     default:
         std::fprintf(stderr, "g4: no GEMV for ggml type %d\n", w.type);
         std::exit(1);
@@ -280,37 +315,37 @@ void gemv(const W& w, const float* x, float* y, const int* ids, int n_sel, size_
 }
 
 void gelu_mul(const float* g, const float* u, float* h, int n) {
-    k_gelu_mul<<<(n + 255) / 256, 256>>>(g, u, h, n);
+    k_gelu_mul<<<(n + 255) / 256, 256, 0, g4_stream_c()>>>(g, u, h, n);
     G4CK(cudaGetLastError());
 }
 
 void geglu(const float* gu, size_t gstride, size_t uoff, float* h, int n, int sets) {
-    k_geglu<<<(n * sets + 255) / 256, 256>>>(gu, gstride, uoff, h, n, sets);
+    k_geglu<<<(n * sets + 255) / 256, 256, 0, g4_stream_c()>>>(gu, gstride, uoff, h, n, sets);
     G4CK(cudaGetLastError());
 }
 
 void scale_mul(float* x, float s, const float* w, int n) {
-    k_scale_mul<<<(n + 255) / 256, 256>>>(x, s, w, n);
+    k_scale_mul<<<(n + 255) / 256, 256, 0, g4_stream_c()>>>(x, s, w, n);
     G4CK(cudaGetLastError());
 }
 
 void add2(const float* a, const float* b, float* y, int n) {
-    k_add2<<<(n + 255) / 256, 256>>>(a, b, y, n);
+    k_add2<<<(n + 255) / 256, 256, 0, g4_stream_c()>>>(a, b, y, n);
     G4CK(cudaGetLastError());
 }
 
 void moe_sum(const float* ys, const float* w, int k, float* y, int n) {
-    k_moe_sum<<<(n + 255) / 256, 256>>>(ys, w, k, y, n);
+    k_moe_sum<<<(n + 255) / 256, 256, 0, g4_stream_c()>>>(ys, w, k, y, n);
     G4CK(cudaGetLastError());
 }
 
 void resid_scale(const float* x1, const float* r, const float* scale, float* x, int n) {
-    k_resid_scale<<<(n + 255) / 256, 256>>>(x1, r, scale, x, n);
+    k_resid_scale<<<(n + 255) / 256, 256, 0, g4_stream_c()>>>(x1, r, scale, x, n);
     G4CK(cudaGetLastError());
 }
 
 void softcap(float* x, float cap, int n) {
-    k_softcap<<<(n + 255) / 256, 256>>>(x, cap, n);
+    k_softcap<<<(n + 255) / 256, 256, 0, g4_stream_c()>>>(x, cap, n);
     G4CK(cudaGetLastError());
 }
 

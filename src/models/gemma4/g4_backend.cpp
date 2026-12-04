@@ -52,6 +52,7 @@ struct Cli {
     bool fast_experts_only = true;   // dp4a experts, exact dense GEMV and head: the Q-STD-clean lane, the default
     bool gemv_fast = true;     // G1b-3a: the exact-tree fast Q8_0 GEMV on the dense set + the tied head
     bool gemv_turbo = false;   // G1b-3a: its butterfly tree instead - faster, NOT bit-exact, opt-in only
+    bool graph = true;         // G1b-3b: the 30-layer decode step as one CUDA graph
 };
 
 std::string arg(int argc, char** argv, const char* name) {
@@ -110,6 +111,10 @@ Cli parse(int argc, char** argv) {
         } else if (a == "--gemv-turbo") {
             c.gemv_turbo = true;
             c.gemv_fast = true;
+        } else if (a == "--no-graph") {
+            c.graph = false;
+        } else if (a == "--graph") {
+            c.graph = true;
         }
     }
     c.kv = strata::runtime::kv_name_for(c.kv);
@@ -216,6 +221,7 @@ std::unique_ptr<strata::runtime::ModelBackend> gemma4_open(const strata::runtime
     o.fast_experts_only = c.fast_experts_only;
     o.gemv_fast = c.gemv_fast;
     o.gemv_turbo = c.gemv_turbo;
+    o.graph = c.graph;
     G4Engine* e = strata::models::gemma4::g4_open(c.model, o, err);
     if (!e) return nullptr;
     return std::make_unique<G4Backend>(e, c.ctx);

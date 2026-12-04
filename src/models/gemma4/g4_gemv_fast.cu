@@ -28,6 +28,7 @@
 #include <cstdlib>
 
 #include "g4_gemv_fast.hpp"
+#include "g4_kernels.hpp"
 
 namespace strata::models::gemma4::gpu {
 
@@ -114,6 +115,7 @@ __global__ __launch_bounds__(256, 3) void k_gemv_q8_0_butterfly(const uint8_t* _
 void gemv_q8_0_fp32act_turbo(const void* w, const float* x, float* y, int n_in, int n_out, void* stream) {
     const int nb = n_in / 32;
     if (nb <= 0 || n_out <= 0) return;
+    if (!stream) stream = g4_stream();   // G1b-3b: a null stream is the module's step stream
     const int grid = (n_out + 7) / 8;
     k_gemv_q8_0_butterfly<<<grid, 256, 0, (cudaStream_t) stream>>>((const uint8_t*) w, x, y, nb, n_out);
     GFACK(cudaGetLastError());
@@ -122,6 +124,7 @@ void gemv_q8_0_fp32act_turbo(const void* w, const float* x, float* y, int n_in, 
 void gemv_q8_0_fp32act(const void* w, const float* x, float* y, int n_in, int n_out, void* stream) {
     const int nb = n_in / 32;
     if (nb <= 0 || n_out <= 0) return;
+    if (!stream) stream = g4_stream();   // G1b-3b: a null stream is the module's step stream
     if (n_out >= 8192) {
         constexpr int R = 8;
         const int grid = (n_out + R - 1) / R;

@@ -9,6 +9,9 @@
 // a 2-D weight).
 #pragma once
 
+#if defined(__CUDACC__)
+#include <cuda_runtime.h>   // cudaStream_t for g4_stream_c()
+#endif
 #include <cstddef>
 #include <cstdint>
 
@@ -30,8 +33,20 @@ struct W {
 enum : int { T_F32 = 0, T_F16 = 1, T_Q5_1 = 7, T_Q8_0 = 8, T_Q4_K = 12, T_Q6_K = 14, T_BF16 = 30 };
 
 // ---- g4_glue.cu ---------------------------------------------------------------------------------------------------
+/// G1b-3b: the one stream every Gemma 4 launch and device-to-device copy uses.  It is `nullptr` (the legacy default
+/// stream) until `g4_set_stream` is called, so a caller that never captures keeps the old behaviour exactly; the
+/// forward installs a `cudaStreamNonBlocking` stream when a graph may be captured, because capture needs a stream that
+/// is not the default one.  Every launcher in this module reads it at launch time.
+#if defined(__CUDACC__)
+cudaStream_t g4_stream_c();   // the typed form the launch configs take
+#endif
+void* g4_stream();
+void g4_set_stream(void* stream);
+
 void rms(const float* x, const float* w, float* y, int n, int groups = 1, float eps = kRmsEps);
 void embed_row(const W& w, int tok, float scale, float* out);
+/// G1b-3b: the same row read with the token from device memory (a captured step must not bake `tok` in).
+void embed_row_a(const W& w, const int32_t* tok, float scale, float* out);
 void gemv(const W& w, const float* x, float* y, const int* ids = nullptr, int n_sel = 1, size_t x_stride = 0,
           bool act_q8 = true, float* act_buf = nullptr, size_t act_cap = 0);
 /// The activation rounding `gemv` applies internally, one column, into the caller's buffer: `n/32` blocks of
@@ -66,8 +81,28 @@ void kv_derive_range(const G4KvLayer& kv, int first, int n, const float* k_norm,
 void attn_exact(const G4KvLayer& kv, const float* q, float* out, int n_head, int D, int first, int n, const float* kd,
                 int kd_stride, int kd_off);
 /// Lane 1 - the row-invariant split decode: the head's keys in its own chunks, merged in order.  `kd` as above.
+/// G1b-3b: `part` is the caller's reusable scratch (`attn_split_scratch_bytes`), not an allocation inside the call, and
+/// the dynamic shared memory is a FIXED `attn_split_smem_bytes()` - both are what make the launch sequence capturable.
 void attn_split(const G4KvLayer& kv, const float* q, float* out, int pos, int n, int n_head, int D, const float* kd,
-                int kd_stride, int kd_off);
+                int kd_stride, int kd_off, float* part);
+/// Bytes of reusable scratch `attn_split` needs for one layer at the model's widest head.
+size_t attn_split_scratch_bytes(int n_head, int D);
+/// The fixed dynamic shared memory one `k_chunk` launch asks for (independent of `pos`).
+int attn_split_smem_bytes();
+
+// ---- G1b-3b: the same work with `pos` read from DEVICE memory --------------------------------------------------------
+// A captured graph freezes kernel arguments, so these take a `const int32_t* pos` (the device field of G4StepArgs) and
+// every launch shape is fixed: the derived-key kernel walks the whole context and skips past `pos`, and the exact
+// attention asks for `attn_exact_smem_bytes(ctx)` every time.  The arithmetic is the non-`_a` kernels', unchanged.
+void rope_apply_a(float* v, int heads, int D, const G4Rope& rope, const int32_t* pos);
+void kv_store_a(const G4KvLayer& kv, const int32_t* pos, const float* k, const float* v);
+void kv_store_k_eq_v_a(const G4KvLayer& kv, const int32_t* pos, const float* kproj);
+void kv_derive_range_a(const G4KvLayer& kv, const float* k_norm, const G4Rope& rope, float* kdst, int kd_stride,
+                       int ctx, const int32_t* pos);
+void attn_exact_a(const G4KvLayer& kv, const float* q, float* out, int n_head, int D, bool sw, int window,
+                  const float* kd, int kd_stride, int ctx, const int32_t* pos);
+/// The fixed dynamic shared memory `attn_exact_a` asks for: one float a key, over the whole context.
+int attn_exact_smem_bytes(int ctx);
 
 // ---- g4_attn_mma.cu -----------------------------------------------------------------------------------------------
 /// The same decode attention on fp16 tensor cores (fp32 scores, the query as two fp16 terms, probabilities fp16 -

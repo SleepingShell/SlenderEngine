@@ -48,6 +48,17 @@ struct G4Opts {
     // because 30 layers and the 30-tanh softcap amplify a 1e-7 per-row difference.  It FAILS Q-STD as the prompt
     // defines it, so it is opt-in only and never a silent default.
     bool gemv_turbo = false;          // the 448 GB/s butterfly tree: faster, NOT bit-exact, opt-in only
+    // ---- G1b-3b: the 30-layer decode CUDA graph.
+    //
+    // `graph` captures the whole resident decode step (embed -> 30 x [dense, attention, device router, device expert
+    // pointers, grouped experts] -> tied head -> device argmax) into ONE graph and replays it with a single 4-byte
+    // readback.  It needs the tier, the device router and the exact attention lane; `--no-graph` is the A/B reference
+    // and stays byte-identical either way (the graph runs the same sequence, only the launch mechanism differs).
+    bool graph = true;                // capture the resident decode step into a CUDA graph
+    size_t graph_margin_bytes = (size_t) 48 << 20;   // VRAM the capture is given before the tier plans `h`
+    /// `--dump-layers`: the per-layer state capture is a debug readout, and it keeps the eager path (the graph reads its
+    /// own buffers on the device).  Set by the tools that can dump, never a default.
+    bool dump_layers = false;
     bool dev_router = false;          // the router's top-k on the device (opt-in: a 1-ulp exp gap vs the host's libm)
     bool fast_attn = false;           // lane 1's split attention (row-invariant; a different summation tree)
     int threads = 256;                // the paged attention's block width
@@ -79,6 +90,9 @@ void g4_memory(const G4Engine* e, size_t* free_bytes, size_t* total_bytes, doubl
 /// The tier's measured numbers: the share of the step's expert picks that hit a VRAM slot (`rho`), the pick and cold
 /// counts, and the bytes the cold lane DMAd.  false when no tier is open.
 bool g4_tier_stats(const G4Engine* e, double* rho, long long* picks, long long* cold, double* wire_gib);
+/// G1b-3b: what the decode graph did - its node count, the steps it served in one launch, and the steps a cold expert
+/// forced onto the eager path.  Returns false when the lane never captured (no tier / --no-graph / another attention).
+bool g4_graph_stats(const G4Engine* e, int* nodes, long long* replays, long long* cold_fallbacks);
 /// The open's tier line (`h`, resident/cold, both footprints); "" without a tier.
 const char* g4_tier_line(const G4Engine* e);
 

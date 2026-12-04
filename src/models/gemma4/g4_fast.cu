@@ -16,6 +16,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 
 #include "g4_fast.hpp"
+#include "g4_kernels.hpp"   // G1b-3b: g4_stream()
 
 namespace strata::models::gemma4::gpu {
 
@@ -36,11 +37,15 @@ constexpr int kMaxTopK = 16;
 size_t q8_1_bytes(int n) { return (size_t) (n / 32) * 36; }
 
 void act_q8(const float* x, void* xq, int n, void* stream) {
+    // G1b-3b: a null stream means the module's step stream, so every existing call site lands on the one stream a
+    // graph is captured on without rewriting every call site.
+    if (!stream) stream = g4_stream();
     strata::kernels::quantize_q8_1_rows(x, 1, n, xq, stream);
     FCK(cudaGetLastError());
 }
 
 void mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, void* stream) {
+    if (!stream) stream = g4_stream();
     strata::kernels::iq_mmvq(type, w, xq, y, n_in, n_out, 1, stream);
     FCK(cudaGetLastError());
 }
@@ -53,6 +58,7 @@ size_t experts_scratch_bytes(int n_sel, int n_ff) {
 void experts_grouped(const void* const* ptrs, const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                      const int32_t* ent_tok, int n_sel, int n_ff, int n_embd, int gu_type, int d_type, const void* xq,
                      void* scratch, float* out, void* stream) {
+    if (!stream) stream = g4_stream();
     strata::kernels::NativeExpertLayout L = strata::kernels::native_expert_layout(gu_type, d_type, n_embd, n_ff);
     L.act = 1;   // GeGLU, ggml's tanh GELU: Gemma 4's activation
     // The kernel owns its intermediate: `scratch` carries the gate/up floats, the GeGLU's `h` and the q8_1 image `hq`
@@ -189,8 +195,54 @@ void group_picks(const int32_t* ids, int n_sel, int32_t* grp_start, int32_t* n_g
 
 void router(int n_expert, int top_k, const float* logits, const float* scale, int32_t* ids, float* wts) {
     const size_t sh = (size_t) (2 * n_expert) * sizeof(double) + (size_t) n_expert * sizeof(float);
-    k_router<<<1, 32, sh>>>(logits, scale, ids, wts, n_expert, top_k);
+    k_router<<<1, 32, sh, (cudaStream_t) g4_stream()>>>(logits, scale, ids, wts, n_expert, top_k);
     FCK(cudaGetLastError());
+}
+
+// ---- G1b-3b: the resident-routing pass, entirely on the device ------------------------------------------------
+//
+// This replaces, on the graph path, the per-layer host round trip G4State::experts() did: a D2H of the 8 ids, a host
+// insertion sort, four H2D copies of the grouping, and a host loop that filled eptr.  All of that is data the kernels
+// can produce themselves, which is what lets a 30-layer step become ONE graph launch with no host synchronization
+// between layers.
+//
+// `d_tier_dev[l * n_expert + id]` holds the VRAM address of a RESIDENT expert and 0 for a cold one; `d_fallback[l]` is a
+// resident expert of that layer.  A cold pick must not leave a null pointer in `eptr` (native_expert_grouped would read
+// address 0), so it is replaced by the fallback and the step is flagged for the host to redo eagerly - the eager path
+// stages the real expert and overwrites the KV cell at the same `pos`, so the result is the ungraphed one, not an
+// approximation of it.
+__global__ void k_expert_ptr(const int32_t* __restrict__ ids, int n_sel, const int32_t* __restrict__ ent_sel,
+                             const uint64_t* __restrict__ tier_dev, uint64_t fallback, uint64_t* __restrict__ eptr,
+                             int32_t* __restrict__ miss_flag) {
+    if (threadIdx.x != 0) return;
+    // ENTRY order, not selection order: `native_expert_grouped` reads eptr[entry], and `k_group` has already told us
+    // which selection each entry came from.  Filling it in selection order silently hands the kernel each entry's
+    // NEIGHBOUR's blob - the weights still sum, the result is just wrong.
+    int32_t miss = 0;
+    for (int e = 0; e < n_sel; ++e) {
+        const uint64_t p = tier_dev[ids[ent_sel[e]]];
+        if (p) {
+            eptr[e] = p;
+        } else {
+            eptr[e] = fallback;   // never a null dereference; the host re-runs the step eagerly
+            miss = 1;
+        }
+    }
+    // OR, never "set once": the flag accumulates across all 30 layers of the step, and it is cleared by the host's
+    // per-step H2D of G4StepArgs.  Writing `if (miss) *miss_flag = 1` here would be the same thing, but reading it back
+    // and only then deciding keeps the semantics obvious.
+    if (miss) *miss_flag = 1;
+}
+
+void expert_ptrs(const int32_t* ids, int n_sel, const int32_t* ent_sel, const uint64_t* tier_dev, uint64_t fallback,
+                 uint64_t* eptr, int32_t* miss_flag, void* stream) {
+    k_expert_ptr<<<1, 32, 0, (cudaStream_t) (stream ? stream : g4_stream())>>>(ids, n_sel, ent_sel, tier_dev, fallback,
+                                                                            eptr, miss_flag);
+    FCK(cudaGetLastError());
+}
+
+void upload_tier_table(const void* src, void* dst_dev, size_t bytes, void* stream) {
+    FCK(cudaMemcpyAsync(dst_dev, src, bytes, cudaMemcpyHostToDevice, (cudaStream_t) (stream ? stream : g4_stream())));
 }
 
 }  // namespace strata::models::gemma4::gpu

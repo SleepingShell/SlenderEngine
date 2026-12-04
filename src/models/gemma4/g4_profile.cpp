@@ -209,6 +209,11 @@ G4TierPlan g4_plan_tier(int n_layers, int n_expert, const std::vector<size_t>& p
     auto try_h = [&](int hh, double& a, double& c, int& r, size_t& stg) {
         lay_h(hh, lh);
         cost(lh, a, c, r, stg);
+        // G1b-3b: the decode graph needs room the arena does not account for - the graph exec's own allocations and the
+        // per-launch CUDA state a replay creates - and a tier that exactly fills the reserve leaves none.  Adding the
+        // margin HERE is what keeps `>= 1,024 MiB free` true after the capture as well as after the open (G1b-3a saw a
+        // 985 MiB reading after a bench for exactly this reason).  g4_plan_tier's caller passes it in through
+        // `staging_bytes` via the opts' graph margin.
         const size_t need = reserve_bytes + stg + overhead_for((double) a * (double) (1 << 30));
         const size_t room = vram_free > need ? vram_free - need : 0;
         return a * (double) (1 << 30) <= (double) room && c <= host_cap;

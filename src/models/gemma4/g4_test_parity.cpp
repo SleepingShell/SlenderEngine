@@ -200,6 +200,7 @@ int main(int argc, char** argv) {
     double host_cap = 7.5;
     bool tier = false, fast = false, fast_exp = false, dev_router = false;
     bool gemv_fast = true, gemv_turbo = false;   // G1b-3a: the exact-tree fast Q8_0 GEMV, opt-out for a baseline run
+    bool graph = true;                           // G1b-3b: the 30-layer decode step as one CUDA graph
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -234,6 +235,8 @@ int main(int argc, char** argv) {
         else if (a == "--no-gemv-fast") { gemv_fast = false; gemv_turbo = false; }
         else if (a == "--gemv-fast") gemv_fast = true;
         else if (a == "--gemv-turbo") { gemv_turbo = true; gemv_fast = true; }
+        else if (a == "--no-graph") graph = false;
+        else if (a == "--graph") graph = true;
         else if (a == "-h" || a == "--help") {
             model.clear();
             break;
@@ -552,6 +555,7 @@ int main(int argc, char** argv) {
         o.dev_router = dev_router;
         o.gemv_fast = gemv_fast;
         o.gemv_turbo = gemv_turbo;
+    o.graph = graph;
         // The forward only takes the fast GEMV on a lane that is not the `--exact` oracle (g4_forward.cu's init gates it
         // on `fast || fast_experts_only`), so the line reports the EFFECTIVE choice, not the flag as typed.
         const bool gv = gemv_fast && (fast || fast_exp);

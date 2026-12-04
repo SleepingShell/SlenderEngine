@@ -189,6 +189,10 @@ __global__ void k_attn_exact(const G4KvLayer kv, const float* q, float* out, int
 
 constexpr int kMaxChunks = 64;
 constexpr int kMinChunk = 32;
+/// G1b-3b: the largest chunk length `attn_split` can produce.  `len = ceil(ceil(n / ceil(n/kMaxChunks)) / 32) * 32`,
+/// which is ~64 for every n >= 64, and <= 64 for smaller n (kMinChunk floors it at 32).  128 is a guard, so the fixed
+/// dynamic-smem launch parameter can never be smaller than the kernel's own `sc[]` writes.
+constexpr int kFixedChunkLen = 128;
 
 /// One (head, chunk): fp32 scores in ascending key order, max, sum and the unnormalised output.
 template <KvType T>
@@ -276,20 +280,230 @@ __global__ void k_merge(const float* part, float* out, int n_chunks, int D) {
     }
 }
 
+// ---- G1b-3b: the same kernels with their position read from DEVICE memory -------------------------------------
+//
+// A capture freezes the kernel ARGUMENTS, so every `pos`-derived scalar below (the RoPE angle, the KV slot, the key
+// range, the shared-memory size) has to be read from `G4StepArgs` at run time instead of baked in.  The arithmetic is
+// unchanged, which is what keeps a captured step byte-identical to the same step launched directly.
+
+__global__ void k_rope_a(float* v, int D, int n_rot, float base, const float* ff, const int32_t* pos) {
+    const int p = *pos;
+    float* hv = v + (size_t) blockIdx.x * D;
+    const int half = n_rot / 2;
+    const float theta_scale = powf(base, -2.0f / (float) n_rot);
+    for (int i = threadIdx.x; i < half; i += blockDim.x) {
+        const float f = (ff && i < half) ? ff[i] : 1.0f;
+        const float theta = (float) p * powf(theta_scale, (float) i) / f;
+        const float cs = cosf(theta), sn = sinf(theta);
+        const float a = hv[i], b = hv[i + half];
+        hv[i] = a * cs - b * sn;
+        hv[i + half] = a * sn + b * cs;
+    }
+}
+
+/// `k_store` with the cell slot from device `pos`: ring layers wrap, global layers use `pos` directly.
+template <KvType T>
+__global__ void k_store_a(const float* k, const float* v, void* kc, void* vc, int D, int cap, bool ring,
+                          const int32_t* pos) {
+    const int slot = ring ? ((*pos) % cap) : (*pos);
+    const int h = blockIdx.x;
+    const size_t row = ((size_t) h * cap + slot);
+    if constexpr (T == KvType::Q8_0) {
+        const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, nwarp = (int) blockDim.x / 32;
+        for (int blk = warp; blk < D / kQ8Block; blk += nwarp) {
+            for (int half = 0; half < 2; ++half) {
+                const float* src = half == 0 ? k : v;
+                void* dst = half == 0 ? kc : vc;
+                if (!src || !dst) continue;
+                const float x = src[(size_t) h * D + blk * kQ8Block + lane];
+                float amax = fabsf(x);
+                for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+                const float inv = amax == 0.0f ? 0.0f : 127.0f / amax;
+                const int8_t q = (int8_t) lrintf(x * inv);
+                uint8_t* p = (uint8_t*) dst + (row * (size_t) (D / kQ8Block) + (size_t) blk) * kQ8BlockBytes;
+                ((int8_t*) (p + 2))[lane] = q;
+                if (lane == 0) *(uint16_t*) p = (uint16_t) __half_as_ushort(__float2half_rn(amax / 127.0f));
+            }
+        }
+        return;
+    }
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        const size_t at = row * (size_t) D + i;
+        if (kc) kv_set(T, kc, at, k[(size_t) h * D + i]);
+        if (vc && v) kv_set(T, vc, at, v[(size_t) h * D + i]);
+    }
+}
+
+/// The k_eq_v derived keys of [0, n) with `n = *pos + 1` and a FIXED grid over the whole context, so the launch shape is
+/// the same at every position: keys at or past `n` are skipped.  Deriving past `n` would read cells the step has not
+/// written yet; skipping them is what keeps this identical to the `kv_derive_range(0, n, ...)` call it replaces.
+__global__ void k_derive_a(const G4KvLayer kv, const float* k_norm, float base, int n_rot, const float* ff,
+                           float* kdst, int kd_stride, const int32_t* pos, int ctx) {
+    const int n = (*pos) + 1;
+    // A 1-D grid over (head, position): grid.y would cap at 65,535 keys, and the fixed walk wants the whole context.
+    const int j = blockIdx.x / kv.n_kv;
+    if (j >= n) return;
+    const int h = blockIdx.x % kv.n_kv;
+    const int cell = j % kv.cap;
+    float* kd = kdst + ((size_t) h * kd_stride + j) * kv.hd;
+    const size_t at = ((size_t) h * kv.cap + cell) * kv.hd;
+    for (int i = threadIdx.x; i < kv.hd; i += blockDim.x) kd[i] = kv_get(kv.type, kv.v, at + i) * k_norm[i];
+    __syncthreads();
+    const int half = n_rot / 2;
+    const float theta_scale = powf(base, -2.0f / (float) n_rot);
+    for (int i = threadIdx.x; i < half; i += blockDim.x) {
+        const float f = (ff && i < half) ? ff[i] : 1.0f;
+        const float theta = (float) j * powf(theta_scale, (float) i) / f;
+        const float cs = cosf(theta), sn = sinf(theta);
+        const float a = kd[i], b = kd[i + half];
+        kd[i] = a * cs - b * sn;
+        kd[i + half] = a * sn + b * cs;
+    }
+}
+
+/// `k_attn_exact` with `first`/`n` from device `pos`.  The dynamic shared array is the FIXED bound the caller passes
+/// (>= ctx floats), which is what lets one launch config serve every position; the kernel only touches [0, n).
+template <KvType T>
+__global__ void k_attn_exact_a(const G4KvLayer kv, const float* q, float* out, int n_head, int D, bool sw, int window,
+                               const float* kd, int kd_stride, const int32_t* pos) {
+    extern __shared__ float sc[];
+    __shared__ float sh[kThreads];
+    const int p = *pos;
+    const int first = sw ? (p - window + 1 > 0 ? p - window + 1 : 0) : 0;
+    const int n = p - first + 1;
+    const int h = blockIdx.x, kvh = h / (n_head / kv.n_kv);
+    const float* qh = q + (size_t) h * D;
+    for (int j = threadIdx.x; j < n; j += blockDim.x) {
+        float s = 0.f;
+        if (kd) {
+            const float* kp = kd + ((size_t) kvh * kd_stride + j) * D;
+            for (int i = 0; i < D; ++i) s += qh[i] * kp[i];
+        } else {
+            const int cell = (first + j) % kv.cap;
+            const size_t at = ((size_t) kvh * kv.cap + cell) * D;
+            for (int i = 0; i < D; ++i) s += qh[i] * kv_get(T, kv.k, at + i);
+        }
+        sc[j] = s;
+    }
+    __syncthreads();
+    float mx = -INFINITY;
+    for (int j = threadIdx.x; j < n; j += blockDim.x) mx = fmaxf(mx, sc[j]);
+    sh[threadIdx.x] = mx;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if ((int) threadIdx.x < s) sh[threadIdx.x] = fmaxf(sh[threadIdx.x], sh[threadIdx.x + s]);
+        __syncthreads();
+    }
+    mx = sh[0];
+    __syncthreads();
+    float sum = 0.f;
+    for (int j = threadIdx.x; j < n; j += blockDim.x) {
+        sc[j] = expf(sc[j] - mx);
+        sum += sc[j];
+    }
+    sh[threadIdx.x] = sum;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if ((int) threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
+        __syncthreads();
+    }
+    sum = sh[0];
+    __syncthreads();
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        float acc = 0.f;
+        for (int j = 0; j < n; ++j) {
+            const int cell = (first + j) % kv.cap;
+            acc += sc[j] * kv_get(T, kv.v, ((size_t) kvh * kv.cap + cell) * D + i);
+        }
+        out[(size_t) h * D + i] = acc / sum;
+    }
+}
+
 }  // namespace
 
+size_t attn_split_scratch_bytes(int n_head, int D) {
+    return (size_t) n_head * (size_t) kMaxChunks * (size_t) (D + 2) * sizeof(float);
+}
+
+int attn_split_smem_bytes() { return kFixedChunkLen * (int) sizeof(float); }
+
+// ---- G1b-3b: the device-position launchers ------------------------------------------------------------------------
+// The fixed shapes are the point: `k_derive_a` is launched over the whole context and skips past `pos`, and
+// `k_attn_exact_a` asks for `attn_exact_smem_bytes` every time, so a captured graph is valid at any position.
+
+int attn_exact_smem_bytes(int ctx) { return ctx * (int) sizeof(float); }
+
+/// Set once: `cudaFuncSetAttribute` for the >48 KiB shared-memory launches the fixed bound needs.
+static bool g_smem_optin = false;
+
+void rope_apply_a(float* v, int heads, int D, const G4Rope& rope, const int32_t* pos) {
+    k_rope_a<<<heads, kThreads, 0, g4_stream_c()>>>(v, D, rope.n_rot, rope.base, rope.factor, pos);
+    G4ACK(cudaGetLastError());
+}
+
+void kv_store_a(const G4KvLayer& kv, const int32_t* pos, const float* k, const float* v) {
+    switch (kv.type) {
+    case KvType::F32: k_store_a<KvType::F32><<<kv.n_kv, kThreads, 0, g4_stream_c()>>>(k, v, kv.k, kv.v, kv.hd, kv.cap, kv.ring, pos); break;
+    case KvType::F16: k_store_a<KvType::F16><<<kv.n_kv, kThreads, 0, g4_stream_c()>>>(k, v, kv.k, kv.v, kv.hd, kv.cap, kv.ring, pos); break;
+    case KvType::Fp8: k_store_a<KvType::Fp8><<<kv.n_kv, kThreads, 0, g4_stream_c()>>>(k, v, kv.k, kv.v, kv.hd, kv.cap, kv.ring, pos); break;
+    case KvType::Q8_0: k_store_a<KvType::Q8_0><<<kv.n_kv, kThreads, 0, g4_stream_c()>>>(k, v, kv.k, kv.v, kv.hd, kv.cap, kv.ring, pos); break;
+    }
+    G4ACK(cudaGetLastError());
+}
+
+void kv_store_k_eq_v_a(const G4KvLayer& kv, const int32_t* pos, const float* kproj) {
+    switch (kv.type) {
+    case KvType::F32: k_store_a<KvType::F32><<<kv.n_kv, kThreads, 0, g4_stream_c()>>>(kproj, kproj, nullptr, kv.v, kv.hd, kv.cap, kv.ring, pos); break;
+    case KvType::F16: k_store_a<KvType::F16><<<kv.n_kv, kThreads, 0, g4_stream_c()>>>(kproj, kproj, nullptr, kv.v, kv.hd, kv.cap, kv.ring, pos); break;
+    case KvType::Fp8: k_store_a<KvType::Fp8><<<kv.n_kv, kThreads, 0, g4_stream_c()>>>(kproj, kproj, nullptr, kv.v, kv.hd, kv.cap, kv.ring, pos); break;
+    case KvType::Q8_0: k_store_a<KvType::Q8_0><<<kv.n_kv, kThreads, 0, g4_stream_c()>>>(kproj, kproj, nullptr, kv.v, kv.hd, kv.cap, kv.ring, pos); break;
+    }
+    G4ACK(cudaGetLastError());
+}
+
+void kv_derive_range_a(const G4KvLayer& kv, const float* k_norm, const G4Rope& rope, float* kdst, int kd_stride,
+                       int ctx, const int32_t* pos) {
+    const unsigned blocks = (unsigned) (kv.n_kv * ctx);
+    k_derive_a<<<blocks, kThreads, 0, g4_stream_c()>>>(kv, k_norm, rope.base, rope.n_rot, rope.factor, kdst, kd_stride,
+                                                      pos, ctx);
+    G4ACK(cudaGetLastError());
+}
+
+void attn_exact_a(const G4KvLayer& kv, const float* q, float* out, int n_head, int D, bool sw, int window,
+                  const float* kd, int kd_stride, int ctx, const int32_t* pos) {
+    const size_t shbytes = (size_t) attn_exact_smem_bytes(ctx);
+    // A fixed shared-memory bound over the whole context is the point (it is what makes the launch capturable), but past
+    // 48 KiB the driver needs to be asked.  The opt-in is idempotent and cheap, so it is set before every launch.
+    if (shbytes > 48u * 1024u && !g_smem_optin) {
+        switch (kv.type) {
+        case KvType::F32: G4ACK(cudaFuncSetAttribute((const void*) k_attn_exact_a<KvType::F32>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shbytes)); break;
+        case KvType::F16: G4ACK(cudaFuncSetAttribute((const void*) k_attn_exact_a<KvType::F16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shbytes)); break;
+        case KvType::Fp8: G4ACK(cudaFuncSetAttribute((const void*) k_attn_exact_a<KvType::Fp8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shbytes)); break;
+        case KvType::Q8_0: G4ACK(cudaFuncSetAttribute((const void*) k_attn_exact_a<KvType::Q8_0>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shbytes)); break;
+        }
+        g_smem_optin = true;
+    }
+    switch (kv.type) {
+    case KvType::F32: k_attn_exact_a<KvType::F32><<<n_head, kThreads, shbytes, g4_stream_c()>>>(kv, q, out, n_head, D, sw, window, kd, kd_stride, pos); break;
+    case KvType::F16: k_attn_exact_a<KvType::F16><<<n_head, kThreads, shbytes, g4_stream_c()>>>(kv, q, out, n_head, D, sw, window, kd, kd_stride, pos); break;
+    case KvType::Fp8: k_attn_exact_a<KvType::Fp8><<<n_head, kThreads, shbytes, g4_stream_c()>>>(kv, q, out, n_head, D, sw, window, kd, kd_stride, pos); break;
+    case KvType::Q8_0: k_attn_exact_a<KvType::Q8_0><<<n_head, kThreads, shbytes, g4_stream_c()>>>(kv, q, out, n_head, D, sw, window, kd, kd_stride, pos); break;
+    }
+    G4ACK(cudaGetLastError());
+}
+
 void rope_apply(float* v, int heads, int D, const G4Rope& rope, int pos) {
-    k_rope<<<heads, kThreads>>>(v, D, rope.n_rot, pos, rope.base, rope.factor);
+    k_rope<<<heads, kThreads, 0, g4_stream_c()>>>(v, D, rope.n_rot, pos, rope.base, rope.factor);
     G4ACK(cudaGetLastError());
 }
 
 void kv_store(const G4KvLayer& kv, int pos, const float* k, const float* v) {
     const int slot = kv.ring ? (pos % kv.cap) : pos;
     switch (kv.type) {
-    case KvType::F32: k_store<KvType::F32><<<kv.n_kv, kThreads>>>(k, v, kv.k, kv.v, kv.hd, kv.cap, slot); break;
-    case KvType::F16: k_store<KvType::F16><<<kv.n_kv, kThreads>>>(k, v, kv.k, kv.v, kv.hd, kv.cap, slot); break;
-    case KvType::Fp8: k_store<KvType::Fp8><<<kv.n_kv, kThreads>>>(k, v, kv.k, kv.v, kv.hd, kv.cap, slot); break;
-    case KvType::Q8_0: k_store<KvType::Q8_0><<<kv.n_kv, kThreads>>>(k, v, kv.k, kv.v, kv.hd, kv.cap, slot); break;
+    case KvType::F32: k_store<KvType::F32><<<kv.n_kv, kThreads, 0, g4_stream_c()>>>(k, v, kv.k, kv.v, kv.hd, kv.cap, slot); break;
+    case KvType::F16: k_store<KvType::F16><<<kv.n_kv, kThreads, 0, g4_stream_c()>>>(k, v, kv.k, kv.v, kv.hd, kv.cap, slot); break;
+    case KvType::Fp8: k_store<KvType::Fp8><<<kv.n_kv, kThreads, 0, g4_stream_c()>>>(k, v, kv.k, kv.v, kv.hd, kv.cap, slot); break;
+    case KvType::Q8_0: k_store<KvType::Q8_0><<<kv.n_kv, kThreads, 0, g4_stream_c()>>>(k, v, kv.k, kv.v, kv.hd, kv.cap, slot); break;
     }
     G4ACK(cudaGetLastError());
 }
@@ -300,10 +514,10 @@ void kv_store_k_eq_v(const G4KvLayer& kv, int pos, const float* kproj, const G4R
     (void) rope;
     const int slot = kv.ring ? (pos % kv.cap) : pos;
     switch (kv.type) {
-    case KvType::F32: k_store<KvType::F32><<<kv.n_kv, kThreads>>>(kproj, kproj, nullptr, kv.v, kv.hd, kv.cap, slot); break;
-    case KvType::F16: k_store<KvType::F16><<<kv.n_kv, kThreads>>>(kproj, kproj, nullptr, kv.v, kv.hd, kv.cap, slot); break;
-    case KvType::Fp8: k_store<KvType::Fp8><<<kv.n_kv, kThreads>>>(kproj, kproj, nullptr, kv.v, kv.hd, kv.cap, slot); break;
-    case KvType::Q8_0: k_store<KvType::Q8_0><<<kv.n_kv, kThreads>>>(kproj, kproj, nullptr, kv.v, kv.hd, kv.cap, slot); break;
+    case KvType::F32: k_store<KvType::F32><<<kv.n_kv, kThreads, 0, g4_stream_c()>>>(kproj, kproj, nullptr, kv.v, kv.hd, kv.cap, slot); break;
+    case KvType::F16: k_store<KvType::F16><<<kv.n_kv, kThreads, 0, g4_stream_c()>>>(kproj, kproj, nullptr, kv.v, kv.hd, kv.cap, slot); break;
+    case KvType::Fp8: k_store<KvType::Fp8><<<kv.n_kv, kThreads, 0, g4_stream_c()>>>(kproj, kproj, nullptr, kv.v, kv.hd, kv.cap, slot); break;
+    case KvType::Q8_0: k_store<KvType::Q8_0><<<kv.n_kv, kThreads, 0, g4_stream_c()>>>(kproj, kproj, nullptr, kv.v, kv.hd, kv.cap, slot); break;
     }
     G4ACK(cudaGetLastError());
 }
@@ -312,7 +526,7 @@ void kv_derive_range(const G4KvLayer& kv, int first, int n, const float* k_norm,
                      int kd_stride) {
     if (n <= 0) return;
     // grid.x = the KV head, grid.y = the key in the row's range: the kernel derives one (head, position) per block
-    k_derive_range<<<dim3((unsigned) kv.n_kv, (unsigned) n), kThreads>>>(kv, first, n, k_norm, rope.base, rope.n_rot,
+    k_derive_range<<<dim3((unsigned) kv.n_kv, (unsigned) n), kThreads, 0, g4_stream_c()>>>(kv, first, n, k_norm, rope.base, rope.n_rot,
                                                                         rope.factor, kdst, kd_stride);
     G4ACK(cudaGetLastError());
 }
@@ -322,16 +536,16 @@ void attn_exact(const G4KvLayer& kv, const float* q, float* out, int n_head, int
     if (n <= 0) return;
     const size_t shbytes = (size_t) n * sizeof(float);
     switch (kv.type) {
-    case KvType::F32: k_attn_exact<KvType::F32><<<n_head, kThreads, shbytes>>>(kv, q, out, n_head, D, first, n, kd, kd_stride, kd_off); break;
-    case KvType::F16: k_attn_exact<KvType::F16><<<n_head, kThreads, shbytes>>>(kv, q, out, n_head, D, first, n, kd, kd_stride, kd_off); break;
-    case KvType::Fp8: k_attn_exact<KvType::Fp8><<<n_head, kThreads, shbytes>>>(kv, q, out, n_head, D, first, n, kd, kd_stride, kd_off); break;
-    case KvType::Q8_0: k_attn_exact<KvType::Q8_0><<<n_head, kThreads, shbytes>>>(kv, q, out, n_head, D, first, n, kd, kd_stride, kd_off); break;
+    case KvType::F32: k_attn_exact<KvType::F32><<<n_head, kThreads, shbytes, g4_stream_c()>>>(kv, q, out, n_head, D, first, n, kd, kd_stride, kd_off); break;
+    case KvType::F16: k_attn_exact<KvType::F16><<<n_head, kThreads, shbytes, g4_stream_c()>>>(kv, q, out, n_head, D, first, n, kd, kd_stride, kd_off); break;
+    case KvType::Fp8: k_attn_exact<KvType::Fp8><<<n_head, kThreads, shbytes, g4_stream_c()>>>(kv, q, out, n_head, D, first, n, kd, kd_stride, kd_off); break;
+    case KvType::Q8_0: k_attn_exact<KvType::Q8_0><<<n_head, kThreads, shbytes, g4_stream_c()>>>(kv, q, out, n_head, D, first, n, kd, kd_stride, kd_off); break;
     }
     G4ACK(cudaGetLastError());
 }
 
 void attn_split(const G4KvLayer& kv, const float* q, float* out, int pos, int n, int n_head, int D, const float* kd,
-                int kd_stride, int kd_off) {
+                int kd_stride, int kd_off, float* part) {
     if (n <= 0) return;
     const int first = pos - n + 1;
     int n_chunks = (n + kMaxChunks - 1) / kMaxChunks;
@@ -339,21 +553,23 @@ void attn_split(const G4KvLayer& kv, const float* q, float* out, int pos, int n,
     if (len < kMinChunk) len = kMinChunk;
     n_chunks = (n + len - 1) / len;
     if (n_chunks > kMaxChunks) n_chunks = kMaxChunks;
-    float* part = nullptr;
-    G4ACK(cudaMalloc(&part, (size_t) n_head * (size_t) n_chunks * (size_t) (D + 2) * 4));
-    const size_t shbytes = (size_t) len * sizeof(float);
+    // G1b-3b: `part` is the caller's reusable scratch (G4State::attn_part), sized by attn_split_scratch_bytes for the
+    // widest head this model has.  It used to be a cudaMalloc/cudaFree pair per layer per token, which both wasted the
+    // allocator and made the launch sequence uncapturable (a graph cannot contain an allocation).  The dynamic shared
+    // memory below is likewise a FIXED bound now (see attn_split_smem_bytes): `len` varies with `pos`, and a launch
+    // parameter that changes per step cannot be baked into a graph.
+    const size_t shbytes = (size_t) attn_split_smem_bytes();
     for (int c = 0; c < n_chunks; ++c) {
         switch (kv.type) {
-        case KvType::F32: k_chunk<KvType::F32><<<n_head, kThreads, shbytes>>>(kv, q, part, n_head, D, first, n, len, c, n_chunks, kd, kd_stride, kd_off); break;
-        case KvType::F16: k_chunk<KvType::F16><<<n_head, kThreads, shbytes>>>(kv, q, part, n_head, D, first, n, len, c, n_chunks, kd, kd_stride, kd_off); break;
-        case KvType::Fp8: k_chunk<KvType::Fp8><<<n_head, kThreads, shbytes>>>(kv, q, part, n_head, D, first, n, len, c, n_chunks, kd, kd_stride, kd_off); break;
-        case KvType::Q8_0: k_chunk<KvType::Q8_0><<<n_head, kThreads, shbytes>>>(kv, q, part, n_head, D, first, n, len, c, n_chunks, kd, kd_stride, kd_off); break;
+        case KvType::F32: k_chunk<KvType::F32><<<n_head, kThreads, shbytes, g4_stream_c()>>>(kv, q, part, n_head, D, first, n, len, c, n_chunks, kd, kd_stride, kd_off); break;
+        case KvType::F16: k_chunk<KvType::F16><<<n_head, kThreads, shbytes, g4_stream_c()>>>(kv, q, part, n_head, D, first, n, len, c, n_chunks, kd, kd_stride, kd_off); break;
+        case KvType::Fp8: k_chunk<KvType::Fp8><<<n_head, kThreads, shbytes, g4_stream_c()>>>(kv, q, part, n_head, D, first, n, len, c, n_chunks, kd, kd_stride, kd_off); break;
+        case KvType::Q8_0: k_chunk<KvType::Q8_0><<<n_head, kThreads, shbytes, g4_stream_c()>>>(kv, q, part, n_head, D, first, n, len, c, n_chunks, kd, kd_stride, kd_off); break;
         }
         G4ACK(cudaGetLastError());
     }
-    k_merge<<<n_head, kThreads>>>(part, out, n_chunks, D);
+    k_merge<<<n_head, kThreads, 0, g4_stream_c()>>>(part, out, n_chunks, D);
     G4ACK(cudaGetLastError());
-    G4ACK(cudaFree(part));
 }
 
 }  // namespace strata::models::gemma4::gpu
