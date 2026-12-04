@@ -1,0 +1,236 @@
+// src/models/gemma4/g4_run.cpp - the standalone driver of the Gemma 4 26B-A4B engine path (MM2b-3, G1a).
+//
+// It exists so the gates can drive the forward without the serve loop, and so a run's numbers (prefill tok/s, decode
+// tok/s, cudaMemGetInfo, pinned host RAM) come from the same code path the engine serves.  The interface is g4ref's on
+// purpose - `--tokens`, `--force`, `--dump-full-logits` - so a parity script can hand both tools the same ids and
+// compare the two dumps value for value.
+//
+// Usage:
+//   g4_run --model <gemma4.gguf> --tokens ID,ID,... [--n 32] [--ctx 4096] [--force IDS] [--dump-full-logits F]
+//          [--kv f32|f16|fp8] [--attn exact|split|mma] [--gpu-exp-layers N] [--host-cap GIB] [--reserve-mib M]
+//          [--bench-pp N] [--bench-tg N] [--repeat K]
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cmath>
+#include <chrono>
+#include <string>
+#include <vector>
+
+#include "g4_api.hpp"
+
+namespace {
+
+using strata::models::gemma4::G4Engine;
+using strata::models::gemma4::G4Opts;
+using strata::models::gemma4::KvType;
+
+double ms_since(const std::chrono::steady_clock::time_point& t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+std::vector<int> parse_ids(const std::string& s) {
+    std::vector<int> v;
+    for (const char* p = s.c_str(); *p;) {
+        char* end = nullptr;
+        const long x = std::strtol(p, &end, 10);
+        if (end == p) break;
+        v.push_back((int) x);
+        p = end;
+        while (*p == ',' || *p == ' ') ++p;
+    }
+    return v;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::string model, tokens, force, dump_full, dump_layers, dump_picks, profile;
+    int tier_h = -1;
+    bool tier = true, fast = false, fast_exp = true, dev_router = false;
+    int n_gen = 32, ctx = 4096, gpu_layers = -1, reserve_mib = 1024, bench_pp = 0, bench_tg = 0, repeat = 1;
+    double host_cap = 7.5;
+    std::string kv = "f32", attn = "exact";
+    bool kv_derive = true;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto next = [&]() -> std::string {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "g4_run: %s needs a value\n", a.c_str());
+                std::exit(2);
+            }
+            return argv[++i];
+        };
+        if (a == "--model") model = next();
+        else if (a == "--tokens") tokens = next();
+        else if (a == "--tokens-file") {
+            FILE* f = std::fopen(next().c_str(), "rb");
+            if (!f) {
+                std::fprintf(stderr, "g4_run: cannot read the tokens file\n");
+                return 2;
+            }
+            char buf[4096];
+            size_t n;
+            while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) tokens.append(buf, n);
+            std::fclose(f);
+        } else if (a == "--n") n_gen = std::atoi(next().c_str());
+        else if (a == "--ctx") ctx = std::atoi(next().c_str());
+        else if (a == "--force") force = next();
+        else if (a == "--dump-full-logits") dump_full = next();
+        else if (a == "--dump-layers") dump_layers = next();
+        else if (a == "--kv") kv = next();
+        else if (a == "--attn") attn = next();
+        else if (a == "--kv-keys") kv_derive = false;   // keep a derived key cache instead of deriving per read
+        else if (a == "--gpu-exp-layers") gpu_layers = std::atoi(next().c_str());
+        else if (a == "--host-cap") host_cap = std::atof(next().c_str());
+        else if (a == "--reserve-mib") reserve_mib = std::atoi(next().c_str());
+        else if (a == "--bench-pp") bench_pp = std::atoi(next().c_str());
+        else if (a == "--bench-tg") bench_tg = std::atoi(next().c_str());
+        else if (a == "--repeat") repeat = std::atoi(next().c_str());
+        // ---- G1b-2: the tier, the fast lane and the router
+        else if (a == "--fast") fast = true;
+        else if (a == "--exact" || a == "--exact-dense") { fast = false; fast_exp = false; }   // the oracle lane
+        else if (a == "--fast-experts") { fast_exp = true; fast = false; }   // dp4a experts, exact dense GEMV (the default)
+        else if (a == "--no-tier") tier = false;
+        else if (a == "--tier") tier = true;
+        else if (a == "--tier-h") tier_h = std::atoi(next().c_str());
+        else if (a == "--profile") profile = next();
+        else if (a == "--dev-router") dev_router = true;   // opt-in: a 1-ulp exp gap against the host libm
+        else if (a == "--dump-picks") dump_picks = next();
+        else {
+            std::fprintf(stderr,
+                         "usage: g4_run --model GGUF --tokens ID,ID,... | --bench-pp N [--n 32] [--ctx 4096] [--force IDS]\n"
+                         "              [--dump-full-logits F] [--kv f32|f16|fp8|q8_0] [--attn exact|split|mma] [--repeat K]\n"
+                         "              [--gpu-exp-layers N] [--host-cap GIB] [--reserve-mib M]\n"
+                         "              [--fast] [--exact] [--fast-experts] [--no-tier] [--tier-h H] [--profile F]\n"
+                         "              [--dev-router] [--dump-picks F]\n");
+            return 2;
+        }
+    }
+    if (model.empty()) {
+        std::fprintf(stderr, "g4_run: --model is required\n");
+        return 2;
+    }
+    G4Opts o;
+    o.ctx = ctx;
+    o.kv = strata::models::gemma4::kv_from_name(kv);
+    o.attn = attn == "split" ? 1 : (attn == "mma" ? 2 : 0);
+    o.kv_derive = kv_derive;
+    o.host_cap_gib = host_cap;
+    o.gpu_exp_layers = gpu_layers;
+    o.reserve_bytes = (size_t) reserve_mib << 20;
+    o.tier = tier;
+    o.tier_h = tier_h;
+    o.profile = profile;
+    o.fast = fast;
+    o.fast_experts_only = fast_exp;
+    o.dev_router = dev_router;
+
+    std::string err;
+    G4Engine* e = strata::models::gemma4::g4_open(model, o, err);
+    if (!e) {
+        std::fprintf(stderr, "g4_run: %s\n", err.c_str());
+        return 1;
+    }
+    size_t free_b = 0, total_b = 0;
+    double pinned = 0;
+    strata::models::gemma4::g4_set_picks_file(e, dump_picks.c_str());
+    strata::models::gemma4::g4_memory(e, &free_b, &total_b, &pinned);
+    std::fprintf(stderr, "g4_run: cudaMemGetInfo: %.1f MiB free of %.1f MiB; pinned host experts %.2f GiB; vocab %d\n",
+                 (double) free_b / (1 << 20), (double) total_b / (1 << 20), pinned, strata::models::gemma4::g4_vocab(e));
+
+    const std::vector<int> prompt = parse_ids(tokens);
+    const std::vector<int> forced = parse_ids(force);
+    const int V = strata::models::gemma4::g4_vocab(e);
+    std::vector<float> lg((size_t) V);
+
+    if (bench_pp > 0 || bench_tg > 0) {
+        // the same bench the runtime driver runs: a seeded random prompt, then greedy decode
+        std::vector<int> ids((size_t) (bench_pp > 0 ? bench_pp : 1));
+        unsigned s = 1234;
+        for (auto& t : ids) {
+            s = s * 1664525u + 1013904223u;
+            t = (int) ((s >> 8) % 200000u);
+        }
+        for (int rep = 0; rep < 3; ++rep) {
+            strata::models::gemma4::g4_reset(e);
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int t : ids) strata::models::gemma4::g4_step(e, t);
+            const double pp = ms_since(t0);
+            const auto t1 = std::chrono::steady_clock::now();
+            int nx = strata::models::gemma4::g4_argmax(e);
+            for (int i = 0; i < bench_tg; ++i) {
+                strata::models::gemma4::g4_step(e, nx);
+                nx = strata::models::gemma4::g4_argmax(e);
+            }
+            const double tg = ms_since(t1);
+            std::printf("bench %d: pp%d %.1f tok/s, tg%d %.1f tok/s\n", rep, (int) ids.size(),
+                        (double) ids.size() / (pp / 1000.0), bench_tg, bench_tg > 0 ? bench_tg / (tg / 1000.0) : 0.0);
+            std::fflush(stdout);
+        }
+        strata::models::gemma4::g4_memory(e, &free_b, &total_b, &pinned);
+        std::fprintf(stderr, "g4_run: after bench: %.1f MiB free, pinned host %.2f GiB\n", (double) free_b / (1 << 20),
+                     pinned);
+        strata::models::gemma4::g4_close(e);
+        return 0;
+    }
+    if (prompt.empty()) {
+        std::fprintf(stderr, "g4_run: --tokens or --bench-pp is required\n");
+        strata::models::gemma4::g4_close(e);
+        return 2;
+    }
+    FILE* ff = dump_full.empty() ? nullptr : std::fopen(dump_full.c_str(), "wb");
+    FILE* fl = dump_layers.empty() ? nullptr : std::fopen(dump_layers.c_str(), "wb");
+    std::vector<float> lstate((size_t) strata::models::gemma4::g4_n_layers(e) *
+                              (size_t) strata::models::gemma4::g4_n_embd(e));
+    for (int pass = 0; pass < std::max(1, repeat); ++pass) {
+        strata::models::gemma4::g4_reset(e);
+        std::vector<int> gen;
+        int next = -1;
+        const int total = (int) prompt.size() + n_gen - 1;
+        if (total > ctx) {
+            std::fprintf(stderr, "g4_run: %d positions do not fit --ctx %d\n", total, ctx);
+            strata::models::gemma4::g4_close(e);
+            return 2;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        double pp_ms = 0;
+        for (int i = 0; i < total; ++i) {
+            const int tok = i < (int) prompt.size() ? prompt[(size_t) i] : next;
+            const auto ts = std::chrono::steady_clock::now();
+            strata::models::gemma4::g4_step(e, tok);
+            if (fl) {
+                strata::models::gemma4::g4_copy_layer_states(e, lstate.data());
+                std::fwrite(lstate.data(), 4, lstate.size(), fl);
+            }
+            if (i + 1 == (int) prompt.size()) pp_ms = ms_since(t0);
+            if (i + 1 >= (int) prompt.size()) {
+                const int a = strata::models::gemma4::g4_argmax(e);
+                if (ff) {
+                    strata::models::gemma4::g4_copy_logits(e, lg.data(), (int64_t) V);
+                    std::fwrite(lg.data(), 4, lg.size(), ff);
+                }
+                next = gen.size() < forced.size() ? forced[gen.size()] : a;
+                gen.push_back(a);
+                (void) ts;
+            }
+        }
+        const double sec = ms_since(t0) / 1000.0;
+        if (ff) std::fflush(ff);
+        std::printf("gen:");
+        for (int t : gen) std::printf(" %d", t);
+        std::printf("\n");
+        std::fprintf(stderr,
+                     "g4_run: pass %d: %zu prompt + %zu generated positions in %.2f s (prefill %.1f tok/s, decode %.2f "
+                     "tok/s, one row at a time)\n",
+                     pass, prompt.size(), gen.size(), sec, prompt.size() / (pp_ms / 1000.0),
+                     gen.size() > 1 ? (gen.size() - 1) / ((sec - pp_ms / 1000.0)) : 0.0);
+    }
+    if (ff) std::fclose(ff);
+    if (fl) std::fclose(fl);
+    strata::models::gemma4::g4_memory(e, &free_b, &total_b, &pinned);
+    std::fprintf(stderr, "g4_run: after the run: %.1f MiB of %u MiB free (reserve kept: %d MiB), pinned host %.2f GiB\n",
+                 (double) free_b / (1 << 20), (unsigned) (total_b >> 20), reserve_mib, pinned);
+    strata::models::gemma4::g4_close(e);
+    return 0;
+}

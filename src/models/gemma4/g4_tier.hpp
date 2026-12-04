@@ -1,0 +1,129 @@
+// src/models/gemma4/g4_tier.hpp - the per-expert hot/cold tier: which experts of which layer sit in VRAM, and where
+// every other expert's one copy is (G1b-2).
+//
+// WHY PER EXPERT AND NOT PER LAYER.  g4ref's placement takes a WHOLE layer's experts or none, so on this 12 GB card it
+// keeps 14-15 layers' worth (6.2-6.7 GiB) and puts the other 15-16 on pinned host RAM.  A decode step reads 8 experts per
+// layer either way, so whole-layer placement reads ~120 cold experts a step and the per-expert tier reads `240 x
+// (1 - rho)`, where `rho` is the share of the step's expert picks that land in the resident set.  The bytes a step reads
+// over the wire is therefore the ONE number the tier exists to move, and it is measured, not asserted (see `G4TierStats`).
+//
+// ONE COPY OF EVERY EXPERT, AND NOT TWO.  An expert is resident (a slot in the VRAM arena) XOR cold (a pinned,
+// device-mapped copy).  Nothing is duplicated: the arena is sized by `h` and the pinned set by `n_expert - h`, so the
+// pair is a partition, not a cache with two homes.  That is what makes the two budgets in g4_profile.hpp independent.
+//
+// THE COLD LANE IS A DMA, NOT A DEVICE READ.  Measured on this PC: a kernel reading the same 2.13 MiB matrix through the
+// device-mapped pointer runs at 6.6 GB/s, while `cudaMemcpyAsync` device<-pinned runs at 24.0 GB/s (g1b2-runs/pcie.txt).
+// So a cold expert is copied into a dedicated VRAM staging slot and then read as ordinary VRAM.  The staging buffer is
+// its own allocation, never a tail of the arena: an earlier attempt staged prompt rows into the arena's tail, which is
+// live slots, and produced a degenerate repeating stream (g1b_report.md §2).
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "g4_profile.hpp"
+
+namespace strata::models::gemma4 {
+
+/// Where one expert lives: a device slot in the arena, or a pinned host byte range that is DMA-staged on use.
+struct G4TierSlot {
+    const uint8_t* dev = nullptr;   // the arena slot (resident) or null
+    const uint8_t* host = nullptr;  // the pinned copy (cold) or null - the HOST pointer, the one cudaMemcpyAsync takes
+};
+
+/// The counters a run reports: the wire bytes are the tier's whole result.
+struct G4TierStats {
+    long long picks = 0;      // expert picks (8 a layer a position)
+    long long resident = 0;   // picks that hit a VRAM slot
+    long long cold = 0;       // picks that had to be staged
+    long long dma_bytes = 0;  // bytes cudaMemcpyAsync moved host -> device for the cold picks
+    double rho() const { return picks > 0 ? (double) resident / (double) picks : 0.0; }
+};
+
+class G4Tier {
+public:
+    G4Tier() = default;
+    ~G4Tier();
+    G4Tier(const G4Tier&) = delete;
+    G4Tier& operator=(const G4Tier&) = delete;
+
+    /// Opens the profile (or the built-in layer order), sizes `h` from both budgets, allocates the arena and pins the
+    /// cold set.  `per_layer` is the byte size of one expert of each layer (its down projection's own type - layer 29 is
+    /// Q8_0 where the other 29 are Q5_1).  `vram_free` is what cudaMemGetInfo says once the dense set, the state and the
+    /// cache are allocated.
+    bool open(int n_layers, int n_expert, int n_ff, const std::vector<int>& gu_type, const std::vector<int>& d_type,
+              const std::vector<size_t>& per_layer, size_t vram_free, size_t reserve_bytes, size_t staging_bytes,
+              double host_cap_gib, int want_h, const std::string& profile_path, std::string& err);
+
+    bool on() const { return on_; }
+    int h() const { return plan_.h; }
+    int n_layers() const { return n_layers_; }
+    int n_expert() const { return n_expert_; }
+    const G4TierPlan& plan() const { return plan_; }
+    const G4Profile& profile() const { return profile_; }
+    const G4TierSlot& slot(int layer, int expert) const { return slots_[(size_t) layer * (size_t) n_expert_ + (size_t) expert]; }
+    size_t blob(int layer) const { return blob_[(size_t) layer]; }
+    /// The layer's pinned cold block's DEVICE mapping (null when every expert of the layer is resident).  The whole-layer
+    /// `gate_up` / `down` views need a device-readable home even when nothing of that layer is resident.
+    const uint8_t* pinned_dev(int layer) const { return pinned_[(size_t) layer]; }
+    int cold_slots() const { return n_expert_; }   // the staging buffer always has room for a whole layer's picks
+
+    /// The VRAM staging buffer a cold expert is copied into; cold slab i of a layer starts at `stage + i * stage_stride()`.
+    uint8_t* stage(int) const { return stage_; }
+    size_t stage_bytes() const { return stage_bytes_; }
+    /// The slab stride: the widest layer slot, which is what the plan's staging figure assumes.
+    size_t stage_stride() const { return stage_stride_; }
+    /// The staging slabs' DEVICE addresses, one per entry of a step (up to 16).  A cold pick is DMA-copied into slab `e`
+    /// and the grouped kernel reads that address, so two entries of one layer never share a slab.
+    const uint64_t* cold_slabs_host() const { return cold_slab_host_.data(); }
+
+    /// Books one pick (for `rho` and the wire bytes).
+    void note(int layer, int expert) {
+        ++stats_.picks;
+        if (slot(layer, expert).dev) ++stats_.resident;
+    }
+    /// Books a pick that had to be staged (`bytes` moved over the wire).
+    void note_cold(int layer, int expert, size_t bytes) {
+        (void) layer;
+        (void) expert;
+        ++stats_.cold;
+        stats_.dma_bytes += (long long) bytes;
+    }
+    G4TierStats& stats() { return stats_; }
+    const G4TierStats& stats() const { return stats_; }
+    double arena_gib() const { return arena_gib_; }
+    double cold_gib() const { return cold_gib_; }
+    /// MiB the reserve was short by, as measured after the open (0 when it was met).  A non-zero value means the caller
+    /// must free the tier and re-open with a smaller h: the log line and the budgets are honest either way, but the floor is
+    /// a hard rule and a bigger arena than the driver will honour is not a placement, it is a spill waiting to happen.
+    size_t shortfall_mib() const { return shortfall_mib_; }
+    /// The MiB of arena to give back before the next attempt (the shortfall plus a margin for the allocator's own move).
+    size_t shrink_mib() const { return shrink_mib_; }
+    /// One line for the open log: `h`, resident/cold counts, both footprints and which budget bound `h`.
+    std::string line() const;
+
+private:
+    void free_all();
+    bool on_ = false;
+    int n_layers_ = 0, n_expert_ = 0, n_ff_ = 0;
+    G4Profile profile_;
+    G4TierPlan plan_;
+    std::vector<size_t> blob_;
+    std::vector<G4TierSlot> slots_;
+    std::vector<uint8_t*> pinned_;     // one block a layer, (n_expert - h) slots
+    std::vector<uint8_t*> pinned_host_;  // the host addresses of the same blocks (used for the DMA source)
+    uint8_t* arena_ = nullptr;
+    size_t arena_bytes_ = 0;
+    uint8_t* stage_ = nullptr;
+    size_t stage_bytes_ = 0;
+    size_t stage_stride_ = 0;
+    std::vector<uint64_t> cold_slab_host_;  // the staging slabs' device addresses, one per cold expert of the widest layer
+    uint64_t* cold_slab_ = nullptr;
+    double arena_gib_ = 0, cold_gib_ = 0;
+    size_t shortfall_mib_ = 0, shrink_mib_ = 0;
+    size_t slot_bytes_max_ = 0;
+    G4TierStats stats_;
+};
+
+}  // namespace strata::models::gemma4

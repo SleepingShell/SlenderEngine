@@ -1,0 +1,64 @@
+// src/models/gemma4/g4_fast.hpp - the `--fast` lane of the Gemma 4 26B-A4B forward (G1b-2).
+//
+// The exact lane (g4_glue.cu / g4_attn.cu) is g4ref's arithmetic, kernel for kernel, so gate E2 can demand byte-identical
+// logits.  It is also slow, and g1b measured why: every GEMV in it is one 128-thread block per output row with a
+// shared-memory tree sum, which tops out at 111-133 GB/s on a card that reads 480 GB/s, and the tied 262,144 x 2,816 head
+// alone costs 5.9-6.1 ms of a ~68 ms step.
+//
+// This header is the other lane: SlenderEngine's existing, already-verified `native_mmvq` / `iq_mmvq` dp4a kernels,
+// called at the same shapes.  Measured on this PC (g1b2-runs/ab-gemv.txt, g1b2-runs/ab-grouped.txt):
+//
+//   Q8_0 N->4096 dense GEMV        0.098 ms -> 0.015 ms   (125 -> 823 GB/s)
+//   Q8_0 N->262144 tied head       5.905 ms -> 1.72 ms    (133 -> 457 GB/s)
+//   8 experts Q4_K + Q5_1, per layer 0.42 ms -> 0.036 ms  (142 -> 819 GB/s)
+//
+// It is NOT bit-identical to the exact lane and is never claimed to be: dp4a sums int8 products in a different tree and
+// its block scales are fp16, so the logits move by ~1e-4 relative.  The gate for this lane is Q-STD's numerical one -
+// 24/24 greedy agreement with the exact lane (or KL < 0.05 and top-1 >= 0.95) plus 3x byte-identical determinism - and
+// `--exact` (the default) keeps the oracle intact.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#include "g4_kernels.hpp"
+
+namespace strata::models::gemma4::gpu {
+
+/// The q8_1 activation image of `n` floats (llama.cpp's 36 bytes per 32 values).
+size_t q8_1_bytes(int n);
+/// x -> its q8_1 image.  One call per sublayer, shared by every matrix that reads x (the projections of a layer all read
+/// the same normed vector: quantizing once instead of seven times).
+void act_q8(const float* x, void* xq, int n, void* stream);
+
+/// y[o] = W[o] . x for one column, W in the GGUF block layout of its own type.  `w` is the matrix's first byte; the
+/// rows are `iq_row_bytes(type, n_in)` apart and `n_out` of them.
+void mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, void* stream);
+
+
+/// The grouped expert pass: gate/up, GeGLU into a q8_1 image, then down, for the selections of one layer.  `ptrs` is a
+/// device array of the `n_sel` selections' expert blobs (one pointer each, `n_sel` entries), and `grp_start` / `n_groups`
+/// the grouping `native_expert_grouped` reads: that kernel's contract is one group per distinct expert, so the caller
+/// building `ptrs` from `ids` has already sorted them.  `out` is [n_sel][n_embd].  `gu_type` / `d_type` are the GGML type
+/// ids of the layer's gate+up and down tensors.  `xq` is the input's q8_1 image (n_embd wide) and `scratch` the kernel's
+/// own intermediate (size it with `experts_scratch_bytes`).
+void experts_grouped(const void* const* ptrs, const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                     const int32_t* ent_tok, int n_sel, int n_ff, int n_embd, int gu_type, int d_type, const void* xq,
+                     void* scratch, float* out, void* stream);
+
+/// size of the scratch `experts_grouped` needs for `n_sel` entries.
+size_t experts_scratch_bytes(int n_sel, int n_ff);
+
+/// The router, on the device: the same curve the host computes (softmax over 128 in float exp / double sum, then top-8
+/// with ties to the lower index, renormalised, times the per-expert down scale), so `ids` and `weights` are the host's
+/// values and the 30 host round trips a step are gone.  `scale` is the layer's ffn_down_exps.scale (device, 128 floats).
+void router(int n_expert, int top_k, const float* logits, const float* scale, int32_t* ids, float* wts);
+
+/// The selections -> native_expert_grouped's grouping.  One group per DISTINCT expert: ids ascending, and for ENTRY i
+/// (the index the kernel reads) `ent_dst[i]` is the output row it writes and `ent_sel[i]` (= the same value) the selection
+/// it came from, so a caller can build its blob array in entry order.  A decode step's 8 picks are nearly always distinct.
+void group_picks(const int32_t* ids, int n_sel, int32_t* grp_start, int32_t* n_groups, int32_t* ent_dst,
+                 int32_t* ent_tok, int32_t* ent_sel, void* stream);
+
+
+}  // namespace strata::models::gemma4::gpu

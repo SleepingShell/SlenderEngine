@@ -10,6 +10,7 @@
 // family's library has to link the other's.
 #include "strata/models/backends.hpp"
 
+#include "strata/models/gemma4.hpp"
 #include "strata/models/inkling2.hpp"
 #include "strata/models/minicpm5.hpp"
 #include "strata/models/qwen36.hpp"
@@ -21,7 +22,10 @@ void register_backends() {
     strata::runtime::register_backend({{"qwen35moe", "Qwen3.6-35B-A3B"}, &qwen36_open});
     strata::runtime::register_backend({{"inkling2", "Inkling 2 Mini"}, &inkling2_open});
     strata::runtime::register_backend({{"minicpm5_moe", "MiniCPM5-15B-A2.5B"}, &minicpm5_open});
-    // The next families: gemma4 (when MM2b-3 resumes).  Each is one line here plus its module.
+    // MM2b-3 (G1a): Gemma 4 26B-A4B.  Its own module owns the loader and the exact forward; this line is the whole
+    // registration, and the family answers to `general.architecture = gemma4`.
+    strata::runtime::register_backend({{"gemma4", "Gemma 4 26B-A4B"}, &gemma4_open});
+    // The next families: one line here plus their module.
 }
 
 }  // namespace strata::models
