@@ -14,7 +14,7 @@ One program (`slenderengine`) runs all six models — point it at a model file a
 
 | Model | Recommended PC | Max Tested Context | Top Measured Speed |
 |---|---|---|---|
-| <img src="docs/media/models/qwen.svg" width="16" height="16" align="absmiddle" alt=""> **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** | 8–16 GB GPU · 32 GB RAM · SSD (vision + multi-user) | **1M tokens** (256K in VRAM · 128K on 8 GB) | **130–144 tok/s** (Q4) · **61.6 tok/s** (Q8) · **187.4 tok/s** multi-user (RTX 5060 Ti 16 GB) |
+| <img src="docs/media/models/qwen.svg" width="16" height="16" align="absmiddle" alt=""> **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** | 8–16 GB GPU · 32 GB RAM · SSD (vision + multi-GPU) | **1M tokens** (256K in VRAM · 128K on 8 GB) | **130–144 tok/s** (Q4) · **65.6 tok/s** (Q8) · **703 tok/s** 4× GPU (RTX 5060 Ti 16 GB) |
 | <img src="docs/media/models/qwen.svg" width="16" height="16" align="absmiddle" alt=""> **[Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B)** | 12 GB+ GPU · 32 GB RAM | **262K tokens** | **134 tok/s** (RTX 4070 Ti 12 GB) |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/models/inkling-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/media/models/inkling-light.png"><img src="docs/media/models/inkling-light.png" width="16" height="16" align="absmiddle" alt=""></picture> **Inkling-2-Mini** | 8–16 GB GPU | **262K tokens** | **156.9 tok/s** (RTX 5060 Ti 16 GB) |
 | <img src="docs/media/models/minicpm.png" width="16" height="16" align="absmiddle" alt=""> **MiniCPM5-15B-A2.5B** | 12–16 GB GPU | **32K** (512K extended) | **145.7 tok/s** (RTX 5060 Ti 16 GB) |
@@ -80,26 +80,27 @@ cmake --build build
 All numbers below were **measured on real consumer PCs** (no estimates). *Higher `tok/s` (tokens per second) means faster reading and writing — ~15–20 tok/s is already faster than most people read.* Click any model to expand its full table.
 
 <details>
-<summary><img src="docs/media/models/qwen.svg" width="16" height="16" align="absmiddle" alt=""> <strong>Qwen4-35B-A3B (1M Context · Vision · Multi-User)</strong> — RTX 5060 Ti 16 GB (up to 144 tok/s Q4 · 61.6 tok/s Q8 · 3,465 tok/s prompt read)</summary>
+<summary><img src="docs/media/models/qwen.svg" width="16" height="16" align="absmiddle" alt=""> <strong>Qwen4-35B-A3B (1M Context · Vision · Multi-User & Multi-GPU)</strong> — RTX 5060 Ti 16 GB (up to 144 tok/s Q4 · 65.6 tok/s Q8 · 3,710 tok/s prompt read · 703 tok/s 4× GPU)</summary>
 
 <br>
 
-Tested on an **RTX 5060 Ti 16 GB (Linux)** with fast SSD lookup-table streaming (`5.3 s` load vs `185 s`) and built-in image reading:
+Tested on **RTX 5060 Ti 16 GB (Linux)** with fast SSD lookup-table streaming (`5.3 s` load vs `185 s`), overlapped expert fetching, and built-in image reading:
 
 | Mode | Measured Speed | vs llama.cpp (Q8: 29.2 tok/s) | Answer Quality |
 |---|---:|---:|---|
 | Single user (`UD-Q4_K_M` + draft speedup) | **130–144 tok/s** | — | Bit-exact final output |
-| Prompt read (`UD-Q4_K_M`, `4K` tokens) | **3,465 tok/s** | — | Bit-exact |
+| Prompt read (`UD-Q4_K_M`, `4K` tokens) | **3,710 tok/s** (3,828 pure) | — | Bit-exact |
 | Single user (`Q8_0` normal, `4K` context) | **43.4 tok/s** | 1.49× | Bit-exact |
 | Single user (`Q8_0` + `Q8` draft speedup) | **57.7–58.6 tok/s** | 2.01× | Bit-exact |
-| Single user (`Q8_0` + compact `Q4` draft speedup) | **61.6 tok/s** | 2.11× | Bit-exact final output |
+| Single user (`Q8_0` + compact `Q4` draft speedup) | **65.6 tok/s** | 2.25× | Bit-exact final output |
 | `12 GB` GPU memory limit (`Q8_0`, RTX 4070 Ti equiv.) | **53.0 tok/s** | 1.82× | Bit-exact final output |
-| Prompt read (`Q8_0`, `4K` tokens) | **2,163.1 tok/s** | — | Bit-exact |
-| Multi-user server (`Q8_0`, `4` / `8` / `12` chats) | **95.0 / 178.3 / 187.4 tok/s** (219+ shared prefix) | — | Bit-exact |
+| Prompt read (`Q8_0`, `4K` tokens) | **2,129 tok/s** (2,156 pure) | — | Bit-exact |
+| Multi-user server (`1×` GPU, `Q8_0`, `4` / `8` / `12` chats) | **95.0 / 178.3 / 187.4 tok/s** (219+ shared prefix) | — | Bit-exact |
+| Multi-GPU (`4×` RTX 5060 Ti, `Q8_0`, single / 12 chats / 4K read) | **141.5 / 703.4 / 3,393 tok/s** | — | Bit-exact |
 | Image reading (`mmproj-F16` on GPU) | **23 ms** (256 px) / **216 ms** (1024 px) | — | Verified end-to-end |
 
 - **Long context with `int8` memory:** Up to **256K tokens** fits completely inside 16 GB VRAM. Full **1M native context** runs smoothly using 10.3 GiB of system RAM while leaving ~3,000 expert slots in VRAM (~1,770 on 12 GB GPUs).
-- **8 GB / 12 GB GPU presets (32 GB RAM):** Ready-to-run configs at [`examples/config.qwen4-8gb-128k.json`](examples/config.qwen4-8gb-128k.json) and [`examples/config.qwen4-12gb-16gb.json`](examples/config.qwen4-12gb-16gb.json) (on Windows with tight RAM, run `tools/windows/prep_ram.ps1` first to clear standby memory).
+- **8 GB / 12 GB & Multi-GPU presets:** Ready-to-run configs at [`config.qwen4-8gb-128k.json`](examples/config.qwen4-8gb-128k.json), [`config.qwen4-12gb-16gb.json`](examples/config.qwen4-12gb-16gb.json), [`config.qwen4-2gpu.json`](examples/config.qwen4-2gpu.json), and [`config.qwen4-4gpu.json`](examples/config.qwen4-4gpu.json). Passing `--gpu 0,1` automatically splits across cards (even without direct P2P links, keeping 98.6% speed). Supports RTX 30 / 40 / 50 GPUs and `Q2–Q8`, `IQ1–IQ4`, `NVFP4`, and `FP8` weights.
 
 </details>
 
@@ -297,6 +298,6 @@ slenderengine --model models/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf --bench-pp 8 --be
 
 ## Deep-Dive Docs & Credits
 
-- **Technical Docs:** [Architecture & Changes](FORK.md) · [Quality Testing](docs/fork/QUALITY.md) · [Qwen3.6 12 GB Tuning](docs/fork/QWEN36-12GB.md) · [Performance History](docs/fork/PERFORMANCE.md) · [Model Backends](docs/fork/MODEL-BACKENDS.md) · [Web App](docs/WEB_APP.md) · [Manual Build Guide](docs/SOURCE_INSTALL.md)
-- **Credits:** SlenderEngine originally forked from [Strata](https://github.com/Niko1221/Strata) by Niko1221 and contributors (`c62d5e3`) and has since grown into an independent multi-model engine. Model weights belong to their respective creators (Qwen, Thinking Machines, OpenBMB, Google) and quantizers ([Unsloth](https://huggingface.co/unsloth)).
+- **Technical Docs:** [Architecture & Changes](FORK.md) · [Quality Testing](docs/fork/QUALITY.md) · [Paged Experts](docs/PAGED_EXPERTS.md) · [Qwen3.6 12 GB Tuning](docs/fork/QWEN36-12GB.md) · [Performance History](docs/fork/PERFORMANCE.md) · [Model Backends](docs/fork/MODEL-BACKENDS.md) · [Web App](docs/WEB_APP.md) · [Manual Build Guide](docs/SOURCE_INSTALL.md)
+- **Credits:** SlenderEngine originally forked from [Strata](https://github.com/Niko1221/Strata) by Niko1221 and contributors (`c62d5e3`) and has since grown into an independent multi-model engine. Paged-expert overlap design is inspired by [SGLang](https://github.com/sgl-project/sglang) (see [docs/PAGED_EXPERTS.md](docs/PAGED_EXPERTS.md)). Model weights belong to their respective creators (Qwen, Thinking Machines, OpenBMB, Google) and quantizers ([Unsloth](https://huggingface.co/unsloth)).
 - **License:** [MIT](LICENSE) (model weights carry their own licenses).
