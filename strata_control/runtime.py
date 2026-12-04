@@ -149,7 +149,7 @@ _NO_ACL_WARNED: set[str] = set()
 def _warn_no_acls(base: Path) -> None:
     if str(base) not in _NO_ACL_WARNED:
         _NO_ACL_WARNED.add(str(base))
-        print(f"[strata] {base} is on a drive that has no file permissions (FAT or exFAT), so other accounts on this PC could "
+        print(f"[server] {base} is on a drive that has no file permissions (FAT or exFAT), so other accounts on this PC could "
               f"read what Strata keeps there. Use a drive formatted as NTFS if that matters.", file=sys.stderr, flush=True)
 
 

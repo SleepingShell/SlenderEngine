@@ -827,7 +827,7 @@ def log_excerpt(path: Path, limit: int = 80) -> list[str]:
     except OSError:
         return []
     keep = re.compile(r"(?i)expert cache|slots|vram|ready|resident|kv |context|backend|gpu|prefill|mtp|spec|batch|version|hit")
-    out = [x for x in lines if keep.search(x) and "[strata] done:" not in x]
+    out = [x for x in lines if keep.search(x) and "[server] done:" not in x]
     return out[:limit]
 
 

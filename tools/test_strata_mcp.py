@@ -116,7 +116,7 @@ class H(BaseHTTPRequestHandler):
             self.js(404, {})
 httpd = ThreadingHTTPServer(("127.0.0.1", port), H)
 def term(*_):
-    print("[strata] stopped (fake)", flush=True)
+    print("[server] stopped (fake)", flush=True)
     os._exit(0)
 signal.signal(signal.SIGTERM, term)
 print(f"ready: http://127.0.0.1:{port}/v1", flush=True)

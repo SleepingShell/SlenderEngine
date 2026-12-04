@@ -301,7 +301,7 @@ class SummaryTellsWhatRuns(Base):
 
     def test_a_fallback_replaces_the_line_and_gives_the_engines_reason(self):
         r, log = self.runner()
-        Path(str(log) + ".split-engine").write_text("[strata] engine started: x\nsfnx: --native and --mtp are required\n", encoding="utf-8")
+        Path(str(log) + ".split-engine").write_text("[server] engine started: x\nsfnx: --native and --mtp are required\n", encoding="utf-8")
         with self.metrics({"split_fallback": True}), contextlib.redirect_stdout(io.StringIO()):
             r.report_drafting()
         self.assertEqual(r.notices, ["The all-cards split engine could not start (sfnx: --native and --mtp are required); running the normal layer split."])

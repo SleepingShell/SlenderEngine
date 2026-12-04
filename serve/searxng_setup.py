@@ -145,7 +145,7 @@ class SearxngSetup:
             self.state["step"] = text
             if state:
                 self.state["state"] = state
-        print(f"[strata] SearXNG: {text}", flush=True)
+        print(f"[server] SearXNG: {text}", flush=True)
 
     def _up(self, timeout: float = 1.5) -> bool:
         try:
@@ -184,7 +184,7 @@ class SearxngSetup:
                 if self._up():
                     with self.lock:
                         self.state.update(state="running", step=None, error=None)
-                    print(f"[strata] SearXNG is running at {self.url} ({method})", flush=True)
+                    print(f"[server] SearXNG is running at {self.url} ({method})", flush=True)
                     return
                 if self.proc is not None and self.proc.poll() is not None:
                     where = f"{WSL_DIR}/searxng.log in WSL" if method == "wsl" else self.folder / "searxng.log"
@@ -195,7 +195,7 @@ class SearxngSetup:
             msg = str(e) if isinstance(e, SetupError) else f"{type(e).__name__}: {e}"
             with self.lock:
                 self.state.update(state="failed", step=None, error=msg)
-            print(f"[strata] SearXNG could not be set up: {msg}", flush=True)
+            print(f"[server] SearXNG could not be set up: {msg}", flush=True)
 
     def stop(self) -> dict:
         method = self.state.get("method")

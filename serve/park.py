@@ -318,13 +318,13 @@ class Parker:
         fid = h["file"] or st.new_id()
         est = int(120e6 + 17600 * len(h["ids"]))
         if not st.room_for(est, protect={fid}):
-            self.log(f"[strata] park: no room for a {est / 1e9:.1f} GB file (budget or free-space floor); not saved")
+            self.log(f"[server] park: no room for a {est / 1e9:.1f} GB file (budget or free-space floor); not saved")
             return False
         try:
             r = self._session("save", st.path(fid))
         except Exception as e:  # noqa: BLE001 - parking is an optimization: the request goes on without it
             st.counters["save_fail"] += 1
-            self.log(f"[strata] park: save failed ({type(e).__name__}: {e}); continuing without it")
+            self.log(f"[server] park: save failed ({type(e).__name__}: {e}); continuing without it")
             self._after_failure()
             return False
         n = int(r.get("tokens", len(h["ids"])))
@@ -334,7 +334,7 @@ class Parker:
         st.counters["saves"] += 1
         st.counters["save_ms"] += float(r.get("ms", 0))
         h["file"], h["saved_len"] = fid, n
-        self.log(f"[strata] park: saved {n} tokens ({why}) in {float(r.get('ms', 0)):.0f} ms, "
+        self.log(f"[server] park: saved {n} tokens ({why}) in {float(r.get('ms', 0)):.0f} ms, "
                  f"{int(r.get('bytes', 0)) / 1e9:.2f} GB")
         return True
 
@@ -344,7 +344,7 @@ class Parker:
             r = self._session("restore", st.path(fid))
         except Exception as e:  # noqa: BLE001
             st.counters["restore_fail"] += 1
-            self.log(f"[strata] park: restore failed ({type(e).__name__}: {e}); dropping the file, reading normally")
+            self.log(f"[server] park: restore failed ({type(e).__name__}: {e}); dropping the file, reading normally")
             st.drop(fid)
             self.held = None
             self.held_version += 1
@@ -359,7 +359,7 @@ class Parker:
         self.held = {"ids": list(ids[:shared]), "space": space, "epoch": self._epoch(),
                      "file": None if prefix else fid, "saved_len": int(r.get("tokens", 0)), "images": False}
         self.held_version += 1
-        self.log(f"[strata] park: restored {int(r.get('tokens', 0))} tokens ({e.get('kind')}) in "
+        self.log(f"[server] park: restored {int(r.get('tokens', 0))} tokens ({e.get('kind')}) in "
                  f"{float(r.get('ms', 0)):.0f} ms")
         return True
 
@@ -369,7 +369,7 @@ class Parker:
             if not self.svc.loaded():
                 self.svc.ensure_loaded()
         except Exception as e:  # noqa: BLE001
-            self.log(f"[strata] park: the engine did not start again ({e})")
+            self.log(f"[server] park: the engine did not start again ({e})")
 
     # ---- matching ----
     def _best_file(self, ids, space: str, blocks: list[str] | None = None):
@@ -462,7 +462,7 @@ class Parker:
         except TypeError:
             return                                      # an engine without prefill_only (tests' mocks)
         except Exception as e:  # noqa: BLE001
-            self.log(f"[strata] park: reading the shared opening failed ({e}); continuing")
+            self.log(f"[server] park: reading the shared opening failed ({e}); continuing")
             self._after_failure()
             return
         self.held = {"ids": list(ids[:cut]), "space": space, "epoch": self._epoch(), "file": None,
@@ -528,7 +528,7 @@ class Parker:
                         with self.lock:
                             self.store.enforce(protect={self.held["file"]} if self.held and self.held["file"] else ())
                 except Exception as e:  # noqa: BLE001 - never take the server down
-                    self.log(f"[strata] park: background step failed ({e})")
+                    self.log(f"[server] park: background step failed ({e})")
         self.thread = threading.Thread(target=loop, name="park", daemon=True)
         self.thread.start()
 

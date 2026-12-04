@@ -590,7 +590,7 @@ class Searx:
                     subprocess.Popen([str(c) for c in cmd], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL, creationflags=flags, close_fds=True)
                     self.started_at, self.last_error = time.time(), None
-                    print(f"[strata] starting SearXNG for web search: {' '.join(map(str, cmd))}", flush=True)
+                    print(f"[server] starting SearXNG for web search: {' '.join(map(str, cmd))}", flush=True)
                 except OSError as e:
                     self.last_error = f"the searxng_start command failed: {e}"
             return self.status()

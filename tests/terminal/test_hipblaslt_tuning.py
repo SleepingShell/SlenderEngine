@@ -177,7 +177,7 @@ class Apply(TempDir):
         self.assertEqual(out["env"]["STRATA_RESIDENT_PIN"], "0")
         self.assertNotIn(ht.ENGINE_VAR, cfg["env"])        # the caller's config is untouched
         self.assertEqual(len(lines), 1)
-        self.assertTrue(lines[0].startswith("[strata] hipBLASLt tuning table"))
+        self.assertTrue(lines[0].startswith("[server] hipBLASLt tuning table"))
 
     def test_apply_with_a_mismatch_leaves_the_config_alone_and_warns(self):
         pkg = fake_package(self.root, version=100200)

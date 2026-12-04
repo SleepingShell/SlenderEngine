@@ -535,7 +535,7 @@ class TwoTurns(unittest.TestCase):
     ends at its stop token does (`gen.close()`).  A STOP that arrives between two requests used to stay set in the
     engine (src/runtime/serve.cpp had no reset; the hand-written loop it replaced cleared it as "stale"), so Turn 2
     ended at its FIRST token as `finish "cancel"`.  The server read `cancel` as a client that had gone away, put the
-    one token out as `finish_reason "length"`, and logged "[strata] the reply reached max tokens while still thinking,
+    one token out as `finish_reason "length"`, and logged "[server] the reply reached max tokens while still thinking,
     so it has no answer".
 
     These tests are the server's half: both turns of the conversation must reach the engine whole and come back

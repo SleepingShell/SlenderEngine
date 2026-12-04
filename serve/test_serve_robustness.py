@@ -252,7 +252,7 @@ class BlockedConsole(unittest.TestCase):
 
         def spam():
             for i in range(20000):
-                w.write(f"[strata] progress line {i} " + "x" * 40 + "\n")
+                w.write(f"[server] progress line {i} " + "x" * 40 + "\n")
                 w.flush()
             done.set()
         threading.Thread(target=spam, daemon=True).start()
@@ -267,7 +267,7 @@ class BlockedConsole(unittest.TestCase):
 
         def spam():
             for i in range(20000):
-                print(f"[strata] progress line {i} " + "x" * 40, file=out, flush=True)
+                print(f"[server] progress line {i} " + "x" * 40, file=out, flush=True)
             done.set()
         threading.Thread(target=spam, daemon=True).start()
         self.assertTrue(done.wait(5.0), "printing into a console nobody reads must not block")
@@ -280,7 +280,7 @@ class BlockedConsole(unittest.TestCase):
             data += os.read(r, 65536)
         text = data.decode()
         self.assertIn("progress line 19999 ", text)
-        seen = [int(l.split()[3]) for l in text.splitlines() if l.startswith("[strata] progress line")]
+        seen = [int(l.split()[3]) for l in text.splitlines() if l.startswith("[server] progress line")]
         self.assertEqual(seen, sorted(seen), "order is kept")
         out.close(1.0)
 

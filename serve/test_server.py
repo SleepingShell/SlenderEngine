@@ -2859,7 +2859,7 @@ class StartCrashReported(unittest.TestCase):
         from serve.server import transient_start_failure
         d = tempfile.mkdtemp()
         p = Path(d) / "engine.log"
-        p.write_text("[strata] 2026-10-13 17:49:15 engine started: /x/strata --serve\n", encoding="utf-8")
+        p.write_text("[server] 2026-10-13 17:49:15 engine started: /x/strata --serve\n", encoding="utf-8")
         self.assertTrue(transient_start_failure(str(p), 0, 3.0, 0))         # a silent plain exit: the old retry
         self.assertTrue(transient_start_failure(str(p), 0, 3.0, -6))        # SIGABRT (ROCm teardown)
         self.assertFalse(transient_start_failure(str(p), 0, 3.0, 1))        # the engine's own error exit
@@ -2869,7 +2869,7 @@ class StartCrashReported(unittest.TestCase):
             for sig in (signal.SIGILL, signal.SIGSEGV, signal.SIGBUS, signal.SIGKILL):
                 self.assertFalse(transient_start_failure(str(p), 0, 3.0, -int(sig)), sig)
         # the runtime's own words keep it a retry whatever the status
-        p.write_text("[strata] x engine started\nterminate called after throwing an instance of "
+        p.write_text("[server] x engine started\nterminate called after throwing an instance of "
                      "'rocr::AMD::hsa_exception'\n", encoding="utf-8")
         self.assertTrue(transient_start_failure(str(p), 0, 3.0, -6))
 

@@ -1,0 +1,12 @@
+{
+  "//": "SlenderEngine starter config. Copy to config.json, point 'model' to your GGUF file or safetensors folder, and run: slenderengine --config config.json",
+  "//note": "Every key is a CLI flag without leading '--'. Keys starting with '//' or '_' are comments. Any flag passed on the command line overrides this file.",
+
+  "model": "models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+  "max-context": 32768,
+  "kv": "q8_0",
+  "drafter": "auto",
+  "vram-budget": "auto",
+  "serve": true,
+  "gpu": "0"
+}

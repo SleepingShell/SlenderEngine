@@ -154,7 +154,7 @@ std::vector<std::string> merge_config_argv(int argc, char** argv, const std::str
     // own - so the command line is the later wins.  Getting this order wrong puts a flag where the program name goes
     // and the first real argument reads as unknown; that is what this comment is here to stop.
     std::vector<std::string> merged;
-    merged.emplace_back(argc > 0 ? argv[0] : "strata");
+    merged.emplace_back(argc > 0 ? argv[0] : "slenderengine");
     if (!config_path.empty()) {
         std::vector<std::string> args;
         if (!load_config(config_path, args, err)) {
@@ -281,14 +281,14 @@ int parse_engine_args(int argc, char** argv, EngineOpts& o) {
             if (val) ++i;
         } else {
             std::fprintf(stderr,
-                         "usage: strata --model <gguf-or-dir> [--config strata.json] [--max-context 32768] [--kv q8_0]\n"
-                         "              [--sparse-kv] [--sparse-topk 16384] [--drafter auto|none|path] [--vram-budget auto|GiB]\n"
-                         "              [--chunk 512] [--no-graph] [--families]\n"
-                         "              (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N --bench-tg N)\n");
+                         "usage: slenderengine --model <gguf-or-dir> [--config config.json] [--max-context 32768] [--kv q8_0]\n"
+                         "                     [--sparse-kv] [--sparse-topk 16384] [--drafter auto|none|path] [--vram-budget auto|GiB]\n"
+                         "                     [--chunk 512] [--no-graph] [--families]\n"
+                         "                     (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N --bench-tg N)\n");
             return 2;
         }
     }
-    if (o.model.empty()) { std::fprintf(stderr, "strata-q36: --model is required\n"); return 2; }
+    if (o.model.empty()) { std::fprintf(stderr, "slenderengine: --model is required\n"); return 2; }
     return 0;
 }
 

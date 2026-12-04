@@ -364,7 +364,7 @@ def serve_case(rig: Rig, name: str, action, *, graceful: bool | None, vram: bool
                      vram_during=during)
         out["seconds"] = round(time.monotonic() - t0, 1)
         text = (rig.root / "serve.log").read_text(errors="replace") if (rig.root / "serve.log").exists() else ""
-        out["stopped"] = "[strata] stopped" in text
+        out["stopped"] = "[server] stopped" in text
         if graceful is True and not out["stopped"]:
             out["problems"].append("the server did not print its clean-stop line"); out["ok"] = False
         return out

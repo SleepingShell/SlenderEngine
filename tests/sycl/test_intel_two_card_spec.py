@@ -173,7 +173,7 @@ def test_the_real_base_function_runs_under_the_wrapper_without_a_model(monkeypat
         quiet = S.engine_args(cfg, "/x/strata-engine", announce=False)
         quiet_out = capsys.readouterr().out
     assert spec_of(started) == "2" and spec_of(quiet) == "2"
-    assert "[strata]" in out and quiet_out == ""
+    assert "[server]" in out and quiet_out == ""
 
 
 def test_server_wrapper_applies_the_rule_at_start(monkeypatch):

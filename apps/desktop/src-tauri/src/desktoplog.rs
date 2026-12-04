@@ -143,7 +143,7 @@ impl Log {
 
 /// Print what the shell says (terminal and log).
 pub fn say(log: &Log, text: &str) {
-    eprintln!("[strata] {text}");
+    eprintln!("[server] {text}");
     log.line("shell", text);
 }
 
@@ -466,13 +466,13 @@ fn show_error(text: &str) {
 
 #[cfg(not(windows))]
 fn show_error(text: &str) {
-    eprintln!("[strata] {text}");
+    eprintln!("[server] {text}");
 }
 
 /// Record a failed start (run log and crash file) and tell the person. Runs inside the panic hook as well, so it cannot panic.
 fn report_failure(detail: &str) {
     let Some(run) = RUN.get() else {
-        eprintln!("[strata] {detail}");
+        eprintln!("[server] {detail}");
         return;
     };
     run.log.line("shell", &format!("START FAILED: {detail}"));

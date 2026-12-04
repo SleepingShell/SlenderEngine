@@ -992,7 +992,7 @@ const server = http.createServer(async (req, res) => {
     }
     return await staticFile(req, res, path);
   } catch (err) {
-    console.error('[strata]', err);
+    console.error('[server]', err);
     if (res.headersSent) { res.end(); return; }   // a stream already began: it ends here (a second writeHead would throw out of this handler and end the process)
     error(res, 500, err.message ?? 'Internal error');
   }
@@ -2348,9 +2348,9 @@ async function staticFile(req, res, path) {
 /* ------------------------------------------------------------------ start --- */
 
 server.on('error', error => {
-  if (server.listening) { console.error(`[strata] ${error.message}`); return; }
+  if (server.listening) { console.error(`[server] ${error.message}`); return; }
   // a taken or Windows-reserved port: one plain sentence instead of a stack trace
-  console.error(`[strata] ${listenProblem(error, PORT, HOST)}`);
+  console.error(`[server] ${listenProblem(error, PORT, HOST)}`);
   process.exit(1);
 });
 server.listen(PORT, HOST, () => {

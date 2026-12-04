@@ -184,7 +184,7 @@ fn contain_app() -> bool {
                 return true;
             }
         }
-        eprintln!("[strata] could not put the app in a job object; engines are stopped by the host and their owners instead");
+        eprintln!("[server] could not put the app in a job object; engines are stopped by the host and their owners instead");
         false
     }
     #[cfg(not(windows))]
@@ -829,7 +829,7 @@ fn write_self_test_report(path: &str, steps: Vec<(String, bool, String)>, error:
     });
     let text = serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into());
     if let Err(e) = std::fs::write(path, &text) {
-        eprintln!("[strata] could not write the self-test report to {path}: {e}");
+        eprintln!("[server] could not write the self-test report to {path}: {e}");
     }
     println!("{text}");
     if ok {
@@ -1210,8 +1210,8 @@ fn hand_over_drop(window: tauri::WebviewWindow, port: u16, token: String, paths:
         );
         let files = match answer {
             Ok((status, text)) if status.contains(" 200") => serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v.get("files").cloned()),
-            Ok((status, _)) => { eprintln!("[strata] the host did not take the dropped files: {status}"); None }
-            Err(e) => { eprintln!("[strata] the dropped files could not be handed to the host: {e}"); None }
+            Ok((status, _)) => { eprintln!("[server] the host did not take the dropped files: {status}"); None }
+            Err(e) => { eprintln!("[server] the dropped files could not be handed to the host: {e}"); None }
         };
         let json = files.map(|f| f.to_string()).unwrap_or_else(|| "[]".to_string());
         let _ = window.eval(&drop_script(&json));
@@ -1227,7 +1227,7 @@ fn run_window_process() -> ! {
     let token = std::env::var("STRATA_SHUTDOWN_TOKEN").unwrap_or_default();
     // A way to prove the safety net on a computer where the window works (tests only): this process dies the way a WebKit crash does.
     if std::env::var_os("STRATA_WINDOW_TEST_CRASH").is_some() {
-        eprintln!("[strata] STRATA_WINDOW_TEST_CRASH is set: the window process aborts on purpose.");
+        eprintln!("[server] STRATA_WINDOW_TEST_CRASH is set: the window process aborts on purpose.");
         std::process::abort();
     }
     // WebKitGTK aborts while it draws a COLRv1 colour emoji font (fontguard.rs, #4533): this process is told to leave that font out. Only this
@@ -1269,7 +1269,7 @@ fn run_window_process() -> ! {
                     &[("x-strata-shutdown", token.as_str()), ("content-type", "application/json")],
                     Some(&body),
                 ) {
-                    eprintln!("[strata] the app updater could not be registered with the host: {e}");
+                    eprintln!("[server] the app updater could not be registered with the host: {e}");
                 }
             }
             open_window(app, port, &token)

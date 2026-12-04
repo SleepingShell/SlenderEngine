@@ -83,7 +83,7 @@ export function pickModelsDirectory({ saved, home, preferred, fixedByEnv = false
 const MODELS_PICK = pickModelsDirectory({ saved: state.modelsDir, home: HOME, preferred: DEFAULT_MODELS_DIRECTORY, fixedByEnv: !!process.env.STRATA_MODELS_DIR });
 /** Plain words for the person when the usual model folder could not be used (empty otherwise). */
 export const MODELS_DIR_NOTICE = MODELS_PICK.notice;
-if (MODELS_DIR_NOTICE) console.warn(`[strata] ${MODELS_DIR_NOTICE}`);
+if (MODELS_DIR_NOTICE) console.warn(`[server] ${MODELS_DIR_NOTICE}`);
 export let MODELS_DIR = MODELS_PICK.directory;
 
 /** Native setup writes weights to data_dir/models. Keep its data root one level up. */
@@ -147,7 +147,7 @@ export function save() {
   try {
     writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
   } catch (err) {
-    console.error('[strata] could not persist state:', err.message);
+    console.error('[server] could not persist state:', err.message);
   }
 }
 

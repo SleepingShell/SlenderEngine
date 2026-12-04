@@ -118,7 +118,7 @@ pub fn write_session(s: &Session) {
         Ok(mut f) => {
             let _ = f.write_all(text.as_bytes());
         }
-        Err(e) => eprintln!("[strata] could not write {}: {e}", path.display()),
+        Err(e) => eprintln!("[server] could not write {}: {e}", path.display()),
     }
 }
 
@@ -185,10 +185,10 @@ pub fn switch_host_to_browser(port: u16, token: &str, reason: &str, notice: &str
     match host_post(port, token, "/api/control/ui", &body) {
         Ok(answer) => {
             if !opened(&answer) {
-                eprintln!("[strata] {}", open_by_hand_line(port));
+                eprintln!("[server] {}", open_by_hand_line(port));
             }
         }
-        Err(e) => eprintln!("[strata] could not tell the host to open your browser ({e}). Open http://127.0.0.1:{port}/ in your browser."),
+        Err(e) => eprintln!("[server] could not tell the host to open your browser ({e}). Open http://127.0.0.1:{port}/ in your browser."),
     }
 }
 
@@ -196,7 +196,7 @@ pub fn switch_host_to_browser(port: u16, token: &str, reason: &str, notice: &str
 fn open_page_only(port: u16, token: &str) {
     match host_post(port, token, "/api/control/ui", &serde_json::json!({ "open": true })) {
         Ok(answer) if opened(&answer) => {}
-        _ => eprintln!("[strata] {}", open_by_hand_line(port)),
+        _ => eprintln!("[server] {}", open_by_hand_line(port)),
     }
 }
 
@@ -248,7 +248,7 @@ pub fn quit_running() -> i32 {
     match host_post(s.port, &s.token, "/api/control/shutdown", &serde_json::json!({})) {
         Ok(_) => {}
         Err(e) => {
-            eprintln!("[strata] could not ask Strata to stop ({e}).");
+            eprintln!("[server] could not ask Strata to stop ({e}).");
             return 1;
         }
     }
@@ -260,7 +260,7 @@ pub fn quit_running() -> i32 {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    eprintln!("[strata] Strata is still stopping its engine. Try again in a moment.");
+    eprintln!("[server] Strata is still stopping its engine. Try again in a moment.");
     1
 }
 
@@ -275,12 +275,12 @@ fn join_running(s: &Session, browser: bool) -> i32 {
     match spawn_window(s.port, &s.token).and_then(|mut c| c.wait()) {
         Ok(status) if status.success() => 0,
         Ok(status) => {
-            eprintln!("[strata] The app window stopped ({}). Opening Strata in your browser.", describe_exit(&status));
+            eprintln!("[server] The app window stopped ({}). Opening Strata in your browser.", describe_exit(&status));
             open_page_only(s.port, &s.token);
             0
         }
         Err(e) => {
-            eprintln!("[strata] could not start the app window ({e}). Opening Strata in your browser.");
+            eprintln!("[server] could not start the app window ({e}). Opening Strata in your browser.");
             open_page_only(s.port, &s.token);
             0
         }
@@ -326,7 +326,7 @@ pub fn run(opts: &Options) -> i32 {
                 0
             }
             Err(e) => {
-                eprintln!("[strata] could not save the logs: {e}");
+                eprintln!("[server] could not save the logs: {e}");
                 1
             }
         };

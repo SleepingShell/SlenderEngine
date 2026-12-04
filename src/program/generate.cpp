@@ -3420,7 +3420,7 @@ static void apply_fork_defaults(int argc, char** argv) {
     (void) argc;
     (void) argv;
 #endif
-    std::fprintf(stderr, "strata: fork defaults%s%s (STRATA_FORK_DEFAULTS=0 keeps upstream's; a variable set by hand wins)\n",
+    std::fprintf(stderr, "slenderengine: defaults%s%s (STRATA_FORK_DEFAULTS=0 restores legacy defaults; env vars override)\n",
                  applied.empty() ? ": all set by hand" : ": ", applied.c_str());
 }
 
@@ -3465,7 +3465,7 @@ int main(int argc, char** argv) {
     // `strata --version` / `-V` (also `strata generate --version`): the version and nothing else, before any GPU is touched
     for (int i = 1; i < argc && i < 3; ++i) {
         if (std::strcmp(argv[i], "--version") == 0 || std::strcmp(argv[i], "-V") == 0) {
-            std::printf("strata %s\n", STRATA_VERSION);
+            std::printf("slenderengine %s\n", STRATA_VERSION);
             return 0;
         }
         // `strata --families`: the GGUF architectures this build runs (setup asks before it installs one)
@@ -3543,7 +3543,7 @@ int main(int argc, char** argv) {
             std::string err;
             dispatch = strata::runtime::merge_config_argv(argc, argv, cfg, err);
             if (dispatch.empty()) {
-                std::fprintf(stderr, "strata: %s\n", err.c_str());
+                std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
                 return 2;
             }
             dispatch_argv.reserve(dispatch.size());
@@ -3574,7 +3574,7 @@ int main(int argc, char** argv) {
                             (arch != nullptr && strata::runtime::find_backend(arch->s) != nullptr);
                 } catch (const std::exception& e) {
                     if (std::strcmp(model_flag, "--model") == 0) {
-                        std::fprintf(stderr, "strata: cannot open model \"%s\": %s\n", model_val, e.what());
+                        std::fprintf(stderr, "slenderengine: cannot open model \"%s\": %s\n", model_val, e.what());
                         return 2;
                     }
                 }

@@ -85,7 +85,7 @@ def jsonschema_modules():
                 _jsonschema = (validators, SchemaError, Registry, NoSuchResource)
             except ImportError:
                 _jsonschema = False
-                print('[strata] response_format json_schema: the Python package jsonschema is not installed, so '
+                print('[server] response_format json_schema: the Python package jsonschema is not installed, so '
                       'answers are only checked to be one JSON object (python -m pip install "jsonschema>=4.23,<5")',
                       flush=True)
         return _jsonschema or None
@@ -258,7 +258,7 @@ def validated_json(text, validator, finish):
                 value = json.loads(repair_latex_escapes(extract_json(text)), object_pairs_hook=pairs,
                                    parse_constant=constant)
                 canonical = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-                print("[strata] structured output: repaired backslashes that were not valid JSON escapes", flush=True)
+                print("[server] structured output: repaired backslashes that were not valid JSON escapes", flush=True)
             except (ValueError, TypeError):
                 value = None
         if value is None:
