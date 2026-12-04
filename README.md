@@ -4,7 +4,7 @@
 
 SlenderEngine runs large open-weight AI models directly on your own PC — no cloud subscription, no workstation required. It loads standard GGUF and `safetensors` files directly without modifying your weights, and gives you real speed without quietly hurting answer quality.
 
-[Supported Models](#supported-models) · [Quick Start](#quick-start) · [Speed & Benchmarks](#speed--benchmarks) · [Setup & Config](#setup--config) · [Commands](#commands) · [Troubleshooting](#troubleshooting)
+[Supported Models](#supported-models) · [Quick Start](#quick-start) · [Speed & Benchmarks](#speed--benchmarks) · [Answer Quality](#answer-quality) · [Configuration & CLI](#configuration--cli) · [Troubleshooting](#troubleshooting)
 
 ---
 
@@ -24,30 +24,62 @@ One program (`slenderengine`) runs all five models — point it at a model file 
 
 ## Quick Start
 
-Requires an **NVIDIA GPU (8–16 GB)** and [Git](https://git-scm.com/downloads). Run the interactive setup wizard — it detects your GPU and RAM, lets you pick any model above, builds the engine if needed, and creates a ready-to-run launcher for you:
+Requires an **NVIDIA GPU (8–16 GB)** and [Git](https://git-scm.com/downloads). Run the interactive setup wizard — it detects your GPU and RAM, lets you pick any model above, builds the engine if needed, and creates a ready-to-run launcher:
 
 ```powershell
-# 1. Download SlenderEngine
 git clone --branch refactor/mm-runtime https://github.com/rafid-dev/SlenderEngine.git
 cd SlenderEngine
 
-# 2. Run setup (pick your model from the menu)
-.\SETUP.bat                     # Windows
+.\SETUP.bat                      # Windows
 # python3 tools/slender_setup.py  # Linux
 ```
 
-When setup finishes, run the launcher it created (for example `.\run-qwen36-fast.bat` or `./run-inkling2.sh`) and open **[http://127.0.0.1:8080](http://127.0.0.1:8080)** in your browser to start chatting.
+Run the launcher setup created (for example `.\run-qwen36-fast.bat` or `./run-inkling2.sh`) and open **[http://127.0.0.1:8080](http://127.0.0.1:8080)** in your browser to start chatting.
 
-*(Prefer to build and run manually? See [Setup & Config](#setup--config) below.)*
+**Picking settings for your GPU:**
+- **16 GB GPU** (RTX 5060 Ti, 4080, etc.): Leave `--vram-budget auto` — Inkling-2-Mini and MiniCPM5-15B fit completely in VRAM.
+- **12 GB GPU** (RTX 4070 Ti, 4070, 3060 12 GB): Leave `--vram-budget auto` (or `9.0` for Inkling-2-Mini so Windows stays smooth) with `--kv q8_0`.
+- **8–10 GB GPU** (RTX 4060, 3080 10 GB, etc.): Use `--vram-budget 7.0` (10 GB) or `5.0` (8 GB) with `--kv q8_0` and `4K–32K` context.
+
+<details>
+<summary><strong>Manual build from source (CMake presets for Windows & Linux)</strong></summary>
+
+<br>
+
+Requires **CMake 3.24+**, **Ninja**, **CUDA Toolkit** (13.0+ for RTX 50 cards), and a C++ compiler (Visual Studio 2022 Build Tools on Windows, GCC/Clang on Linux).
+
+| Preset | OS | GPU |
+|---|---|---|
+| `win-sm89` | Windows | RTX 40 series (open **x64 Native Tools Command Prompt for VS 2022** first) |
+| `linux-sm120` | Linux | RTX 50 series |
+| `multi-arch` | Windows / Linux | Builds one binary for both RTX 40 and RTX 50 cards |
+
+```bash
+# Windows (inside "x64 Native Tools Command Prompt for VS 2022")
+cmake --preset win-sm89 && cmake --build --preset win-sm89
+
+# Linux (RTX 50 series)
+cmake --preset linux-sm120 && cmake --build --preset linux-sm120
+```
+
+The compiled binary is at `build/<preset-name>/slenderengine`. For older NVIDIA cards (e.g. RTX 30 series, arch `86`):
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86
+cmake --build build
+```
+
+</details>
 
 ---
 
 ## Speed & Benchmarks
 
-All numbers below were **measured on real consumer PCs** (no estimates). *Higher `tok/s` (tokens per second) means faster reading and writing — ~15–20 tok/s is already faster than most people read.* Click any model to expand its full results.
+All numbers below were **measured on real consumer PCs** (no estimates). *Higher `tok/s` (tokens per second) means faster reading and writing — ~15–20 tok/s is already faster than most people read.* Click any model to expand its full table.
 
 <details>
-<summary><strong>⚡ Inkling-2-Mini — RTX 5060 Ti 16 GB & 8 / 10 / 12 GB GPUs (up to 156.9 tok/s · 5,513 tok/s prompt read)</strong></summary>
+<summary><strong>Inkling-2-Mini</strong> — RTX 5060 Ti 16 GB & 8 / 10 / 12 GB GPUs (up to 156.9 tok/s · 5,513 tok/s prompt read)</summary>
 
 <br>
 
@@ -76,7 +108,7 @@ Tested on an **RTX 5060 Ti 16 GB (Linux)** using native NVFP4 weights:
 </details>
 
 <details>
-<summary><strong>⚡ MiniCPM5-15B-A2.5B — RTX 5060 Ti 16 GB (up to 145.7 tok/s · 7,351 tok/s prompt read)</strong></summary>
+<summary><strong>MiniCPM5-15B-A2.5B</strong> — RTX 5060 Ti 16 GB (up to 145.7 tok/s · 7,351 tok/s prompt read)</summary>
 
 <br>
 
@@ -93,7 +125,7 @@ Tested on an **RTX 5060 Ti 16 GB (Linux)** using full `Q8_0` weights (no extra c
 </details>
 
 <details>
-<summary><strong>⚡ Qwen3.6-35B-A3B (262K Context) — RTX 4070 Ti 12 GB (134 tok/s · ~4,500 tok/s 50K read)</strong></summary>
+<summary><strong>Qwen3.6-35B-A3B (262K Context)</strong> — RTX 4070 Ti 12 GB (134 tok/s · ~4,500 tok/s 50K read)</summary>
 
 <br>
 
@@ -110,7 +142,7 @@ Tested on **Windows 11 (RTX 4070 Ti 12 GB, i7-14700KF, 32 GB DDR5)** with thinki
 </details>
 
 <details>
-<summary><strong>⚡ Gemma 4 26B-A4B (64K Context) — RTX 4070 Ti 12 GB (25.2 tok/s · rounding-level loss)</strong></summary>
+<summary><strong>Gemma 4 26B-A4B (64K Context)</strong> — RTX 4070 Ti 12 GB (25.2 tok/s · rounding-level loss)</summary>
 
 <br>
 
@@ -129,7 +161,7 @@ Tested on **Windows 11 (RTX 4070 Ti 12 GB)** with `q8_0` conversation memory (al
 </details>
 
 <details>
-<summary><strong>⚡ Qwen3.8-Flash-Next (262K Context, SSD-Streamed) — RTX 4070 Ti 12 GB (43–44 tok/s · 2,864 tok/s 50K read)</strong></summary>
+<summary><strong>Qwen3.8-Flash-Next (262K Context, SSD-Streamed)</strong> — RTX 4070 Ti 12 GB (43–44 tok/s · 2,864 tok/s 50K read)</summary>
 
 <br>
 
@@ -147,45 +179,30 @@ Tested on **Windows 11 (RTX 4070 Ti 12 GB, 32 GB DDR5)** with a 10 GiB RAM cache
 
 ---
 
-## Setup & Config
+## Answer Quality
+
+- **Bit-exact by default:** Draft speedups are checked token-for-token so every accepted token is bit-for-bit identical to running without them.
+- **Rounding-level loss only when verified:** Where fast math changes floating-point addition order (such as fast prompt reading or `q8_0` memory compression), we verify it stays at rounding-level loss with no noticeable accuracy drop. Read [docs/fork/QUALITY.md](docs/fork/QUALITY.md) for the full technical details.
+- **No sneaky shortcuts:** Options that noticeably change answers (like Gemma 4's `--fast` mode) are kept **off by default** and clearly labeled.
+
+---
+
+## Configuration & CLI
+
+Save your preferred settings in a JSON file (see [`examples/config.example.json`](examples/config.example.json)) and run:
+
+```bash
+slenderengine --config config.json
+```
+
+Any flag passed on the command line overrides `config.json`, and typos in setting names are caught and reported immediately.
 
 <details>
-<summary><strong>🛠️ Manual Build from Source (Windows & Linux)</strong></summary>
+<summary><strong>Full CLI flags, <code>config.json</code> example & per-model launch commands</strong></summary>
 
 <br>
 
-If you prefer building yourself instead of using `SETUP.bat` / `tools/slender_setup.py`, you need **CMake 3.24+**, **Ninja**, **CUDA Toolkit** (13.0+ for RTX 50 cards), and a C++ compiler (Visual Studio 2022 Build Tools on Windows, GCC/Clang on Linux).
-
-| Preset | OS | GPU |
-|---|---|---|
-| `win-sm89` | Windows | RTX 40 series (open **x64 Native Tools Command Prompt for VS 2022** first) |
-| `linux-sm120` | Linux | RTX 50 series |
-| `multi-arch` | Windows / Linux | Builds one binary that works on both RTX 40 and RTX 50 cards |
-
-```bash
-# Windows (inside "x64 Native Tools Command Prompt for VS 2022")
-cmake --preset win-sm89 && cmake --build --preset win-sm89
-
-# Linux (RTX 50 series)
-cmake --preset linux-sm120 && cmake --build --preset linux-sm120
-```
-
-Your compiled program is placed at `build/<preset-name>/slenderengine`. For older NVIDIA cards (e.g. RTX 30 series, arch `86`):
-
-```bash
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86
-cmake --build build
-```
-
-</details>
-
-<details>
-<summary><strong>⚙️ Saving Settings in <code>config.json</code></strong></summary>
-
-<br>
-
-Copy [`examples/config.example.json`](examples/config.example.json) to `config.json` and point `"model"` to your file or folder:
+### Example `config.json`
 
 ```json
 {
@@ -200,36 +217,7 @@ Copy [`examples/config.example.json`](examples/config.example.json) to `config.j
 }
 ```
 
-Then run:
-
-```bash
-slenderengine --config config.json
-```
-
-- Any flag passed on the command line overrides `config.json` (for example: `slenderengine --config config.json --max-context 262144`).
-- Typos in setting names are caught and reported immediately instead of silently ignored.
-
-</details>
-
-<details>
-<summary><strong>🎮 Recommended Settings by GPU Size (8 GB / 10 GB / 12 GB / 16 GB)</strong></summary>
-
-<br>
-
-- **16 GB GPU (RTX 5060 Ti, 4080, etc.):** Leave `"vram-budget": "auto"` — Inkling-2-Mini and MiniCPM5-15B fit completely in VRAM.
-- **12 GB GPU (RTX 4070 Ti, 4070, 3060 12 GB):** Leave `"vram-budget": "auto"` (or `--vram-budget 9.0` for Inkling-2-Mini so Windows stays responsive). Keep `"kv": "q8_0"` and close heavy apps when using 262K context on 32 GB RAM.
-- **8–10 GB GPU (RTX 4060, 3080 10 GB, etc.):** Use `--vram-budget 7.0` (10 GB) or `--vram-budget 5.0` (8 GB), `"kv": "q8_0"`, and start with `--max-context 4096` to `32768`.
-
-</details>
-
----
-
-## Commands
-
-<details>
-<summary><strong>💻 Common Flags & Per-Model Launch Examples</strong></summary>
-
-<br>
+### Common Flags
 
 | Flag | What it does |
 |---|---|
@@ -243,6 +231,8 @@ slenderengine --config config.json
 | `--vram-budget <auto\|GiB>` | Limit GPU memory used by the model (`auto` sizes safely for your card) |
 | `--bench-pp <N> --bench-tg <N>` | Run a quick speed test without starting the web server |
 | `--families` / `--version` | Show supported models / engine version |
+
+### Per-Model Examples
 
 ```bash
 # Qwen3.6-35B-A3B (262K context on 12 GB GPU + 32 GB RAM)
@@ -263,25 +253,9 @@ slenderengine --model models/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf --bench-pp 8 --be
 
 </details>
 
-<details>
-<summary><strong>✅ How We Protect Answer Quality</strong></summary>
-
-<br>
-
-- **Bit-exact by default:** Draft speedups are checked token-for-token so every accepted token is bit-for-bit identical to running without them.
-- **Rounding-level loss only when verified:** Where fast math changes floating-point addition order (such as fast prompt reading or `q8_0` memory compression), we verify it stays at rounding-level loss with no noticeable accuracy drop. Read [docs/fork/QUALITY.md](docs/fork/QUALITY.md) for the full technical details.
-- **No sneaky shortcuts:** Options that noticeably change answers (like Gemma 4's `--fast` mode) are kept **off by default** and clearly labeled.
-
-</details>
-
 ---
 
 ## Troubleshooting
-
-<details>
-<summary><strong>❓ Quick Fixes for Common Problems</strong></summary>
-
-<br>
 
 | Problem | Fix |
 |---|---|
@@ -290,8 +264,6 @@ slenderengine --model models/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf --bench-pp 8 --be
 | Model not recognized | Run `slenderengine --families` to check which models are included in your build. |
 | Port `8080` is already in use | Add `--port 8081` when starting the launcher or `slenderengine`. |
 | PC feels sluggish on 32 GB RAM | Close heavy apps (browsers/games) or lower `--vram-budget` / `--max-context`. |
-
-</details>
 
 ---
 
