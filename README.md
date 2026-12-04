@@ -28,7 +28,7 @@ One program (`slenderengine`) runs all six models — point it at a model file a
 Requires an **NVIDIA GPU (8–16 GB)** and [Git](https://git-scm.com/downloads). Run the interactive setup wizard — it detects your GPU and RAM, lets you pick any model above, builds the engine if needed, and creates a ready-to-run launcher:
 
 ```powershell
-git clone --branch refactor/mm-runtime https://github.com/rafid-dev/SlenderEngine.git
+git clone https://github.com/rafid-dev/SlenderEngine.git
 cd SlenderEngine
 
 .\SETUP.bat                      # Windows
