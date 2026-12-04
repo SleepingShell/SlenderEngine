@@ -1,15 +1,13 @@
 {
-  "//": "strata.example.json - the flat defaults file `strata --config` reads (Track U U1). Copy it, delete the keys you do not want, and pass it with --config. Every key is a command-line flag without its leading dashes; a key the engine does not take is refused by name, so a typo cannot silently do nothing. The command line always wins over this file.",
-  "//usage": "strata --config strata.json --model model.gguf --serve",
+  "//": "strata.example.json - flat defaults file read by `strata --config`. Every key is a CLI flag without leading dashes; unknown keys are refused by name. Command-line flags always override this file.",
+  "//usage": "strata --config examples/strata.example.json --model path/to/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
 
   "model": "models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
-  "max-context": 32768,
+  "max-context": 262144,
   "chunk": 2048,
-  "n": 64,
-
   "kv": "q8_0",
+  "mtp": 2,
   "vram-budget": "auto",
-
   "serve": true,
   "gpu": "0"
 }

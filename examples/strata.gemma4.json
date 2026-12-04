@@ -1,0 +1,12 @@
+{
+  "//": "Gemma 4 26B-A4B UD-Q4_K_M GGUF (Q-STD-clean default: q8_0 KV, per-expert tier, dp4a experts, exact dense GEMV/head).",
+  "//usage": "strata --config examples/strata.gemma4.json --model path/to/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf",
+
+  "model": "models/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf",
+  "max-context": 65536,
+  "kv": "q8_0",
+  "reserve-mib": 1024,
+  "host-cap": 7.5,
+  "serve": true,
+  "gpu": "0"
+}

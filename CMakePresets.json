@@ -11,7 +11,7 @@
       "hidden": true,
       "description": "Shared settings: Ninja, Release, the CUDA targets on, the test suite on.",
       "generator": "Ninja",
-      "binaryDir": "${sourceDir}/../build-refactor",
+      "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "STRATA_ENABLE_CUDA": "ON",
@@ -24,7 +24,6 @@
       "displayName": "Windows, sm_89 (RTX 40 / Ada)",
       "description": "Windows Ninja Release for Ada cards: CMAKE_CUDA_ARCHITECTURES=89. Run it from an x64 Native Tools shell (vcvars64.bat) with CUDA on PATH.",
       "inherits": "base",
-      "binaryDir": "${sourceDir}/../build-refactor",
       "cacheVariables": {
         "CMAKE_CUDA_ARCHITECTURES": "89"
       },
@@ -39,7 +38,6 @@
       "displayName": "Linux, sm_120a (RTX 50 / Blackwell)",
       "description": "Linux Ninja Release for Blackwell cards: CMAKE_CUDA_ARCHITECTURES=120a, which is what the NVFP4 tensor-core path compiles for. Needs CUDA 13.0 or newer.",
       "inherits": "base",
-      "binaryDir": "${sourceDir}/../build-linux-sm120",
       "cacheVariables": {
         "CMAKE_CUDA_ARCHITECTURES": "120a"
       },
@@ -54,7 +52,6 @@
       "displayName": "One engine for Ada and Blackwell (89 + 120a)",
       "description": "Ninja Release with CMAKE_CUDA_ARCHITECTURES=89;120a: one binary that runs on an RTX 40 and an RTX 50 card. Roughly twice the device code and the build time of either single-architecture preset.",
       "inherits": "base",
-      "binaryDir": "${sourceDir}/../build-multi-arch",
       "cacheVariables": {
         "CMAKE_CUDA_ARCHITECTURES": "89;120a"
       }

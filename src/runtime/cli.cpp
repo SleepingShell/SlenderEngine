@@ -66,12 +66,14 @@ std::string number_text(const strata::json::Value& v) { return v.text.empty() ? 
 }  // namespace
 
 std::string flag_value(int argc, char** argv, const char* name, const char* alt) {
-    for (const char* want : {name, alt}) {
-        if (want == nullptr) continue;
-        for (int i = 1; i + 1 < argc; ++i)
-            if (std::strcmp(argv[i], want) == 0) return argv[i + 1];
+    std::string found;
+    for (int i = 1; i + 1 < argc; ++i) {
+        if ((name != nullptr && std::strcmp(argv[i], name) == 0) ||
+            (alt != nullptr && std::strcmp(argv[i], alt) == 0)) {
+            found = argv[i + 1];
+        }
     }
-    return {};
+    return found;
 }
 
 std::string kv_name_for(const std::string& kv) {
@@ -279,9 +281,10 @@ int parse_engine_args(int argc, char** argv, EngineOpts& o) {
             if (val) ++i;
         } else {
             std::fprintf(stderr,
-                         "usage: strata-q36 --model GGUF [--max-context 32768] [--chunk 512] [--no-graph]\n"
-                         "       (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N "
-                         "--bench-tg N)\n");
+                         "usage: strata --model <gguf-or-dir> [--config strata.json] [--max-context 32768] [--kv q8_0]\n"
+                         "              [--sparse-kv] [--sparse-topk 16384] [--drafter auto|none|path] [--vram-budget auto|GiB]\n"
+                         "              [--chunk 512] [--no-graph] [--families]\n"
+                         "              (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N --bench-tg N)\n");
             return 2;
         }
     }
@@ -308,17 +311,19 @@ std::vector<int32_t> parse_ids(const std::string& s) {
 }
 
 int64_t context_from_args(int argc, char** argv, int64_t dflt) {
+    int64_t out = dflt;
     for (int i = 1; i < argc; ++i) {
         if ((std::strcmp(argv[i], "--max-context") == 0 || std::strcmp(argv[i], "--ctx") == 0) && i + 1 < argc)
-            return std::strtoll(argv[i + 1], nullptr, 10);
+            out = std::strtoll(argv[i + 1], nullptr, 10);
     }
-    return dflt;
+    return out;
 }
 
 std::string model_path(int argc, char** argv) {
+    std::string out;
     for (int i = 1; i + 1 < argc; ++i)
-        if (!std::strcmp(argv[i], "--model") || !std::strcmp(argv[i], "--native")) return argv[i + 1];
-    return {};
+        if (!std::strcmp(argv[i], "--model") || !std::strcmp(argv[i], "--native")) out = argv[i + 1];
+    return out;
 }
 
 }  // namespace strata::runtime

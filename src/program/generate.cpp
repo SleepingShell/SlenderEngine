@@ -3551,19 +3551,35 @@ int main(int argc, char** argv) {
         }
         const int d_argc = dispatch_argv.empty() ? argc : (int) dispatch_argv.size();
         char** d_argv = dispatch_argv.empty() ? argv : dispatch_argv.data();
+        const char* model_flag = nullptr;
+        const char* model_val = nullptr;
         for (int i = 1; i + 1 < d_argc; ++i) {
-            if (std::strcmp(d_argv[i], "--native") != 0 && std::strcmp(d_argv[i], "--model") != 0) continue;
+            if (std::strcmp(d_argv[i], "--native") == 0 || std::strcmp(d_argv[i], "--model") == 0) {
+                model_flag = d_argv[i];
+                model_val = d_argv[i + 1];
+            }
+        }
+        if (model_val != nullptr) {
             bool other = false;
-            try {
-                const strata::GgufFile meta(strata::gguf_split_paths(d_argv[i + 1]).front());
-                const strata::MetaValue* arch = meta.get("general.architecture");
-                other = strata::model_family(meta) == strata::ModelFamily::Qwen35Moe ||
-                        (arch != nullptr && strata::runtime::find_backend(arch->s) != nullptr);
-            } catch (const std::exception&) {
-                // not readable here: the normal path below reports it
+            std::error_code ec;
+            const bool is_dir = std::filesystem::is_directory(model_val, ec);
+            if (is_dir && std::filesystem::exists(std::filesystem::path(model_val) / "config.json", ec)) {
+                // Native safetensors checkpoint directory (e.g. Inkling-2-Mini NVFP4): dispatch to the registry runtime.
+                other = true;
+            } else {
+                try {
+                    const strata::GgufFile meta(strata::gguf_split_paths(model_val).front());
+                    const strata::MetaValue* arch = meta.get("general.architecture");
+                    other = strata::model_family(meta) == strata::ModelFamily::Qwen35Moe ||
+                            (arch != nullptr && strata::runtime::find_backend(arch->s) != nullptr);
+                } catch (const std::exception& e) {
+                    if (std::strcmp(model_flag, "--model") == 0) {
+                        std::fprintf(stderr, "strata: cannot open model \"%s\": %s\n", model_val, e.what());
+                        return 2;
+                    }
+                }
             }
             if (other) return strata::qwen35::run(d_argc, d_argv);
-            break;
         }
     }
 #endif
