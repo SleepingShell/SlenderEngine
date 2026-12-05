@@ -39,7 +39,7 @@ Start the launcher it creates (for example `./run-qwen4.sh` or `.\run-qwen36.bat
 
 **Picking settings for your GPU:**
 - **16 GB GPU** (RTX 5060 Ti, 4080, etc.): Leave `--vram-budget auto` — Inkling-2-Mini and MiniCPM5-15B fit completely in VRAM, and Qwen4-35B-A3B holds up to 256K `int8` context in VRAM.
-- **12 GB GPU** (RTX 4070 Ti, 4070, 3060 12 GB): Leave `--vram-budget auto` (or `9.0` for Inkling-2-Mini so Windows stays smooth) with `--kv q8_0` / `--kv int8`. Use [`examples/config.qwen4-12gb-16gb.json`](examples/config.qwen4-12gb-16gb.json) for Qwen4.
+- **12 GB GPU** (RTX 4070 Ti, 4070, 3060 12 GB): Leave `--vram-budget auto` (or `9.0` for Inkling-2-Mini so Windows stays smooth) with `--kv q8_0` / `--kv int8`. Use [`examples/config.qwen4-12gb-16gb.json`](examples/config.qwen4-12gb-16gb.json) for Qwen4 — on Windows it keeps 1,280 MiB of VRAM free for CUDA graphs on its own, so no manual reserve flag is needed.
 - **8–10 GB GPU** (RTX 4060, 3080 10 GB, etc.): Use `--vram-budget 7.0` (10 GB) or `5.0` (8 GB) with `--kv q8_0` and `4K–32K` context, or [`examples/config.qwen4-8gb-128k.json`](examples/config.qwen4-8gb-128k.json) for Qwen4.
 - **2× / 4× Multi-GPU:** Pass `--gpu 0,1` or `--gpu 0,1,2,3` (see [`examples/config.qwen4-2gpu.json`](examples/config.qwen4-2gpu.json) and [`examples/config.qwen4-4gpu.json`](examples/config.qwen4-4gpu.json)). SlenderEngine auto-detects CUDA P2P (including PLX switches) and seamlessly falls back to host-staged transfers on non-P2P motherboards.
 
@@ -124,6 +124,7 @@ Measured on **RTX 5060 Ti 16 GB (`sm_120`, Linux)** with strictly `--kv int8`, f
 
 - **All quantization formats & architectures:** Full fast paths across `Q8_0`, `UD-Q4_K_M`, `IQ4_XS`, `Q2–Q8`, `IQ1–IQ4`, `NVFP4`, and `FP8` on RTX 30 (`sm_86`), RTX 40 (`sm_89`), and RTX 50 (`sm_120`).
 - **1M context with strict `int8` memory:** Up to **256K tokens** fits completely in 16 GB VRAM; full **1M (`1,048,576`)** native context runs cleanly with host-paged KV while keeping ~3,000 VRAM expert slots.
+- **12 GB cards on Windows run at full speed:** Measured on **RTX 4070 Ti 12 GB, i7-14700KF, 32 GB DDR5-6000, Windows 11** (`UD-Q4_K_M`, `--spec 4`, `--kv int8`, 16K context, warmed server, 256 tokens per turn, thinking on): **129.9 → 148.5 tok/s** across four prose turns (expert cache 82–92% hit), and **133.3 tok/s** on a code prompt. Same PC and same test before this update: **107.5 → 131.0 tok/s** — a **+13% to +21%** gain. The gain comes from keeping **1,280 MiB** of VRAM free for CUDA graphs so Windows never pages VRAM to system RAM, stopping a background prefetcher that had nothing left to fetch, and fusing wait/copy work into fewer launches.
 - **Separate Unsloth engram (`engram/*.gguf_file`):** Pass `--ple-gguf path/to/engram.gguf_file` directly — it works even when shard 2 is absent. If you prefer an in-place shard-2 swap, run `python3 tools/stamp_gguf_split.py shard2.gguf --from-shard1 shard1.gguf`.
 - **Dual-SSD striping & ready-to-run presets:** Stripe cold experts across two NVMe drives with `--ssd-stripe DIR1,DIR2`. Start immediately with [`config.qwen4-8gb-128k.json`](examples/config.qwen4-8gb-128k.json), [`config.qwen4-12gb-16gb.json`](examples/config.qwen4-12gb-16gb.json), [`config.qwen4-2gpu.json`](examples/config.qwen4-2gpu.json), or [`config.qwen4-4gpu.json`](examples/config.qwen4-4gpu.json).
 
@@ -141,7 +142,7 @@ Measured on **1× RTX 5060 Ti 16 GB (`sm_120`, Linux)**, `UD-Q4_K_M`, `--kv q8_0
 | Mode | `1K–2K` Decode | `64K` Decode | Prefill (`pp512` / `pp2048` / `pp8192` / `pp16384`) | Free VRAM | Parity / Quality |
 |---|---:|---:|---:|---:|---|
 | Previous baseline | 21.2 tok/s | ~14–16 tok/s | 19.5–23.2 tok/s | 1,107 MiB | Baseline |
-| **Default (CUDA Graphs + FlashDecoding + SLRU + TC Prefill)** | **96.7 tok/s** (88.3 OOD) | **94.0 tok/s** | **3,084–3,260 / 3,021 / 2,822 / 2,593 tok/s** | 1,099–1,103 MiB | **Q-STD PASS** (`top-1 1.000`, 66/66) |
+| **Default (CUDA Graphs + FlashDecoding + SLRU + TC Prefill)** | **96.7 tok/s** (88.3 OOD) | **94.0 tok/s** | **3,084–3,260 / 3,021 / 2,822 / 2,593 tok/s** | 1,099–1,103 MiB | **Bit-exact final output** (`top-1 1.000`, 66/66) |
 | **Default + Q8_0 Assistant MTP (`--mtp`)** | **127.5 tok/s** (`avg_len 3.43`) | **113.9 tok/s** (`avg_len 3.31`) | **3,084–3,260 tok/s** | 1,097–1,099 MiB | **Lossless 65/65 greedy parity** (64/64 bit-exact) |
 | Simulated 12 GB VRAM budget (`--reserve-mib 5120`, PCIe x8) | **51.5 tok/s** plain · **55.7 tok/s** MTP | — | **1,737 tok/s** (`pp2048`) | ≥ 5,167 MiB | Lossless |
 
@@ -171,7 +172,7 @@ Measured on **Windows 11 (RTX 4070 Ti 12 GB, i7-14700KF, 32 GB DDR5)** with thin
 
 <br>
 
-Measured on **RTX 5060 Ti 16 GB (`sm_120`, Linux)** using native NVFP4 `safetensors` (12/12 bit-exact `PASS-EXACT`):
+Measured on **RTX 5060 Ti 16 GB (`sm_120`, Linux)** using native NVFP4 `safetensors` (12/12 bit-exact):
 
 | Task | Prompt Length | Prompt Read | Plain (`--spec 1`) | DSpark (`--spec 8`) | Answer Quality |
 |---|---:|---:|---:|---:|---|
@@ -233,8 +234,8 @@ Measured on **Windows 11 (RTX 4070 Ti 12 GB, 32 GB DDR5)**, `IQ3_S`, `--kv int8`
 
 ## Answer Quality
 
-- **Bit-exact by default (`0-ULP`):** Speculative draft speedups (MTP and DSpark) and overlapped expert streaming are verified token-for-token so every accepted token is bit-identical to plain decoding.
-- **Verified numerical gates:** Where Tensor-Core prompt paths or `int8`/`q8_0` KV compression alter floating-point reduction order, they are gated under [Q-STD](docs/fork/QUALITY.md) (mean KL, worst-1% KL, and zero top-1 flips on confident tokens).
+- **Bit-exact by default:** Speculative draft speedups (MTP and DSpark) and overlapped expert streaming are verified token-for-token so every accepted token is bit-identical to plain decoding.
+- **Verified numerical gates:** Where Tensor-Core prompt paths or `int8`/`q8_0` KV compression alter floating-point reduction order, they are gated by a published quality standard (mean KL, worst-1% KL, and zero top-1 flips on confident tokens) — see [Quality Testing](docs/fork/QUALITY.md).
 - **No silent shortcuts:** Quality-moving options (such as Gemma 4's `--fast` mode) are kept **off by default** and clearly marked.
 
 ---
@@ -369,6 +370,6 @@ slenderengine --model models/MiniCPM5-15B-A2.5B-Q8_0.gguf --drafter auto --spec 
 
 ## Deep-Dive Docs & Credits
 
-- **Technical Docs:** [Architecture & Changes](FORK.md) · [Quality Testing (Q-STD)](docs/fork/QUALITY.md) · [Paged Experts](docs/PAGED_EXPERTS.md) · [Qwen3.6 12 GB Tuning](docs/fork/QWEN36-12GB.md) · [Performance History](docs/fork/PERFORMANCE.md) · [Model Backends](docs/fork/MODEL-BACKENDS.md) · [Web App](docs/WEB_APP.md) · [Manual Build Guide](docs/SOURCE_INSTALL.md)
+- **Technical Docs:** [Architecture & Changes](FORK.md) · [Quality Testing](docs/fork/QUALITY.md) · [Paged Experts](docs/PAGED_EXPERTS.md) · [Qwen3.6 12 GB Tuning](docs/fork/QWEN36-12GB.md) · [Performance History](docs/fork/PERFORMANCE.md) · [Model Backends](docs/fork/MODEL-BACKENDS.md) · [Web App](docs/WEB_APP.md) · [Manual Build Guide](docs/SOURCE_INSTALL.md)
 - **Credits:** SlenderEngine originally forked from [Strata](https://github.com/Niko1221/Strata) by Niko1221 and contributors (`c62d5e3`) and has since grown into an independent multi-model engine. Multi-GPU tensor-parallel split execution (`src/split/`) builds on **sFNX**; GGUF format, quantization definitions, and reference parity follow [llama.cpp](https://github.com/ggml-org/llama.cpp); paged-expert overlap and SLRU cache designs are inspired by [SGLang](https://github.com/sgl-project/sglang) (see [docs/PAGED_EXPERTS.md](docs/PAGED_EXPERTS.md)). Model weights belong to their respective creators (Qwen, Thinking Machines, OpenBMB, Google) and quantizers ([Unsloth](https://huggingface.co/unsloth)).
 - **License:** [MIT](LICENSE) (model weights carry their own licenses).
