@@ -41,9 +41,7 @@
 #include "g4_api.hpp"
 #include "g4_common.hpp"
 #include "g4_fast.hpp"
-#include "g4_gemv_fast.hpp"
 #include "g4_kernels.hpp"
-#include "g4_step.hpp"
 #include "g4_profile.hpp"
 #include "g4_tier.hpp"
 
@@ -61,28 +59,12 @@ void ck(cudaError_t e, const char* what, int line) {
 }
 #define G4CK(x) ck((x), #x, __LINE__)
 
-/// One dense projection in the lane the run chose: the module's exact GEMV, the G1b-3a fast exact-tree Q8_0 GEMV, or
-/// the dp4a one on the q8_1 image of `x`.
+/// One dense projection in the lane the run chose: the module's exact GEMV, or the dp4a one on the q8_1 image of `x`.
 /// `xq` is `x`'s image, quantized once by the caller so a layer's seven projections share one conversion.  `act` /
 /// `act_cap` are the exact lane's own q8 rounding scratch and must be the state's (the GEMV refuses a short one).
-///
-/// G1b-3a: `gemv_fast` hands the fast kernel the SAME q8_1 image `gemv()` builds internally (`act_q8_exact` is the
-/// one-column form of the same `k_act_q8`), so the only thing that differs from `k_gemv` is the launch geometry - and
-/// that keeps the tree, and therefore the output bits, identical.  `--exact` never takes it: E2 asserts the module's
-/// own kernel byte for byte and the oracle lane has to stay the thing that gate is about.
-void proj(bool fast, bool gemv_fast, bool gemv_turbo, const gpu::W& w, const float* x, const void* xq, float* y,
-          float* act, size_t act_cap) {
-    if (fast) {
-        gpu::mmvq(w.type, w.d, xq, y, w.n_in, w.n_out, nullptr);
-        return;
-    }
-    if (gemv_fast && w.type == gpu::T_Q8_0) {
-        gpu::act_q8_exact(x, act, w.n_in);
-        if (gemv_turbo) gpu::gemv_q8_0_fp32act_turbo(w.d, act, y, w.n_in, w.n_out, nullptr);
-        else gpu::gemv_q8_0_fp32act(w.d, act, y, w.n_in, w.n_out, nullptr);
-        return;
-    }
-    gpu::gemv(w, x, y, nullptr, 1, 0, true, act, act_cap);
+void proj(bool fast, const gpu::W& w, const float* x, const void* xq, float* y, float* act, size_t act_cap) {
+    if (fast) gpu::mmvq(w.type, w.d, xq, y, w.n_in, w.n_out, nullptr);
+    else gpu::gemv(w, x, y, nullptr, 1, 0, true, act, act_cap);
 }
 
 size_t row_bytes_of(int type, int64_t n) {
@@ -374,10 +356,7 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
     G4CK(cudaMemGetInfo(&fr0, &tot0));
     // The staging the tier must leave room for: enough for one layer's cold picks, which is what a step ever stages.
     // `bench_staging_bytes` is the plan's prompt-staging figure; the OPEN's own buffer is sized by g4_tier.
-    // G1b-3b: the graph lane adds its own margin to this figure, so `h` is planned with the capture already accounted
-    // for - the alternative is a tier that fills the reserve and a bench that then reports < 1,024 MiB free.
-    size_t staging = o.bench_staging_bytes;
-    if (o.graph && !o.fast) staging += o.graph_margin_bytes;
+    const size_t staging = o.bench_staging_bytes;
     if (o.tier) {
         // The plan sizes h from both budgets, but the allocator's real charge moves with the exact allocation, so the tier
         // MEASURES the free VRAM after it is up and asks to be re-opened smaller if the 1,024 MiB floor was missed.  Each
@@ -529,7 +508,6 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
     }
     if (tier) gpu_exp_layers = -1;   // a tier is not "layers on the card": the slot count is what bounds it
     gpu_gib = (double) bytes / (1 << 30);
-    // G1b-3b: the tier is up now, so the residency table the device router reads can be built.  Load-time only.
     *out_state = state_guard.release();
     std::fprintf(stderr,
                  "g4: %s: Gemma 4 26B-A4B, %d layers (%d sliding, window %d; %d global), %d experts top %d, width %d, "
@@ -549,8 +527,6 @@ struct G4State {
     bool keqv_cells = false;   // the global layers: one cell per position (V stored, K derived per read)
     bool fast = false;         // the dp4a lane (dense GEMV, the head, the experts)
     bool fast_exp = false;     // the dp4a expert pass only, the dense GEMV exact (a lane between the two)
-    bool gemv_fast = false;    // G1b-3a: the exact-tree Q8_0 fast GEMV on the dense set + head (bit-identical to k_gemv)
-    bool gemv_turbo = false;   // G1b-3a: its butterfly tree instead - faster, NOT bit-exact, opt-in only
     bool dev_router = false;   // the router's top-k on the device
     float* kderived = nullptr; // [n_kv][ctx][max head] when keqv_cells
     int kderived_stride = 0;
@@ -576,40 +552,9 @@ struct G4State {
     size_t act_cap = 0;
     std::vector<G4KvLayer> kv;
     size_t kv_bytes = 0;
-    // ---- G1b-3b: the capturable decode step
-    float* attn_part = nullptr;    // attn_split's reusable scratch (no per-layer malloc once this exists)
-    size_t attn_part_bytes = 0;
-    cudaStream_t step_stream = nullptr;   // the non-default stream every launch and capture uses
-    G4StepArgs* args = nullptr;           // the step's mutable state, in DEVICE memory
-    G4StepArgs* h_args = nullptr;         // its pinned host mirror (1 async H2D + 1 async D2H a step)
-    int32_t* ent_sel = nullptr;           // device pick grouping by the G1b-3b kernel
-    uint64_t* d_tier_dev = nullptr;       // [n_layers][n_expert]: arena address of a resident expert, 0 when cold
-    uint64_t* d_fallback = nullptr;       // [n_layers]: a resident expert to read instead of a null pointer
-    std::vector<uint64_t> h_fallback;     // the HOST copy of the same row: the launch argument, never dereferenced on device
-    std::vector<uint64_t> h_tier;         // the host staging of the residency table (uploaded once)
-    uint64_t* eptr_dev = nullptr;         // [n_layers][K]: this layer's blob pointers, built on device
-    void* graph_exec = nullptr;           // cudaGraphExec_t of the captured 30-layer decode step
-    int graph_pos0 = -1;                  // the pos the graph was captured at
-    int graph_nodes = 0;                  // how many nodes one replay covers (the honest measure of the capture)
-    long long graph_replays = 0;          // steps served by one graph launch (rho = 1.000)
-    long long cold_fallbacks = 0;         // steps the device pass flagged cold and the eager path redid
-    bool graph_tried = false;
-    int32_t last_argmax = -1;             // the device argmax of the last step
 
     bool init(const G4Model& model, const G4Opts& o, std::string& err);
     void forward(int tok);
-    /// G1b-3b: the 30-layer body with every per-step scalar read from `args` (device).  `forward` runs it directly, and
-    /// the captured graph runs the very same sequence, so a graphed step and an eager step cannot drift apart.
-    /// Returns false when the step must be redone eagerly (a cold expert was picked).
-    void step_body();
-    void step_layer(int l);
-    /// Build the residency table the device router reads, once, after the tier opens.
-    void upload_tier_table();
-    /// Capture (or re-capture) `step_body` into `graph_exec`.
-    bool capture_graph(std::string& err);
-    bool no_graph = false;   ///< `--no-graph`: force the eager path (the A/B reference)
-    bool graph_capturable = false;
-    bool dump_layers_wanted = false;   ///< `--dump-layers`: the per-layer capture needs the eager path
     /// The tier's expert pass for one layer: pick the 8 blobs (a resident arena slot, or a cold expert staged into the
     /// staging buffer), DMA what is cold, and run the grouped gate/up + GeGLU + down.  `hq` holds the experts' quantized
     /// input; the result lands in `ey` ([top_k][N]).
@@ -637,16 +582,6 @@ G4State::~G4State() {
     if (grp_start) cudaFree(grp_start);
     if (n_groups) cudaFree(n_groups);
     if (picks) std::fclose(picks);
-    // ---- G1b-3b
-    if (graph_exec) cudaGraphExecDestroy(reinterpret_cast<cudaGraphExec_t>(graph_exec));
-    if (attn_part) cudaFree(attn_part);
-    if (args) cudaFree(args);
-    if (h_args) cudaFreeHost(h_args);
-    if (ent_sel) cudaFree(ent_sel);
-    if (eptr_dev) cudaFree(eptr_dev);
-    if (d_tier_dev) cudaFree(d_tier_dev);
-    if (d_fallback) cudaFree(d_fallback);
-    if (step_stream) cudaStreamDestroy(step_stream);
     for (G4KvLayer& l : kv) {
         if (l.k) cudaFree(l.k);
         if (l.v) cudaFree(l.v);
@@ -660,18 +595,7 @@ bool G4State::init(const G4Model& model, const G4Opts& o, std::string& err) {
     keqv_cells = o.kv_derive;
     fast = o.fast || o.fast_experts_only;   // the dp4a expert pass
     fast_exp = o.fast;                      // ... and the dp4a dense GEMV + head on top of it
-    // G1b-3a: the fast Q8_0 GEMV belongs to every lane that is not the `--exact` oracle.  `--exact` clears both
-    // `fast` and `fast_experts_only` (g4_run.cpp / g4_backend.cpp), so gating on the same pair keeps the oracle on
-    // `k_gemv` - which is what g4_test_parity's E2 asserts, byte for byte - without a second switch to forget.
-    gemv_fast = o.gemv_fast && (o.fast || o.fast_experts_only);
-    gemv_turbo = o.gemv_turbo;
     dev_router = o.dev_router;
-    // G1b-3b: the graph lane's prerequisites.  The capture is only possible where every per-step scalar lives in device
-    // memory and the expert pointers can be built on the device - a tier with a device router and the exact attention
-    // lane.  Any other lane (no tier, host router, split attention, --dump-layers) keeps the eager path, which is also
-    // the reference the graph is compared against.
-    no_graph = !o.graph;
-    graph_capturable = o.graph;
     const int N = model.N, K = model.top_k, FE = model.n_ff_exp;
     // A tier ALWAYS runs its experts through the grouped dp4a path (a tier's arena has per-layer slot sizes, which the
     // whole-layer `gate_up` / `down` views cannot express), so the grouped buffers are allocated whenever either is on.
@@ -770,32 +694,6 @@ bool G4State::init(const G4Model& model, const G4Opts& o, std::string& err) {
         G4CK(cudaMalloc(&grp_start, (size_t) (K + 1) * sizeof(int32_t)));
         G4CK(cudaMalloc(&n_groups, sizeof(int32_t)));
     }
-    // ---- G1b-3b: everything a captured decode step needs, allocated HERE and not lazily, because the tier's `h` is
-    // planned from the free VRAM this function leaves behind (g4_profile.cpp).  A buffer allocated after the plan would
-    // eat the reserve the plan just promised.
-    //
-    // `attn_part` replaces attn_split's per-layer cudaMalloc: the widest head this model has, x kMaxChunks chunks.
-    attn_part_bytes = gpu::attn_split_scratch_bytes(model.n_head, std::max(model.hd_full, model.hd_swa));
-    G4CK(cudaMalloc(reinterpret_cast<void**>(&attn_part), attn_part_bytes));
-    G4CK(cudaMemset(attn_part, 0, attn_part_bytes));
-    // The step-args struct: one device copy the kernels read, one pinned mirror for the two tiny async copies a step.
-    G4CK(cudaMalloc(reinterpret_cast<void**>(&args), sizeof(G4StepArgs)));
-    G4CK(cudaMemset(args, 0, sizeof(G4StepArgs)));
-    G4CK(cudaHostAlloc(reinterpret_cast<void**>(&h_args), sizeof(G4StepArgs), cudaHostAllocMapped | cudaHostAllocPortable));
-    std::memset(h_args, 0, sizeof(G4StepArgs));
-    if (grp_bufs) {
-        G4CK(cudaMalloc(reinterpret_cast<void**>(&ent_sel), (size_t) K * sizeof(int32_t)));
-        G4CK(cudaMalloc(reinterpret_cast<void**>(&eptr_dev),
-                        (size_t) model.n_layers * (size_t) K * sizeof(uint64_t)));
-        G4CK(cudaMalloc(reinterpret_cast<void**>(&d_tier_dev),
-                        (size_t) model.n_layers * (size_t) model.n_expert * sizeof(uint64_t)));
-        G4CK(cudaMalloc(reinterpret_cast<void**>(&d_fallback), (size_t) model.n_layers * sizeof(uint64_t)));
-    }
-    // ---- G1b-3b: the one non-default stream.  A capture cannot target the legacy default stream, and every launch in
-    // this module reads `gpu::g4_stream_c()` at launch time, so installing it here routes the whole forward - dense,
-    // attention, router, expert pass, head - onto it with no per-call changes.
-    G4CK(cudaStreamCreateWithFlags(&step_stream, cudaStreamNonBlocking));
-    gpu::g4_set_stream((void*) step_stream);
     size_t fr = 0, tot = 0;
     G4CK(cudaMemGetInfo(&fr, &tot));
     std::fprintf(stderr,
@@ -824,8 +722,7 @@ void G4State::experts(int l) {
     // but everything else about the placement stays on the card.
     static thread_local std::vector<int> hids;
     hids.resize((size_t) K);
-    G4CK(cudaMemcpyAsync(hids.data(), ids, (size_t) K * sizeof(int), cudaMemcpyDeviceToHost, step_stream));
-    G4CK(cudaStreamSynchronize(step_stream));
+    G4CK(cudaMemcpy(hids.data(), ids, (size_t) K * sizeof(int), cudaMemcpyDeviceToHost));
     if (picks) write_picks(l, hids);
     // The permutation k_group would produce, and the grouping itself: 8 sorted ints, so doing it here is cheaper than a
     // launch plus its readback.
@@ -851,10 +748,10 @@ void G4State::experts(int l) {
         }
     }
     gs[ngroups] = K;
-    G4CK(cudaMemcpyAsync(grp_start, gs, (size_t) (ngroups + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, step_stream));
-    G4CK(cudaMemcpyAsync(ent_dst, ed, (size_t) K * sizeof(int32_t), cudaMemcpyHostToDevice, step_stream));
-    G4CK(cudaMemcpyAsync(ent_tok, et, (size_t) K * sizeof(int32_t), cudaMemcpyHostToDevice, step_stream));
-    G4CK(cudaMemcpyAsync(n_groups, &ngroups, sizeof(int32_t), cudaMemcpyHostToDevice, step_stream));
+    G4CK(cudaMemcpy(grp_start, gs, (size_t) (ngroups + 1) * sizeof(int32_t), cudaMemcpyHostToDevice));
+    G4CK(cudaMemcpy(ent_dst, ed, (size_t) K * sizeof(int32_t), cudaMemcpyHostToDevice));
+    G4CK(cudaMemcpy(ent_tok, et, (size_t) K * sizeof(int32_t), cudaMemcpyHostToDevice));
+    G4CK(cudaMemcpy(n_groups, &ngroups, sizeof(int32_t), cudaMemcpyHostToDevice));
     // The experts' input (`he`, the pre-expert norm) -> its q8_1 image in `xq`, the buffer the grouped kernel reads.
     gpu::act_q8(he, xq, mm.N, nullptr);
     // Stage the cold picks FIRST, each into its OWN slab (`e` = the entry, so two entries never share), and build every
@@ -869,333 +766,22 @@ void G4State::experts(int l) {
             eptr_host[e] = (uint64_t) sl.dev;
         } else {
             const uint64_t slab = mm.tier->cold_slabs_host()[(size_t) e];
-            G4CK(cudaMemcpyAsync((void*) slab, sl.host, blob, cudaMemcpyHostToDevice, step_stream));
+            G4CK(cudaMemcpyAsync((void*) slab, sl.host, blob, cudaMemcpyHostToDevice, (cudaStream_t) nullptr));
             eptr_host[e] = slab;
             mm.tier->note_cold(l, id, blob);
         }
         mm.tier->note(l, id);
     }
-    G4CK(cudaMemcpyAsync(eptr, eptr_host, (size_t) K * sizeof(uint64_t), cudaMemcpyHostToDevice, step_stream));
+    G4CK(cudaMemcpy(eptr, eptr_host, (size_t) K * sizeof(uint64_t), cudaMemcpyHostToDevice));
     gpu::experts_grouped(reinterpret_cast<const void* const*>(eptr), grp_start, n_groups, ent_dst, ent_tok, K,
                          mm.n_ff_exp, mm.N, mm.gu_type[(size_t) l], mm.d_type[(size_t) l], xq, escr, ey, nullptr);
 }
 
-/// G1b-3b: the greedy token, on the device.  Replaces the 1 MiB full-vocab D2H `g4_argmax` did per token with a 4-byte
-/// read inside the captured graph.  The tie rule is the host loop's: the FIRST index wins (`>`, not `>=`), scanning
-/// ascending, which is what the reference's argmax does.
-__global__ void k_argmax(const float* __restrict__ logits, int n, int32_t* __restrict__ out) {
-    __shared__ float s_v[256];
-    __shared__ int s_i[256];
-    float bv = -INFINITY;
-    int bi = 0;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const float v = logits[i];
-        if (v > bv) {
-            bv = v;
-            bi = i;
-        }
-    }
-    s_v[threadIdx.x] = bv;
-    s_i[threadIdx.x] = bi;
-    __syncthreads();
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if ((int) threadIdx.x < s) {
-            const float ov = s_v[threadIdx.x + s];
-            const int oi = s_i[threadIdx.x + s];
-            // the lower index wins a tie, so compare the index when the values are equal
-            if (ov > s_v[threadIdx.x] || (ov == s_v[threadIdx.x] && oi < s_i[threadIdx.x])) {
-                s_v[threadIdx.x] = ov;
-                s_i[threadIdx.x] = oi;
-            }
-        }
-        __syncthreads();
-    }
-    if (threadIdx.x == 0) *out = s_i[0];
-}
-
-void g4_argmax_dev(const float* logits, int n_vocab, int32_t* out, void* stream) {
-    k_argmax<<<1, 256, 0, (cudaStream_t) (stream ? stream : gpu::g4_stream_c())>>>(logits, n_vocab, out);
-    G4CK(cudaGetLastError());
-}
-
-/// G1b-3b: the tier's residency table, uploaded once after the tier opens.  Row `l` holds the arena address of every
-/// RESIDENT expert of layer `l` and 0 for a cold one; `d_fallback[l]` is any resident expert of that layer, so a cold
-/// pick still has a readable blob while the step is flagged for the eager redo.  This is load-time data: a captured step
-/// reads it, never rewrites it.
-void G4State::upload_tier_table() {
-    const G4Model& mm = *m;
-    if (!mm.tier || !d_tier_dev) return;
-    const int L = mm.n_layers, NE = mm.n_expert;
-    std::vector<uint64_t>& host = h_tier;
-    std::vector<uint64_t>& fb = h_fallback;
-    host.assign((size_t) L * (size_t) NE, 0);
-    fb.assign((size_t) L, 0);
-    size_t resident_total = 0;
-    for (int l = 0; l < L; ++l) {
-        for (int e = 0; e < NE; ++e) {
-            const G4TierSlot& sl = mm.tier->slot(l, e);
-            const uint64_t p = (uint64_t) sl.dev;
-            host[(size_t) l * (size_t) NE + (size_t) e] = p;
-            if (p) {
-                ++resident_total;
-                if (!fb[(size_t) l]) fb[(size_t) l] = p;   // the layer's first resident expert is its fallback
-            }
-        }
-        if (!fb[(size_t) l]) {
-            // A layer with nothing resident has no safe substitute; the tier never plans that (h >= 1 puts at least one
-            // expert of every layer in the arena), but a silent 0 here would be a null read at run time.
-            std::fprintf(stderr, "g4: tier: layer %d has no resident expert; the graph path is unavailable\n", l);
-            graph_capturable = false;
-            return;
-        }
-    }
-    G4CK(cudaMemcpyAsync(d_tier_dev, host.data(), host.size() * sizeof(uint64_t), cudaMemcpyHostToDevice, step_stream));
-    G4CK(cudaMemcpyAsync(d_fallback, fb.data(), fb.size() * sizeof(uint64_t), cudaMemcpyHostToDevice, step_stream));
-    G4CK(cudaStreamSynchronize(step_stream));
-    // Read the table back once: a table that uploaded as zeros makes every pick look cold, and the step would then
-    // always take the eager path - a silent no-op that still produces the right tokens.  Verifying here is cheaper than
-    // debugging it from a bench line.
-    {
-        std::vector<uint64_t> back(host.size(), 0);
-        G4CK(cudaMemcpy(back.data(), d_tier_dev, back.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost));
-        size_t nonzero = 0, mismatch = 0;
-        for (size_t i = 0; i < back.size(); ++i) {
-            if (back[i]) ++nonzero;
-            if (back[i] != host[i]) ++mismatch;
-        }
-        if (mismatch || nonzero != resident_total) {
-            std::fprintf(stderr, "g4: graph: residency table READBACK MISMATCH (%zu nonzero, %zu expected, %zu differ)\n",
-                         nonzero, resident_total, mismatch);
-            graph_capturable = false;
-        }
-    }
-    std::fprintf(stderr, "g4: graph: residency table %d layers x %d experts, %zu resident, uploaded\n", L, NE,
-                 resident_total);
-}
-
-/// The 30-layer body, with every per-step scalar read from the DEVICE `args`.  Nothing in here may launch with a
-/// `pos`-derived host scalar or contain a host round trip: that is exactly what makes it capturable, and what makes a
-/// captured step byte-identical to the eager one (it is the same sequence).
-///
-/// The one host decision left is the cold-expert policy: `expert_ptrs` substitutes the layer's fallback for a cold pick
-/// and sets `miss_flag`, and the caller redoes the step eagerly.  Doing it any other way would either need a host sync
-/// per layer (which is the cost this removes) or DMA a cold expert inside the graph (whose source address changes with
-/// the pick, so it cannot be a captured memcpy).
-void G4State::step_body() {
-    const G4Model& mm = *m;
-    const int N = mm.N;
-    for (int l = 0; l < m->n_layers; ++l) step_layer(l);
-    gpu::rms(x, mm.out_norm, h, N, 1, mm.eps);
-    if (gemv_fast && mm.head.type == gpu::T_Q8_0) {
-        gpu::act_q8_exact(h, act, mm.head.n_in);
-        if (gemv_turbo) gpu::gemv_q8_0_fp32act_turbo(mm.head.d, act, logits, mm.head.n_in, mm.head.n_out, nullptr);
-        else gpu::gemv_q8_0_fp32act(mm.head.d, act, logits, mm.head.n_in, mm.head.n_out, nullptr);
-    } else {
-        gpu::gemv(mm.head, h, logits, nullptr, 1, 0, true, act, act_cap);
-    }
-    if (mm.softcap > 0) gpu::softcap(logits, mm.softcap, mm.n_vocab);
-    g4_argmax_dev(logits, mm.n_vocab, &args->argmax_id, step_stream);
-}
-
-/// One layer of the capturable step.  `step_body` and the captured graph both call THIS, so the sequence a
-/// capture records and the sequence an eager step runs cannot drift apart.
-void G4State::step_layer(int l) {
-    const G4Model& mm = *m;
-    const int N = mm.N, K = mm.top_k;
-    {
-        const bool sw = mm.swa[(size_t) l] != 0;
-        const int H = mm.n_head, HKV = mm.n_kv[(size_t) l], D = mm.hd(l);
-        const G4Rope rope = mm.rope(l);
-        const G4KvLayer& c = kv[(size_t) l];
-        const size_t sz_kv = (size_t) HKV * (size_t) D;
-        // ---- attention
-        gpu::rms(x, mm.attn_norm[(size_t) l], h, N, 1, mm.eps);
-        if (fast_exp) gpu::act_q8(h, xq, N, nullptr);
-        proj(fast_exp, gemv_fast, gemv_turbo, mm.wq[(size_t) l], h, xq, q, act, act_cap);
-        proj(fast_exp, gemv_fast, gemv_turbo, mm.wk[(size_t) l], h, xq, k, act, act_cap);
-        if (mm.wv[(size_t) l].d) {
-            proj(fast_exp, gemv_fast, gemv_turbo, mm.wv[(size_t) l], h, xq, v, act, act_cap);
-        } else {
-            G4CK(cudaMemcpyAsync(v, k, sz_kv * 4, cudaMemcpyDeviceToDevice, step_stream));   // k_eq_v: V = K
-        }
-        gpu::rms(q, mm.q_norm[(size_t) l], q, D, H, mm.eps);
-        gpu::rms(k, mm.k_norm[(size_t) l], k, D, HKV, mm.eps);
-        gpu::rms(v, nullptr, v, D, HKV, mm.eps);
-        gpu::rope_apply_a(q, H, D, rope, &args->pos);
-        if (mm.wv[(size_t) l].d) {
-            gpu::rope_apply_a(k, HKV, D, rope, &args->pos);
-            gpu::kv_store_a(c, &args->pos, k, v);
-        } else {
-            gpu::kv_store_k_eq_v_a(c, &args->pos, v);
-        }
-        const float* kd = nullptr;
-        int kd_stride = 0;
-        if (!mm.wv[(size_t) l].d) {
-            gpu::kv_derive_range_a(c, mm.k_norm[(size_t) l], rope, kderived, kderived_stride, ctx, &args->pos);
-            kd = kderived;
-            kd_stride = kderived_stride;
-        }
-        if (attn == 0)
-            gpu::attn_exact_a(c, q, att, H, D, sw, mm.window, kd, kd_stride, ctx, &args->pos);
-        else {
-            // Lane 1 has no device-position form yet (its launch geometry depends on `n`), so the graph lane is lane 0
-            // only - which the gate already enforces.  Kept explicit rather than silently wrong.
-            std::fprintf(stderr, "g4: graph: attention lane %d has no capturable form\n", attn);
-            std::exit(1);
-        }
-        if (fast_exp) gpu::act_q8(att, xq, H * D, nullptr);
-        proj(fast_exp, gemv_fast, gemv_turbo, mm.wo[(size_t) l], att, xq, y, act, act_cap);
-        gpu::rms(y, mm.post_attn_norm[(size_t) l], y, N, 1, mm.eps);
-        gpu::add2(x, y, x1, N);
-        // ---- dense FFN
-        gpu::rms(x1, mm.ffn_norm[(size_t) l], h, N, 1, mm.eps);
-        if (fast_exp) gpu::act_q8(h, xq, N, nullptr);
-        proj(fast_exp, gemv_fast, gemv_turbo, mm.ffn_gate[(size_t) l], h, xq, dg, act, act_cap);
-        proj(fast_exp, gemv_fast, gemv_turbo, mm.ffn_up[(size_t) l], h, xq, du, act, act_cap);
-        gpu::gelu_mul(dg, du, dh, mm.n_ff);
-        if (fast_exp) gpu::act_q8(dh, xq, mm.n_ff, nullptr);
-        proj(fast_exp, gemv_fast, gemv_turbo, mm.ffn_down[(size_t) l], dh, xq, dy, act, act_cap);
-        gpu::rms(dy, mm.post_ffw_norm_1[(size_t) l], dy, N, 1, mm.eps);
-        // ---- router (device) and the routed expert pass (device pointers)
-        gpu::rms(x1, nullptr, rt, N, 1, mm.eps);
-        gpu::scale_mul(rt, 1.0f / std::sqrt((float) N), mm.gate_inp_scale[(size_t) l], N);
-        gpu::gemv(mm.gate_inp[(size_t) l], rt, rl, nullptr, 1, 0, false, act, act_cap);
-        gpu::router(mm.n_expert, K, rl, mm.down_scale[(size_t) l], reinterpret_cast<int32_t*>(ids), wts);
-        gpu::rms(x1, mm.pre_ffw_norm_2[(size_t) l], he, N, 1, mm.eps);
-        gpu::act_q8(he, xq, N, nullptr);
-        gpu::group_picks(reinterpret_cast<int32_t*>(ids), K, grp_start, n_groups, ent_dst, ent_tok, ent_sel, nullptr);
-        gpu::expert_ptrs(reinterpret_cast<int32_t*>(ids), K, ent_sel,
-                         d_tier_dev + (size_t) l * (size_t) mm.n_expert, h_fallback[(size_t) l],
-                         eptr_dev, &args->miss_flag, nullptr);
-        gpu::experts_grouped(reinterpret_cast<const void* const*>(eptr_dev), grp_start, n_groups, ent_dst, ent_tok, K,
-                             mm.n_ff_exp, mm.N, mm.gu_type[(size_t) l], mm.d_type[(size_t) l], xq, escr, ey, nullptr);
-        gpu::moe_sum(ey, wts, K, my, N);
-        gpu::rms(my, mm.post_ffw_norm_2[(size_t) l], my, N, 1, mm.eps);
-        // ---- combine
-        gpu::add2(dy, my, y, N);
-        gpu::rms(y, mm.post_ffw_norm[(size_t) l], y, N, 1, mm.eps);
-        gpu::resid_scale(x1, y, mm.out_scale[(size_t) l], x, N);
-    }
-}
-
-/// Capture `step_body` once.  The graph is position-independent only for the slots it baked in at capture time, so the
-/// KV write is what really decides reusability: for a RING layer the slot is `pos % cap`, which cycles, and for a global
-/// layer it is `pos` itself.  A captured graph is therefore valid for ONE pos, and the forward re-captures whenever the
-/// step it is about to run differs - which, for ring layers at least, is exactly the KV-window cycle.
-bool G4State::capture_graph(std::string& err) {
-    (void) err;
-    if (graph_exec) return true;   // captured once, replayed at every position
-    cudaGraph_t g = nullptr;
-    std::fprintf(stderr, "g4: graph: begin capture (stream %p)\n", (void*) step_stream);
-    const cudaError_t b = cudaStreamBeginCapture(step_stream, cudaStreamCaptureModeThreadLocal);
-    if (b != cudaSuccess) {
-        std::fprintf(stderr, "g4: graph: begin capture failed: %s\n", cudaGetErrorString(b));
-        return false;
-    }
-    std::fprintf(stderr, "g4: graph: capture armed, running the step body\n");
-    // G1b-3b: capture ONLY the layer stack.  The embedding read and the argmax sit outside it because they are the two
-    // points the host actually talks to, and a capture that swallowed them would have nothing left to read back.
-    for (int l = 0; l < m->n_layers; ++l) {
-        step_layer(l);
-    }
-    std::fprintf(stderr, "g4: graph: step body done, ending capture\n");
-    const cudaError_t e = cudaStreamEndCapture(step_stream, &g);
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "g4: graph: end capture failed: %s\n", cudaGetErrorString(e));
-        if (g) cudaGraphDestroy(g);
-        return false;
-    }
-    if (!g) return false;
-    cudaGraphExec_t ex = nullptr;
-    const cudaError_t i = cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0);
-    // The node count is the honest measure of what one launch now covers.
-    size_t nodes = 0;
-    cudaGraphGetNodes(g, nullptr, &nodes);
-    cudaGraphDestroy(g);
-    if (i != cudaSuccess) {
-        std::fprintf(stderr, "g4: graph: instantiate failed: %s\n", cudaGetErrorString(i));
-        return false;
-    }
-    graph_exec = (void*) ex;
-    graph_nodes = (int) nodes;
-    graph_pos0 = 0;
-    std::fprintf(stderr, "g4: graph: captured the 30-layer decode step (%zu nodes); it replays at every position\n",
-                 nodes);
-    return true;
-}
-
 /// One position, all 30 layers, exactly as src/gemma4/g4ref.cu's forward().  One row at a time, so a decode step and a
 /// prompt token take the identical path.
-///
-/// G1b-3b: when the lane allows it (tier + device router + not `--no-graph` + attention lane 0), the step runs as one
-/// graph launch with a single 4-byte readback.  A cold expert makes the device pass set `miss_flag`; the host then
-/// reruns the same (tok, pos) through the eager path, which stages the real expert and overwrites the same KV cell, so the
-/// result is the ungraphed one rather than an approximation of it.
-/// How many wholly-cold steps the graph may run before it is given up: enough to prove the tier cannot reach rho = 1.
-static constexpr long long kGraphGiveUpAfter = 16;
-
 void G4State::forward(int tok) {
     const G4Model& mm = *m;
     const int N = mm.N, K = mm.top_k;
-    // The step's arguments go to the device ONCE; from here on nothing reads them from the host.
-    h_args->tok = tok;
-    h_args->pos = pos;
-    h_args->miss_flag = 0;
-    G4CK(cudaMemcpyAsync(args, h_args, sizeof(G4StepArgs), cudaMemcpyHostToDevice, step_stream));
-
-    // G1b-3b: the graph reproduces the decode step; `--dump-layers` is a debug capture of the same buffers and reads
-    // them from the host, so it keeps the eager path.  Everything else is a per-step scalar the device args carry.
-    const bool want_graph = graph_capturable && !no_graph && attn == 0 && mm.tier && dev_router && dump_layers_wanted == false;
-    static bool once = false;
-    if (!once) {
-        once = true;
-        std::fprintf(stderr, "g4: graph: gate capturable=%d no_graph=%d attn=%d tier=%d dev_router=%d layerdump=%d -> %s\n",
-                     (int) graph_capturable, (int) no_graph, attn, mm.tier ? 1 : 0, (int) dev_router,
-                     (int) dump_layers_wanted, want_graph ? "ON" : "off");
-    }
-    if (want_graph) {
-        // Every per-step scalar is in device memory and every launch shape is fixed, so ONE capture replays at every
-        // position - that is the whole point of the device-args design.
-        if (!graph_exec) {
-            std::string gerr;
-            if (!capture_graph(gerr)) no_graph = true;   // fall back rather than fail: the eager path is the reference
-        }
-        if (graph_exec) {
-            G4CK(cudaGraphLaunch(reinterpret_cast<cudaGraphExec_t>(graph_exec), step_stream));
-            G4CK(cudaMemcpyAsync(&h_args->argmax_id, &args->argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost,
-                                 step_stream));
-            G4CK(cudaMemcpyAsync(&h_args->miss_flag, &args->miss_flag, sizeof(int32_t), cudaMemcpyDeviceToHost,
-                                 step_stream));
-            G4CK(cudaStreamSynchronize(step_stream));
-            last_argmax = h_args->argmax_id;
-            if (h_args->miss_flag == 0) {
-                ++graph_replays;
-                ++pos;   // rho = 1.000: one launch, one 8-byte readback, no per-layer host sync
-                return;
-            }
-            // A cold pick: redo THIS position eagerly (the eager path overwrites the same KV cell and stages the real
-            // expert), then keep the graph for the next step.  Disabling it for the rest of the run would throw the
-            // capture away on the first prompt token that missed, which is what an earlier draft did - and it is not
-            // what the fallback is for: rho < 1 costs the eager path for one step, not for the run.
-            ++cold_fallbacks;
-            h_args->miss_flag = 0;
-            G4CK(cudaMemcpyAsync(args, h_args, sizeof(G4StepArgs), cudaMemcpyHostToDevice, step_stream));
-            G4CK(cudaStreamSynchronize(step_stream));
-            // A step is 240 picks (8 x 30), so a rho of even 0.99 still misses in roughly 9 of 10 steps: the graph then
-            // costs one launch AND the whole eager redo, which is strictly worse than the eager path alone.  Measured at
-            // rho 0.984: 18.6 tok/s graphed against 29.4 eager.  Rather than pay that for a whole run, give the graph up
-            // once it has had a fair chance and never once served a step - and say so, instead of reporting a slow lane
-            // as if it were the fast one.
-            if (graph_replays == 0 && cold_fallbacks >= kGraphGiveUpAfter) {
-                no_graph = true;
-                std::fprintf(stderr,
-                             "g4: graph: %lld cold steps and not one clean step (rho %.3f) - the eager redo costs more "
-                             "than the launch saves, so the graph is off for the rest of this run\n",
-                             cold_fallbacks, mm.tier ? mm.tier->stats().rho() : 0.0);
-            }
-        }
-    }
-    // ---- the eager path: the reference, and the fallback
     gpu::embed_row(mm.embd, tok, std::sqrt((float) N), x);
     for (int l = 0; l < mm.n_layers; ++l) {
         const bool sw = mm.swa[(size_t) l] != 0;
@@ -1206,12 +792,12 @@ void G4State::forward(int tok) {
         // ---- attention
         gpu::rms(x, mm.attn_norm[(size_t) l], h, N, 1, mm.eps);
         if (fast_exp) gpu::act_q8(h, xq, N, nullptr);
-        proj(fast_exp, gemv_fast, gemv_turbo, mm.wq[(size_t) l], h, xq, q, act, act_cap);
-        proj(fast_exp, gemv_fast, gemv_turbo, mm.wk[(size_t) l], h, xq, k, act, act_cap);
+        proj(fast_exp, mm.wq[(size_t) l], h, xq, q, act, act_cap);
+        proj(fast_exp, mm.wk[(size_t) l], h, xq, k, act, act_cap);
         if (mm.wv[(size_t) l].d)
-            proj(fast_exp, gemv_fast, gemv_turbo, mm.wv[(size_t) l], h, xq, v, act, act_cap);
+            proj(fast_exp, mm.wv[(size_t) l], h, xq, v, act, act_cap);
         else
-            G4CK(cudaMemcpyAsync(v, k, sz_kv * 4, cudaMemcpyDeviceToDevice, step_stream));   // k_eq_v: V = K
+            G4CK(cudaMemcpy(v, k, sz_kv * 4, cudaMemcpyDeviceToDevice));   // k_eq_v: V = K (before its norm)
         gpu::rms(q, mm.q_norm[(size_t) l], q, D, H, mm.eps);
         gpu::rms(k, mm.k_norm[(size_t) l], k, D, HKV, mm.eps);
         gpu::rms(v, nullptr, v, D, HKV, mm.eps);
@@ -1220,6 +806,9 @@ void G4State::forward(int tok) {
             gpu::rope_apply(k, HKV, D, rope, pos);
             gpu::kv_store(c, pos, k, v);
         } else {
+            // k_eq_v: the cell IS the normed k projection (the value); the key of every position this row reads is
+            // derived from those cells once, in float, as K = rope(V * k_norm) - the same two floats llama.cpp's graph
+            // multiplies (normed, then the k_norm weights), so this agrees with g4ref exactly.
             gpu::kv_store_k_eq_v(c, pos, v, rope);
         }
         const int p0 = sw ? std::max(0, pos - mm.window + 1) : 0;
@@ -1227,6 +816,7 @@ void G4State::forward(int tok) {
         const float* kd = nullptr;
         int kd_stride = 0, kd_off = 0;
         if (!mm.wv[(size_t) l].d) {
+            // the scratch holds the whole row range [0, n), and `kd_off` is where this row's first key starts in it
             gpu::kv_derive_range(c, 0, n, mm.k_norm[(size_t) l], rope, kderived, kderived_stride);
             kd = kderived;
             kd_stride = kderived_stride;
@@ -1235,31 +825,32 @@ void G4State::forward(int tok) {
         if (attn == 0)
             gpu::attn_exact(c, q, att, H, D, p0, n, kd, kd_stride, kd_off);
         else
-            gpu::attn_split(c, q, att, pos, n, H, D, kd, kd_stride, kd_off, attn_part);
+            gpu::attn_split(c, q, att, pos, n, H, D, kd, kd_stride, kd_off);
         if (fast_exp) gpu::act_q8(att, xq, H * D, nullptr);
-        proj(fast_exp, gemv_fast, gemv_turbo, mm.wo[(size_t) l], att, xq, y, act, act_cap);
+        proj(fast_exp, mm.wo[(size_t) l], att, xq, y, act, act_cap);
         gpu::rms(y, mm.post_attn_norm[(size_t) l], y, N, 1, mm.eps);
         gpu::add2(x, y, x1, N);
         // ---- dense FFN
         gpu::rms(x1, mm.ffn_norm[(size_t) l], h, N, 1, mm.eps);
         if (fast_exp) gpu::act_q8(h, xq, N, nullptr);
-        proj(fast_exp, gemv_fast, gemv_turbo, mm.ffn_gate[(size_t) l], h, xq, dg, act, act_cap);
-        proj(fast_exp, gemv_fast, gemv_turbo, mm.ffn_up[(size_t) l], h, xq, du, act, act_cap);
+        proj(fast_exp, mm.ffn_gate[(size_t) l], h, xq, dg, act, act_cap);
+        proj(fast_exp, mm.ffn_up[(size_t) l], h, xq, du, act, act_cap);
         gpu::gelu_mul(dg, du, dh, mm.n_ff);
         if (fast_exp) gpu::act_q8(dh, xq, mm.n_ff, nullptr);
-        proj(fast_exp, gemv_fast, gemv_turbo, mm.ffn_down[(size_t) l], dh, xq, dy, act, act_cap);
+        proj(fast_exp, mm.ffn_down[(size_t) l], dh, xq, dy, act, act_cap);
         gpu::rms(dy, mm.post_ffw_norm_1[(size_t) l], dy, N, 1, mm.eps);
         // ---- router: the softmax over 128, top-8 (order part of the result), renormalised, times the down scale
         gpu::rms(x1, nullptr, rt, N, 1, mm.eps);
         gpu::scale_mul(rt, 1.0f / std::sqrt((float) N), mm.gate_inp_scale[(size_t) l], N);
         gpu::gemv(mm.gate_inp[(size_t) l], rt, rl, nullptr, 1, 0, false, act, act_cap);
         if (dev_router) {
-        gpu::router(mm.n_expert, K, rl, mm.down_scale[(size_t) l], reinterpret_cast<int32_t*>(ids), wts);
+            // G1b-2: the same curve on the device, so a step has no 30 host round trips.  g4_test_parity's
+            // `--router-parity` runs the two against each other on real logits.
+            gpu::router(mm.n_expert, K, rl, mm.down_scale[(size_t) l], reinterpret_cast<int32_t*>(ids), wts);
         } else {
             std::vector<float> r((size_t) mm.n_expert), dsc((size_t) mm.n_expert);
-            G4CK(cudaMemcpyAsync(r.data(), rl, r.size() * 4, cudaMemcpyDeviceToHost, step_stream));
-            G4CK(cudaStreamSynchronize(step_stream));
-            G4CK(cudaMemcpyAsync(dsc.data(), mm.down_scale[(size_t) l], dsc.size() * 4, cudaMemcpyDeviceToHost, step_stream));
+            G4CK(cudaMemcpy(r.data(), rl, r.size() * 4, cudaMemcpyDeviceToHost));
+            G4CK(cudaMemcpy(dsc.data(), mm.down_scale[(size_t) l], dsc.size() * 4, cudaMemcpyDeviceToHost));
             const float mx = *std::max_element(r.begin(), r.end());
             double sum = 0;
             for (float& val : r) {
@@ -1276,12 +867,16 @@ void G4State::forward(int tok) {
             float ws = 0;
             for (int i = 0; i < K; ++i) ws += (w[(size_t) i] = r[(size_t) idx[(size_t) i]]);
             for (int i = 0; i < K; ++i) w[(size_t) i] = w[(size_t) i] / ws * dsc[(size_t) idx[(size_t) i]];
-            G4CK(cudaMemcpyAsync(ids, idx.data(), (size_t) K * sizeof(int), cudaMemcpyHostToDevice, step_stream));
-            G4CK(cudaMemcpyAsync(wts, w.data(), (size_t) K * 4, cudaMemcpyHostToDevice, step_stream));
+            G4CK(cudaMemcpy(ids, idx.data(), (size_t) K * sizeof(int), cudaMemcpyHostToDevice));
+            G4CK(cudaMemcpy(wts, w.data(), (size_t) K * 4, cudaMemcpyHostToDevice));
         }
-        // ---- routed experts
+        // ---- routed experts: [gate | up] fused, GeGLU, down, the weighted sum
         gpu::rms(x1, mm.pre_ffw_norm_2[(size_t) l], he, N, 1, mm.eps);
         if (mm.tier) {
+            // The tier's placement: the 8 picks' own blobs (a resident arena slot, or a cold expert DMA-staged into the
+            // dedicated buffer), then one grouped gate/up + GeGLU + down.  A tier is NOT compatible with the whole-layer
+            // `gate_up` / `down` views - those are one layer's 128 experts at one stride, and the arena holds a
+            // per-layer-sized set of individual experts - so the tier always goes through this path.
             experts(l);
         } else {
             gpu::gemv(mm.gate_up[(size_t) l], he, egu, ids, K, 0, true, act, act_cap);
@@ -1294,25 +889,17 @@ void G4State::forward(int tok) {
         gpu::add2(dy, my, y, N);
         gpu::rms(y, mm.post_ffw_norm[(size_t) l], y, N, 1, mm.eps);
         gpu::resid_scale(x1, y, mm.out_scale[(size_t) l], x, N);
-        if (layers) G4CK(cudaMemcpyAsync(layers + (size_t) l * N, x, (size_t) N * 4, cudaMemcpyDeviceToDevice, step_stream));
+        if (layers) G4CK(cudaMemcpy(layers + (size_t) l * N, x, (size_t) N * 4, cudaMemcpyDeviceToDevice));
     }
     gpu::rms(x, mm.out_norm, h, N, 1, mm.eps);
     if (fast_exp) {
         gpu::act_q8(h, xq, N, nullptr);
         gpu::mmvq(mm.head.type, mm.head.d, xq, logits, mm.head.n_in, mm.head.n_out, nullptr);
-    } else if (gemv_fast && mm.head.type == gpu::T_Q8_0) {
-        gpu::act_q8_exact(h, act, mm.head.n_in);
-        if (gemv_turbo) gpu::gemv_q8_0_fp32act_turbo(mm.head.d, act, logits, mm.head.n_in, mm.head.n_out, nullptr);
-        else gpu::gemv_q8_0_fp32act(mm.head.d, act, logits, mm.head.n_in, mm.head.n_out, nullptr);
     } else {
         gpu::gemv(mm.head, h, logits, nullptr, 1, 0, true, act, act_cap);
     }
     if (mm.softcap > 0) gpu::softcap(logits, mm.softcap, mm.n_vocab);
-    // G1b-3b: the greedy token on the device, 4 bytes instead of the whole 1 MiB vocabulary.
-    g4_argmax_dev(logits, mm.n_vocab, &args->argmax_id, step_stream);
-    G4CK(cudaMemcpyAsync(&h_args->argmax_id, &args->argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, step_stream));
-    G4CK(cudaStreamSynchronize(step_stream));
-    last_argmax = h_args->argmax_id;
+    G4CK(cudaDeviceSynchronize());
     ++pos;   // one position per call, after all 30 layers (g4ref's forward() increments once at the end)
 }
 
@@ -1342,9 +929,6 @@ G4Engine* g4_open(const std::string& path, const G4Opts& o, std::string& err) {
         return nullptr;
     }
     e->state.reset(st);
-    // G1b-3b: the tier is open now, so build the residency table the device router reads (a load-time upload, never a
-    // per-step one).  Done here because the tier lives in the model and the state is complete by this point.
-    e->state->upload_tier_table();
     return e;
 }
 
@@ -1352,10 +936,7 @@ void g4_close(G4Engine* e) { delete e; }
 int g4_vocab(const G4Engine* e) { return e->model.n_vocab; }
 int g4_n_layers(const G4Engine* e) { return e->model.n_layers; }
 int64_t g4_position(const G4Engine* e) { return e->state->pos; }
-void g4_reset(G4Engine* e) {
-    e->state->pos = 0;
-    e->state->last_argmax = -1;   // G1b-3b: a stale device argmax must not survive a reset
-}
+void g4_reset(G4Engine* e) { e->state->pos = 0; }
 const float* g4_logits(const G4Engine* e) { return e->state->logits; }
 
 void g4_step(G4Engine* e, int tok) { e->state->forward(tok); }
@@ -1371,9 +952,6 @@ void g4_set_picks_file(G4Engine* e, const char* path) {
 }
 
 int g4_argmax(const G4Engine* e) {
-    // G1b-3b: the forward already computed the greedy token on the device (`args->argmax_id`), so this is a cached read
-    // and not a 1 MiB copy.  `--dump-full-logits` goes through g4_copy_logits, so it is unaffected.
-    if (e->state->last_argmax >= 0) return e->state->last_argmax;
     static thread_local std::vector<float> lg;
     lg.resize((size_t) e->model.n_vocab);
     G4CK(cudaMemcpy(lg.data(), e->state->logits, lg.size() * 4, cudaMemcpyDeviceToHost));
@@ -1409,14 +987,6 @@ bool g4_tier_stats(const G4Engine* e, double* rho, long long* picks, long long* 
     if (picks) *picks = s.picks;
     if (cold) *cold = s.cold;
     if (wire_gib) *wire_gib = (double) s.dma_bytes / (double) (1 << 30);
-    return true;
-}
-
-bool g4_graph_stats(const G4Engine* e, int* nodes, long long* replays, long long* cold_fallbacks) {
-    if (!e->state->graph_exec) return false;
-    if (nodes) *nodes = e->state->graph_nodes;
-    if (replays) *replays = e->state->graph_replays;
-    if (cold_fallbacks) *cold_fallbacks = e->state->cold_fallbacks;
     return true;
 }
 

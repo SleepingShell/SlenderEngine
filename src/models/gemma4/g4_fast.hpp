@@ -60,16 +60,5 @@ void router(int n_expert, int top_k, const float* logits, const float* scale, in
 void group_picks(const int32_t* ids, int n_sel, int32_t* grp_start, int32_t* n_groups, int32_t* ent_dst,
                  int32_t* ent_tok, int32_t* ent_sel, void* stream);
 
-/// G1b-3b: the resident-routing pass on the device.  `tier_dev` is the layer's row of the residency table
-/// (`[n_expert]`, the arena address of a resident expert and 0 for a cold one); `fallback` is a resident expert of the
-/// same layer.  Fills `eptr` in ENTRY order - `ent_sel[e]` names the selection entry `e` came from, which is the order
-/// `native_expert_grouped` reads - substituting `fallback` for a cold pick and setting `*miss_flag = 1`, so the kernel
-/// never reads address 0.  One thread, no host round trip.
-void expert_ptrs(const int32_t* ids, int n_sel, const int32_t* ent_sel, const uint64_t* tier_dev, uint64_t fallback,
-                 uint64_t* eptr, int32_t* miss_flag, void* stream);
-
-/// H2D of the residency table built by the tier once at open (a load-time copy, never a per-step one).
-void upload_tier_table(const void* src, void* dst_dev, size_t bytes, void* stream);
-
 
 }  // namespace strata::models::gemma4::gpu

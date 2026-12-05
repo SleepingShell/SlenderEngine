@@ -199,8 +199,6 @@ int main(int argc, char** argv) {
     int n_gen = 8, ctx = 512, gpu_layers = 15, reserve_mib = 1024, repeat = 1;
     double host_cap = 7.5;
     bool tier = false, fast = false, fast_exp = false, dev_router = false;
-    bool gemv_fast = true, gemv_turbo = false;   // G1b-3a: the exact-tree fast Q8_0 GEMV, opt-out for a baseline run
-    bool graph = true;                           // G1b-3b: the 30-layer decode step as one CUDA graph
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -231,12 +229,6 @@ int main(int argc, char** argv) {
         else if (a == "--fast") fast = true;
         else if (a == "--fast-experts") fast_exp = true;
         else if (a == "--dev-router") dev_router = true;
-        // ---- G1b-3a: the fast Q8_0 GEMV, the same spellings g4_run takes
-        else if (a == "--no-gemv-fast") { gemv_fast = false; gemv_turbo = false; }
-        else if (a == "--gemv-fast") gemv_fast = true;
-        else if (a == "--gemv-turbo") { gemv_turbo = true; gemv_fast = true; }
-        else if (a == "--no-graph") graph = false;
-        else if (a == "--graph") graph = true;
         else if (a == "-h" || a == "--help") {
             model.clear();
             break;
@@ -553,19 +545,12 @@ int main(int argc, char** argv) {
         o.fast = fast;
         o.fast_experts_only = fast_exp;
         o.dev_router = dev_router;
-        o.gemv_fast = gemv_fast;
-        o.gemv_turbo = gemv_turbo;
-    o.graph = graph;
-        // The forward only takes the fast GEMV on a lane that is not the `--exact` oracle (g4_forward.cu's init gates it
-        // on `fast || fast_experts_only`), so the line reports the EFFECTIVE choice, not the flag as typed.
-        const bool gv = gemv_fast && (fast || fast_exp);
         const std::vector<int> prompt = parse_ids_c(tokens);
         std::string err;
         std::printf("\ng4_test_parity: E2 - the %.1f B forward, %zu prompt tokens x %d greedy steps, ctx %d, kv %s, "
-                    "attn %s, %d expert layers on the card, tier %s, fast %s, dev router %s, gemv %s\n",
+                    "attn %s, %d expert layers on the card, tier %s, fast %s, dev router %s\n",
                     (double) 0, prompt.size(), n_gen, ctx, kv.c_str(), attn.c_str(), gpu_layers, tier ? "on" : "off",
-                    fast ? (fast_exp ? "experts" : "full") : "off", dev_router ? "on" : "off",
-                    gv ? (gemv_turbo ? "turbo" : "fast") : "exact");
+                    fast ? (fast_exp ? "experts" : "full") : "off", dev_router ? "on" : "off");
         const auto t0 = std::chrono::steady_clock::now();
         g4::G4Engine* e = g4::g4_open(model, o, err);
         if (!e) {

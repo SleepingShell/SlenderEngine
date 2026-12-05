@@ -48,8 +48,6 @@ int main(int argc, char** argv) {
     std::string model, tokens, force, dump_full, dump_layers, dump_picks, profile;
     int tier_h = -1;
     bool tier = true, fast = false, fast_exp = true, dev_router = false;
-    bool gemv_fast = true, gemv_turbo = false;   // G1b-3a: the exact-tree fast Q8_0 GEMV, and its opt-in butterfly tree
-    bool graph = true;                           // G1b-3b: the 30-layer decode step as one CUDA graph
     int n_gen = 32, ctx = 4096, gpu_layers = -1, reserve_mib = 1024, bench_pp = 0, bench_tg = 0, repeat = 1;
     double host_cap = 7.5;
     std::string kv = "f32", attn = "exact";
@@ -98,13 +96,6 @@ int main(int argc, char** argv) {
         else if (a == "--tier-h") tier_h = std::atoi(next().c_str());
         else if (a == "--profile") profile = next();
         else if (a == "--dev-router") dev_router = true;   // opt-in: a 1-ulp exp gap against the host libm
-        // ---- G1b-3a: the fast Q8_0 GEMV of the dense set and the tied head
-        else if (a == "--no-gemv-fast") { gemv_fast = false; gemv_turbo = false; }   // the baseline lane
-        else if (a == "--gemv-fast") gemv_fast = true;                              // the default lane, named
-        else if (a == "--gemv-turbo") { gemv_turbo = true; gemv_fast = true; }       // faster tree, NOT bit-exact
-        // ---- G1b-3b: the decode graph (default on) and the eager A/B reference
-        else if (a == "--no-graph") graph = false;
-        else if (a == "--graph") graph = true;
         else if (a == "--dump-picks") dump_picks = next();
         else {
             std::fprintf(stderr,
@@ -112,8 +103,7 @@ int main(int argc, char** argv) {
                          "              [--dump-full-logits F] [--kv f32|f16|fp8|q8_0] [--attn exact|split|mma] [--repeat K]\n"
                          "              [--gpu-exp-layers N] [--host-cap GIB] [--reserve-mib M]\n"
                          "              [--fast] [--exact] [--fast-experts] [--no-tier] [--tier-h H] [--profile F]\n"
-                         "              [--dev-router] [--dump-picks F]\n"
-                         "              [--no-gemv-fast] [--gemv-fast] [--gemv-turbo] [--no-graph]\n");
+                         "              [--dev-router] [--dump-picks F]\n");
             return 2;
         }
     }
@@ -134,10 +124,6 @@ int main(int argc, char** argv) {
     o.profile = profile;
     o.fast = fast;
     o.fast_experts_only = fast_exp;
-    o.gemv_fast = gemv_fast;
-    o.gemv_turbo = gemv_turbo;
-    o.graph = graph;
-    o.dump_layers = !dump_layers.empty();
     o.dev_router = dev_router;
 
     std::string err;
@@ -183,22 +169,6 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
         }
         strata::models::gemma4::g4_memory(e, &free_b, &total_b, &pinned);
-        // G1b-3b: what the decode graph actually did, so a bench line can be read against the lane that produced it.
-        {
-            int gn = 0;
-            long long gr = 0, gc = 0;
-            double rho = 0;
-            long long picks = 0, cold = 0;
-            strata::models::gemma4::g4_tier_stats(e, &rho, &picks, &cold, nullptr);
-            if (strata::models::gemma4::g4_graph_stats(e, &gn, &gr, &gc))
-                std::fprintf(stderr,
-                             "g4_run: graph: %d nodes, %lld steps in one launch, %lld eager redo(s); rho %.3f "
-                             "(%lld picks, %lld cold)\n",
-                             gn, gr, gc, rho, picks, cold);
-            else
-                std::fprintf(stderr, "g4_run: graph: not captured (eager lane); rho %.3f (%lld picks, %lld cold)\n", rho,
-                             picks, cold);
-        }
         std::fprintf(stderr, "g4_run: after bench: %.1f MiB free, pinned host %.2f GiB\n", (double) free_b / (1 << 20),
                      pinned);
         strata::models::gemma4::g4_close(e);
@@ -259,23 +229,6 @@ int main(int argc, char** argv) {
     if (ff) std::fclose(ff);
     if (fl) std::fclose(fl);
     strata::models::gemma4::g4_memory(e, &free_b, &total_b, &pinned);
-    // G1b-3b: the decode graph's own account, and the tier's rho, so a throughput line can be read against the lane that
-    // produced it (the graph only pays off at rho = 1.000; a miss costs one eager step).
-    {
-        int gn = 0;
-        long long gr = 0, gc = 0;
-        double rho = 0;
-        long long picks = 0, cold = 0;
-        strata::models::gemma4::g4_tier_stats(e, &rho, &picks, &cold, nullptr);
-        if (strata::models::gemma4::g4_graph_stats(e, &gn, &gr, &gc))
-            std::fprintf(stderr,
-                         "g4_run: graph: %d nodes, %lld steps in one launch, %lld eager redo(s); rho %.3f (%lld picks, "
-                         "%lld cold)\n",
-                         gn, gr, gc, rho, picks, cold);
-        else
-            std::fprintf(stderr, "g4_run: graph: not captured (eager lane); rho %.3f (%lld picks, %lld cold)\n", rho,
-                         picks, cold);
-    }
     std::fprintf(stderr, "g4_run: after the run: %.1f MiB of %u MiB free (reserve kept: %d MiB), pinned host %.2f GiB\n",
                  (double) free_b / (1 << 20), (unsigned) (total_b >> 20), reserve_mib, pinned);
     strata::models::gemma4::g4_close(e);

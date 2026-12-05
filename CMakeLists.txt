@@ -987,7 +987,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                                  src/models/gemma4/g4_attn_mma.cu src/models/gemma4/g4_forward.cu
                                  src/models/gemma4/g4_tier.cpp src/models/gemma4/g4_profile.cpp
                                  src/models/gemma4/g4_fast.cu
-                                 src/models/gemma4/g4_gemv_fast.cu
                                  src/models/gemma4/g4_backend.cpp)
   target_include_directories(strata_gemma4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
@@ -995,12 +994,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                                   PRIVATE ${_strata_gpu_runtime_target} strata_kernels)
   # The exact lane is bit-identical to src/gemma4/g4ref.cu, so these files are built WITHOUT --use_fast_math: the flag
   # changes tanhf/expf and would move every logit gate E2 compares (the same rule the Inkling 2 kernels follow).
-  # G1b-3a: g4_gemv_fast.cu is on this list because its default kernel claims to reproduce `k_gemv`'s summation tree
-  # BIT FOR BIT - a fast-math contraction of `d * (float) q[l] * x[l]` would break that claim, which is the whole point
-  # of the kernel.
   set_source_files_properties(src/models/gemma4/g4_glue.cu src/models/gemma4/g4_attn.cu
                               src/models/gemma4/g4_attn_mma.cu src/models/gemma4/g4_forward.cu
-                              src/models/gemma4/g4_gemv_fast.cu
                               PROPERTIES COMPILE_OPTIONS "")
   # G1b-2: g4_fast.cu calls kernels that ARE built with --use_fast_math (native_mmvq, iq_kernels), so it takes the same
   # flag the way q36_swq.cu does.
