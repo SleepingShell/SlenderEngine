@@ -14,7 +14,7 @@ One program (`slenderengine`) runs all six models — point it at a model file a
 
 | Model | Recommended PC | Max Tested Context | Top Measured Speed |
 |---|---|---|---|
-| <img src="docs/media/models/qwen.svg" width="16" height="16" align="absmiddle" alt=""> **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** | 8–16 GB GPU · 32 GB RAM · SSD (vision + multi-GPU) | **1M tokens** (256K in VRAM · 128K on 8 GB) | **130–144 tok/s** (Q4) · **65.6 tok/s** (Q8) · **703 tok/s** 4× GPU (RTX 5060 Ti 16 GB) |
+| <img src="docs/media/models/qwen.svg" width="16" height="16" align="absmiddle" alt=""> **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** | 8–16 GB GPU · 32 GB RAM · SSD (vision + multi-GPU) | **1M tokens** (256K in VRAM · 128K on 8 GB) | **130–144 tok/s** (Q4) · **72.3 tok/s** (Q8) · **320 tok/s** 4× GPU (RTX 5060 Ti 16 GB) |
 | <img src="docs/media/models/qwen.svg" width="16" height="16" align="absmiddle" alt=""> **[Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B)** | 12 GB+ GPU · 32 GB RAM | **262K tokens** | **134 tok/s** (RTX 4070 Ti 12 GB) |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/models/inkling-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/media/models/inkling-light.png"><img src="docs/media/models/inkling-light.png" width="16" height="16" align="absmiddle" alt=""></picture> **Inkling-2-Mini** | 8–16 GB GPU | **262K tokens** | **156.9 tok/s** (RTX 5060 Ti 16 GB) |
 | <img src="docs/media/models/minicpm.png" width="16" height="16" align="absmiddle" alt=""> **MiniCPM5-15B-A2.5B** | 12–16 GB GPU | **32K** (512K extended) | **145.7 tok/s** (RTX 5060 Ti 16 GB) |
@@ -80,7 +80,7 @@ cmake --build build
 All numbers below were **measured on real consumer PCs** (no estimates). *Higher `tok/s` (tokens per second) means faster reading and writing — ~15–20 tok/s is already faster than most people read.* Click any model to expand its full table.
 
 <details>
-<summary><img src="docs/media/models/qwen.svg" width="16" height="16" align="absmiddle" alt=""> <strong>Qwen4-35B-A3B (1M Context · Vision · Multi-User & Multi-GPU)</strong> — RTX 5060 Ti 16 GB (up to 144 tok/s Q4 · 65.6 tok/s Q8 · 3,710 tok/s prompt read · 703 tok/s 4× GPU)</summary>
+<summary><img src="docs/media/models/qwen.svg" width="16" height="16" align="absmiddle" alt=""> <strong>Qwen4-35B-A3B (1M Context · Vision · Multi-User & Multi-GPU)</strong> — RTX 5060 Ti 16 GB (up to 144 tok/s Q4 · 72.3 tok/s Q8 · 5,005 tok/s prompt read · 320 tok/s on 4 GPUs)</summary>
 
 <br>
 
@@ -97,9 +97,17 @@ Tested on **RTX 5060 Ti 16 GB (Linux)** with fast SSD lookup-table streaming (`5
 | Prompt read (`Q8_0`, `4K` tokens) | **2,129 tok/s** (2,156 pure) | — | Bit-exact |
 | Multi-user server (`1×` GPU, `Q8_0`, `4` / `8` / `12` chats) | **95.0 / 178.3 / 187.4 tok/s** (219+ shared prefix) | — | Bit-exact |
 | Multi-GPU (`4×` RTX 5060 Ti, `Q8_0`, single / 12 chats / 4K read) | **141.5 / 703.4 / 3,393 tok/s** | — | Bit-exact |
+| **`4×` GPUs, `Q8_0`, split across cards (1 user + draft)** | **287.3 tok/s** (first token `33.0 ms`) | — | Bit-exact |
+| **`4×` GPUs, `UD-Q4_K_M`, split across cards (1 user + draft)** | **320.4 tok/s** (first token `30.9 ms`) | — | Bit-exact |
+| **`4×` GPUs, `UD-Q4_K_M` prompt read (split across cards, 4K tokens)** | **5,005 tok/s** (5,041 pure) | — | Bit-exact |
+| **`2×` GPUs, `UD-Q4_K_M`, split across cards (1 user + draft)** | **245.6 tok/s** | — | Bit-exact |
+| **`4×` GPUs, `UD-Q4_K_M`, 8 chats** | **501.0 tok/s** | — | Bit-exact |
+| **Prompt read, `UD-Q4_K_M` (`4K` tokens, faster prompt path)** | **3,875 tok/s** (3,973 pure, +42% vs before) | — | Bit-exact |
+| **Short prompt, `Q8_0`, first answer (fast start)** | **86.8 tok/s** (was 56.0, +55%) | — | Bit-exact |
 | Image reading (`mmproj-F16` on GPU) | **23 ms** (256 px) / **216 ms** (1024 px) | — | Verified end-to-end |
 
 - **Long context with `int8` memory:** Up to **256K tokens** fits completely inside 16 GB VRAM. Full **1M native context** runs smoothly using 10.3 GiB of system RAM while leaving ~3,000 expert slots in VRAM (~1,770 on 12 GB GPUs).
+- **Use a different lookup table (engram):** every quant keeps its big n-gram lookup table in its second file. Unsloth also offers that table on its own at a few precisions, so you can give the model a better or smaller one without downloading it twice. Point `--ple-gguf` at the file you downloaded and the engine reads it, even when the quant's own second file is missing. If you would rather put it in the quant's place, `tools/stamp_gguf_split.py` marks it as the second part of the model for you.
 - **8 GB / 12 GB & Multi-GPU presets:** Ready-to-run configs at [`config.qwen4-8gb-128k.json`](examples/config.qwen4-8gb-128k.json), [`config.qwen4-12gb-16gb.json`](examples/config.qwen4-12gb-16gb.json), [`config.qwen4-2gpu.json`](examples/config.qwen4-2gpu.json), and [`config.qwen4-4gpu.json`](examples/config.qwen4-4gpu.json). Passing `--gpu 0,1` automatically splits across cards (even without direct P2P links, keeping 98.6% speed). Supports RTX 30 / 40 / 50 GPUs and `Q2–Q8`, `IQ1–IQ4`, `NVFP4`, and `FP8` weights.
 
 </details>
