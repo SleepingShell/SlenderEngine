@@ -190,7 +190,7 @@ Tested on **Windows 11 (RTX 4070 Ti 12 GB)** with `q8_0` conversation memory (al
 | Opt-in `--fast` mode | 39.9 tok/s | 1,023 MiB | **Changes answers — off by default** ([more info](docs/fork/QUALITY.md)) |
 | llama.cpp on the same PC (for reference) | 43.8–46.1 tok/s | — | — |
 
-> *Work in progress:* Gemma 4 prompt reading is currently one token at a time (`19.5 tok/s` at 1K vs llama.cpp's `2,898 tok/s`); fast batched prompt reading is coming next.
+> *Note:* the numbers above were measured before Gemma 4's chunked prompt reading landed. Reading a long prompt is no longer one token at a time, but the new prompt-reading speed has not been re-measured on this machine yet, so no figure is claimed here. Writing speed is unchanged by that work.
 
 </details>
 
