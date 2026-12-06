@@ -144,6 +144,7 @@ Measured on **1× RTX 5060 Ti 16 GB (`sm_120`, Linux)**, `UD-Q4_K_M`, `--kv q8_0
 | Previous baseline | 21.2 tok/s | ~14–16 tok/s | 19.5–23.2 tok/s | 1,107 MiB | Baseline |
 | **Default (CUDA Graphs + FlashDecoding + SLRU + TC Prefill)** | **96.7 tok/s** (88.3 OOD) | **94.0 tok/s** | **3,084–3,260 / 3,021 / 2,822 / 2,593 tok/s** | 1,099–1,103 MiB | **Bit-exact final output** (`top-1 1.000`, 66/66) |
 | **Default + Q8_0 Assistant MTP (`--mtp`)** | **127.5 tok/s** (`avg_len 3.43`) | **113.9 tok/s** (`avg_len 3.31`) | **3,084–3,260 tok/s** | 1,097–1,099 MiB | **Lossless 65/65 greedy parity** (64/64 bit-exact) |
+| RTX 4070 Ti 12 GB (`serve`, Windows 11, `64K`) | **97.8 tok/s** plain · **107.5 tok/s** MTP | — | — | ≥ 1,024 MiB | Bit-exact final output |
 | Simulated 12 GB VRAM budget (`--reserve-mib 5120`, PCIe x8) | **51.5 tok/s** plain · **55.7 tok/s** MTP | — | **1,737 tok/s** (`pp2048`) | ≥ 5,167 MiB | Lossless |
 
 > *Quality note:* Opt-in `--fast` mode remains **off by default** because it degrades output quality on Gemma 4's tied 262K LM head (see [docs/fork/QUALITY.md](docs/fork/QUALITY.md)).
