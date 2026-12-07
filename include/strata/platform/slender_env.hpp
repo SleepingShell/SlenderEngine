@@ -17,6 +17,12 @@
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
 #  endif
+// windows.h defines min/max as macros unless NOMINMAX is set, which breaks every
+// std::numeric_limits<T>::max() in a translation unit that includes this header
+// (MSVC: C2589 "illegal token on right side of '::'"). Guard it here.
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
 #  include <windows.h>
 #else
 extern char** environ;
